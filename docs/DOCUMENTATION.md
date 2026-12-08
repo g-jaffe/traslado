@@ -102,6 +102,40 @@ without Inno Setup it makes a .zip of the program folder.
   `%USERPROFILE%\.local\share\Traslado` (running from source before 0.26.0) goes on using that folder.
 - The window needs Microsoft's WebView2, which Windows 11 and current Windows 10 already have.
 
+## Following the model
+
+While pages are being transcribed, the progress bar in the toolbar carries a small **Following** control. It is
+only there during a run, so it takes no room otherwise.
+
+- Following: each page opens as the model starts on it, and its text is shown as it is written.
+- Opening another page by hand stops the following without changing the setting, the way a chat stops scrolling
+  along when you scroll up. The control then reads **Follow**; clicking it (or F) goes to the page the model is
+  on and keeps up from there.
+- Clicking the control or pressing F is remembered for the document, like the "Follow the model" tick under
+  Transcription settings > Whole document (they are the same setting). A pause caused by opening a page is not
+  remembered: the next run follows again if the setting is on.
+
+## Bookmarks and "#" in the search
+
+- **Bookmarks.** B, or the Bookmark button in the bar under the page, puts a bookmark on the open page and lets
+  you name it (without a name it is "Page N"). Click the name to rename it, × or B again to take it off. A
+  bookmarked page has a small ribbon on its tile. Bookmarks travel in Traslado files and merge like other changes.
+- **"#" in "Words in the text".** Typing # opens a list of the document's keywords and bookmarks. Keep typing to
+  narrow it, ↑ ↓ to choose, Tab or Enter to complete. `#name` then shows the pages that carry that keyword or
+  bookmark, and `#bookmarked` every bookmarked page. It combines with ordinary words (`#twine frost`). Names are
+  written without spaces or accents: "Frost warning" is `#frost-warning`.
+- **Tag counts.** The number of keywords on a page's tile is shown only while the pages are being filtered by a
+  keyword (from the keyword list or with `#`).
+
+## Small things in 0.30.0
+
+- The box dragged on the scan has a small × and goes away with Esc. A chosen mask is removed with Delete (its ×
+  was already there).
+- On the Export screen the Traslado file is a format of its own, beside Word, PDF, Markdown and plain text. The
+  "Include the source data" tick is gone: a Traslado file no longer carries a second export inside it.
+- Settings opened from inside a document (the model's dot in the toolbar) has "Back to the document" and
+  "Close settings", which return to the page you were on.
+
 ## The export preview
 
 The preview on the Export screen is the whole document in one scrolling column, as it will be written, with a

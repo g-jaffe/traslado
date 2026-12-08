@@ -163,6 +163,7 @@ def clean_document(raw):
                       "checked": bool(p.get("checked")), "rev": _i(p.get("rev"), 0, 100000, 0), "rid": _s(p.get("rid"), 32),
                       "boxes": p.get("boxes") if p.get("boxes") in ("image", "model") else None, "lines": lines, "stats": stats,
                       "boxv": _i(p.get("boxv"), 0, 100, 0), "note": _s(p.get("note"), 800),
+                      "bookmark": " ".join(_s(p.get("bookmark"), 60).split()),
                       "regions": [_s(x, 32) for x in (p.get("regions") or [])[:500] if isinstance(x, str)],
                       "tags": [_s(x, 12) for x in (p.get("tags") or [])[:60] if isinstance(x, str)],
                       "tagged": _i(p.get("tagged"), 0, 100000, 0),
@@ -271,6 +272,8 @@ def replay(doc):
             p.setdefault("regions", []).append(e["id"])
         elif kind == "note" and p is not None:
             p["note"] = str(data.get("note") or "")[:800]
+        elif kind == "bookmark" and p is not None:
+            p["bookmark"] = " ".join(str(data.get("name") or "").split())[:60]
         elif kind == "rename" and data.get("name"):
             doc["name"] = str(data["name"])[:120]
         elif kind == "options" and isinstance(data.get("options"), dict):

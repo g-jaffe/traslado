@@ -897,3 +897,34 @@ body.sizing { cursor: col-resize; user-select: none; -webkit-user-select: none; 
 .doc .pbreak:first-child { margin-top: -22px; }
 .doc.scans { padding: 22px 28px 28px; } .doc.scans .pbreak { margin: 18px -28px 12px; } .doc.scans .pbreak:first-child { margin-top: -6px; }
 .doc img.pscan { display: block; width: 100%; height: auto; background: var(--well); border-radius: 2px; }
+
+/* the box dragged on the scan: a small x to remove it (Esc does the same) */
+.selbox .mx { position: absolute; right: -10px; top: -10px; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%; background: #fff; color: var(--ink); font-size: 14px; line-height: 1; pointer-events: auto; cursor: pointer; box-shadow: 0 1px 3px rgba(0,0,0,.35); }
+.selbox .mx:hover { background: var(--red-bg); color: var(--red-ink); }
+
+/* bookmarks, and the "#" suggestions in the words search */
+.foot .msg { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.bmk { display: inline-flex; align-items: center; gap: 3px; color: var(--accent); vertical-align: baseline; }
+.bmk svg { flex: none; fill: currentColor; stroke: none; }
+.bmk input { min-height: 28px; height: 28px; padding: 0 6px; font: inherit; width: 200px; }
+.bmk { font-weight: 500; } .bmk .btn.link { font-weight: 600; }
+.btn.bmadd { font-weight: 500; }
+.bmx { border: 0; background: none; padding: 0 3px; font-size: 14px; line-height: 1; color: var(--ink2); cursor: pointer; border-radius: 4px; }
+.bmx:hover { background: var(--red-bg); color: var(--red-ink); }
+.prow .bkm { position: absolute; right: 7px; top: -1px; z-index: 3; width: 11px; height: 16px; background: var(--accent); clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%); filter: drop-shadow(0 1px 1px rgba(0,0,0,.3)); }
+.hwrap { position: relative; min-width: 0; }
+.hsug { position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 30; background: #fff; border: 1px solid var(--line3); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.16); padding: 4px; min-width: 240px; }
+.hsug .hs { display: flex; align-items: baseline; gap: 8px; width: 100%; padding: 6px 8px; border: 0; background: none; border-radius: 6px; font: inherit; font-size: 13px; text-align: left; cursor: pointer; color: var(--ink); min-height: 30px; }
+.hsug .hs.on, .hsug .hs:hover { background: var(--accent-bg); }
+.hsug .hs b { font-weight: 600; white-space: nowrap; }
+.hsug .hs .lb { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink2); }
+.hsug .hs .nt { margin-left: auto; flex: none; font-size: 11.5px; color: var(--ink2); white-space: nowrap; }
+.hsug .hk { padding: 5px 8px 3px; font-size: 11.5px; color: var(--ink2); border-top: 1px solid var(--line, rgba(0,0,0,.08)); margin-top: 3px; }
+
+/* "Following": on the progress bar, so it is only there while pages are being transcribed */
+.folchip { flex: none; display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 8px; border-radius: 10px; border: 1px solid var(--line3); background: #fff; color: var(--ink2); font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.folchip i { width: 6px; height: 6px; border-radius: 50%; background: var(--line3); }
+.folchip[aria-pressed="true"] { border-color: var(--accent-line); background: var(--accent-bg); color: var(--accent-d); }
+.folchip[aria-pressed="true"] i { background: var(--accent); animation: epulse 1.2s ease-in-out infinite; }
+.folchip:hover { border-color: var(--accent); }
+.toolbar:has(.ctls) .tprog { flex: 0 1 290px; min-width: 190px; }

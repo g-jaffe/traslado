@@ -405,6 +405,11 @@ def test_sharing(app_a, a, HA, doc_id):
     share = lambda cl, H, i: cl.post(f"/api/docs/{i}/export", headers=H, json={"format": "traslado"})
     send = lambda cl, H, data, name="Garden notebook.traslado": cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(data), name)]},
                                                                          content_type="multipart/form-data")
+    # bookmarks: a name on a page; with no name it is "Page N"; they travel in the file and merge like other changes
+    assert a.post(f"/api/docs/{doc_id}/pages/3/bookmark", headers=HA, json={}).get_json()["doc"]["pages"][2]["bookmark"] == "Page 3"
+    assert a.post(f"/api/docs/{doc_id}/pages/3/bookmark", headers=HA, json={"name": "  La  helada "}).get_json()["doc"]["pages"][2]["bookmark"] == "La helada"
+    assert a.post(f"/api/docs/{doc_id}/pages/1/bookmark", headers=HA, json={"name": "Quitar"}).get_json()["doc"]["pages"][0]["bookmark"] == "Quitar"
+    assert a.post(f"/api/docs/{doc_id}/pages/1/bookmark", headers=HA, json={"on": False}).get_json()["doc"]["pages"][0].get("bookmark") == ""
     r = share(a, HA, doc_id)
     assert "Garden notebook.traslado" in r.headers["Content-Disposition"]
     file_1 = r.get_data()
@@ -417,6 +422,8 @@ def test_sharing(app_a, a, HA, doc_id):
     assert [[(l["text"], l["status"]) for l in p["lines"]] for p in db["pages"]] == [[(l["text"], l["status"]) for l in p["lines"]] for p in da["pages"]]
     assert [s["title"] for s in db["outline"]["sections"]] == [s["title"] for s in da["outline"]["sections"]]
     assert b.get(f"/api/docs/{bid}/pages/2/image?t={app_b.token}").mimetype == "image/jpeg", "the scans travel with the file"
+    assert [p.get("bookmark") or "" for p in db["pages"]][:3] == ["", "", "La helada"], "bookmarks travel with the file"
+    b.post(f"/api/docs/{bid}/pages/2/bookmark", headers=HB, json={"name": "El cordel"})
     # Beatriz reviews: a line on page 1, a line on page 2, marks page 2 checked, renames a section
     b.post(f"/api/docs/{bid}/pages/1/lines/5", headers=HB, json={"action": "edit", "text": "Mrs. Albright says frost is likely"})
     b.post(f"/api/docs/{bid}/pages/2/lines/3", headers=HB, json={"action": "accept"})
@@ -429,6 +436,7 @@ def test_sharing(app_a, a, HA, doc_id):
     r = send(a, HA, file_2).get_json()
     assert "merged" in r["messages"][0] and "Beatriz" in r["messages"][0] and r["doc"]["id"] == doc_id, r
     da = a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]
+    assert [p.get("bookmark") or "" for p in da["pages"]][:3] == ["", "El cordel", "La helada"], "a bookmark made on the other side comes back"
     line = lambda d, p, l: (d["pages"][p - 1]["lines"][l - 1]["text"], d["pages"][p - 1]["lines"][l - 1]["status"])
     assert line(da, 1, 5) == ("Mrs. Albright says frost is likely", "edited"), "her change arrives"
     assert line(da, 2, 3) == ("spacing about 6 inches apart.", "fixed") and da["pages"][1]["checked"] is True

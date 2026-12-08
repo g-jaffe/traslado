@@ -189,7 +189,13 @@ async function go() {
       h("div", { class: "note" }, h("b", {}, "This could not be opened."), e.message));
   }
 }
-window.addEventListener("hashchange", go);
+/* Settings is reached from the library and from inside a document (the model's dot in the toolbar). Its back link
+   leads to where you came from. */
+window.addEventListener("hashchange", e => {
+  const was = (e.oldURL || "").split("#")[1] || "", now = location.hash.replace(/^#/, "");
+  if (/^\/?settings/.test(now) && !/^\/?(settings|setup)/.test(was)) S.cameFrom = /^\/?(review|export|doc)\//.test(was) ? "#" + was : "";
+  go();
+});
 
 // ---------------------------------------------------------------------------------------------- settings
 async function viewSettings() {
@@ -349,7 +355,8 @@ async function viewSettings() {
     const open = root.querySelector("details.adv") ? root.querySelector("details.adv").open : false;
     const keepY = root.querySelector(".setup") ? root.querySelector(".setup").scrollTop : 0;
     mount(
-      h("div", { class: "toolbar" }, h("a", { class: "back", href: "#/library" }, svg(ICON.back), "Library"), h("div", { class: "title" }, h("h1", {}, "Settings"))),
+      h("div", { class: "toolbar" }, h("a", { class: "back", href: S.cameFrom || "#/library" }, svg(ICON.back), S.cameFrom ? "Back to the document" : "Library"), h("div", { class: "title" }, h("h1", {}, "Settings")),
+        S.cameFrom ? h("a", { class: "btn", href: S.cameFrom }, "Close settings") : null),
       h("div", { class: "setup" }, h("div", { class: "inner" },
         h("div", {}, h("h1", {}, "Settings")),
         h("div", { class: "card" },
@@ -632,7 +639,17 @@ async function viewReview(id, pageArg, tabArg) {
   // How wide the page list is, in pixels: its right edge is dragged. A narrow list is one page per row; wider, the
   // pages are shown as cards, as many across as fit, growing with the list.
   const MINPW = 168;      // the narrowest the page list goes: a row still holds its number and its longest label ("Not transcribed")
-  let pw = MINPW, cols = 1, wall = false, follow = true, sizing = null;
+  /* Following the model: while pages are being transcribed, go to each page as the model starts on it. followPref is
+     the document's setting (kept); follow is what is happening now. Opening another page by hand stops the following
+     without changing the setting, the way a chat stops scrolling along when you scroll up; the control on the progress
+     bar (or F) takes it up again. */
+  let pw = MINPW, cols = 1, wall = false, follow = true, followPref = true, byModel = false, sizing = null;
+  function setFollow(on, keep) {
+    follow = on;
+    if (keep) { followPref = on; try { localStorage.setItem("traslado.follow." + id, on ? "1" : "0"); } catch (x) { /* fine */ } }
+    if (on && engine && engine.doc === id && engine.page && engine.page !== n && engine.state === "working") { byModel = true; goPage(engine.page); byModel = false; reveal("both"); return; }
+    draw();
+  }
   let hideScan = !!S.hideScan, hideText = !!S.hideText;      // either pane can be folded away; with the scan folded the pages take its room
   const setFold = (which, on) => { if (which === "scan") { hideScan = on; S.hideScan = on; } else { hideText = on; S.hideText = on; } fitW = 0; hidePop(); draw(); if (!on) reveal("both"); };
   const foldBtn = (cls, label, on, glyph) => h("button", { class: "fold " + cls, "aria-label": label, title: label, onclick: on }, glyph);
@@ -671,12 +688,13 @@ async function viewReview(id, pageArg, tabArg) {
   const setWall = on => { wall = on; S.reviewWall = on; dock = true; saveView(); hidePop(); draw(); if (!on) reveal("both"); const r = root.querySelector('.prow[aria-current="true"]'); if (r) r.scrollIntoView({ block: "nearest" }); };
   let keysOpen = !!S.keysOpen;
   const SHORTCUTS = [
-    ["Pages", [["← →", "Previous and next page"], ["Home / End", "First and last page"], ["N", "Next line waiting for review"], ["T", "Overlay transcription on and off"],
+    ["Pages", [["← →", "Previous and next page"], ["Home / End", "First and last page"], ["N", "Next line waiting for review"], ["T", "Overlay transcription on and off"], ["B", "Bookmark the page, or take the bookmark off"], ["F", "While pages are being transcribed: follow the model, or stay here"],
                ["Ctrl+A", "Select every page (again to let go)"], ["Shift-click / Ctrl-click", "Select a run of pages / add or remove one"], ["Double-click a page", "Open or fold the scan"]]],
     ["Reviewing a line", [["↑ ↓", "Previous and next line"], ["A", "Accept the suggestion"], ["K", "Keep the original"], ["E", "Type the line yourself"]]],
     ["Editing the page text", [["Enter", "New paragraph; inside a line, break it in two"], ["Tab / Shift+Tab", "Indent the line, or bring it back"], ["Backspace at a line's start", "Take off its indentation, then its paragraph break"],
                ["Esc", "Put unsaved typing back"], ["Ctrl-click a line", "Select lines to delete together"], ["Delete", "Delete the selected lines"]]],
-    ["Everywhere", [["Ctrl+Z", "Undo (inside the text: the text's own undo)"], ["Ctrl+Y or Ctrl+Shift+Z", "Redo"], ["Esc", "Let go of a selection, or cancel what is being drawn"]]],
+    ["Everywhere", [["Ctrl+Z", "Undo (inside the text: the text's own undo)"], ["Ctrl+Y or Ctrl+Shift+Z", "Redo"], ["Esc", "Let go of a selection, cancel what is being drawn, or remove the box drawn on the scan"], ["Delete", "Remove the chosen mask"]]],
+    ["Searching", [["#", "In “Words in the text”: suggests keywords and bookmarks"], ["Tab or Enter", "Complete the suggestion"], ["↑ ↓", "Move through the suggestions"]]],
     ["Excluding an area", [["Click", "Place a corner"], ["Enter or double-click", "Close the shape"], ["Backspace", "Take the last corner back"], ["Alt", "Place or drag a corner without snapping"]]]];
   let pageMarks = true;                                       // the pages coloured by their state
   try { pageMarks = localStorage.getItem("traslado.pagemarks") !== "0"; } catch (e) { /* no storage here */ }
@@ -695,6 +713,8 @@ async function viewReview(id, pageArg, tabArg) {
   function goPage(q, t) {
     /* another page of the same document: change what is shown in place, so the page list and the panes stay put */
     if (t) { tab = t; S.reviewTab = t === "ask" ? "text" : t; }
+    // a page opened by hand while the model is on another one: stop following it (the setting is not changed)
+    if (!byModel && follow && sum.active > 0 && q !== n && !(engine && engine.doc === id && engine.page === q)) follow = false;
     n = Math.max(1, Math.min(doc.pages.length, q)); secSel = null; sel = null; editing = null; lineHist = null; drag = null; region = null; noteDraft = null; maskSel = null; editPts = null; poly = null; nodeDrag = null; guide = null; lineSel = new Set(); textSel = [];
     history.replaceState(null, "", `#/review/${id}/${n}`);
     saveView();
@@ -1124,6 +1144,49 @@ async function viewReview(id, pageArg, tabArg) {
   try { topK = Math.max(3, Math.min(50, +(localStorage.getItem("traslado.topk") || 10))); } catch (e) { /* no storage here */ }
   let found = null, finding = null, askQ = "", emDl = null;      // found: { q, hits, source }; finding: the search in progress
   const hits = () => found ? found.hits : null;
+  /* Bookmarks: a name on a page for finding it again. "#" in the words search suggests bookmarks and keywords, Tab
+     completes, and "#name" shows the pages that carry it ("#bookmarked": every bookmarked page). */
+  let bmEdit = false, sug = null;
+  const slug = t => fold(t).replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "");
+  async function setBookmark(pn, on, name) {
+    try { take(await api("POST", `/api/docs/${id}/pages/${pn}/bookmark`, { on, name: name || "" })); } catch (e) { toast(e.message); }
+    draw();
+  }
+  function hashNames() {
+    /* everything "#" can stand for: keywords first, then bookmarks, then the word for all bookmarked pages */
+    const out = [];
+    ((doc.vocab || {}).items || []).forEach(it => { const g = slug(it.term); if (g) out.push({ kind: "tag", slug: g, label: it.term, note: it.type || "keyword", id: it.id }); });
+    doc.pages.forEach(p => { const g = slug(p.bookmark || ""); if (g) out.push({ kind: "bookmark", slug: g, label: p.bookmark, note: `bookmark · page ${p.n}`, page: p.n }); });
+    if (doc.pages.some(p => p.bookmark)) out.push({ kind: "all", slug: "bookmarked", label: "bookmarked", note: "every bookmarked page" });
+    return out;
+  }
+  function hashMatch(p, hsl, names) {
+    /* does page p carry #hsl? An exact name wins; while a name is still being typed, its beginning is enough. */
+    const exact = names.some(x => x.slug === hsl), ok = g => exact ? g === hsl : g.startsWith(hsl);
+    if (p.bookmark && (ok(slug(p.bookmark)) || ok("bookmarked"))) return true;
+    return (p.tags || []).some(t => { const x = names.find(y => y.kind === "tag" && y.id === t); return x && ok(x.slug); });
+  }
+  const tagFiltering = () => fTags.size > 0 || (() => { const hs = textTerms().hash; if (!hs.length) return false; const names = hashNames(); return hs.some(g => g && names.some(x => x.kind === "tag" && x.slug.startsWith(g))); })();
+  function sugFor(el) {
+    /* the "#word" the cursor is in, and what it could be completed to */
+    const v = el.value, at = el.selectionStart == null ? v.length : el.selectionStart;
+    let a0 = at; while (a0 > 0 && !/\s/.test(v[a0 - 1])) a0--;
+    let b0 = at; while (b0 < v.length && !/\s/.test(v[b0])) b0++;
+    const tok = v.slice(a0, b0);
+    if (tok[0] !== "#" || /^\/.+\/[a-z]*$/.test(v.trim())) return null;
+    const q = slug(tok.slice(1)), names = hashNames();
+    const first = names.filter(x => x.slug.startsWith(q)), rest = names.filter(x => !x.slug.startsWith(q) && q && x.slug.includes(q));
+    const seen = new Set(), items = first.concat(rest).filter(x => { const k = x.kind + x.slug + (x.page || ""); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 8);
+    return { a0, b0, q, items, at: sug && sug.q === q ? Math.min(sug.at, Math.max(0, items.length - 1)) : 0, empty: !names.length };
+  }
+  function sugTake(k) {
+    const el = document.getElementById("ftext"), it = sug && sug.items[k == null ? sug.at : k];
+    if (!el || !it) return;
+    const v = el.value, put = "#" + it.slug + " ", where = sug.a0 + put.length;
+    fText = v.slice(0, sug.a0) + put + v.slice(sug.b0).replace(/^\s+/, "");
+    el.value = fText; sug = null; draw();
+    el.focus(); try { el.setSelectionRange(where, where); } catch (e) { /* not a text field in this engine */ }
+  }
   async function findNow(q) {
     /* search by meaning: the first time for a document (and after its text changed) it is prepared first */
     q = q.trim(); if (!q) { toast("Type what to look for."); return; }
@@ -1164,7 +1227,9 @@ async function viewReview(id, pageArg, tabArg) {
   let termsFor = null, termsNow = null;
   function textTerms() {
     if (termsFor === fText) return termsNow;
-    const raw = fText.trim(), out = { res: [], regex: false, bad: "" }, esc = t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const whole = fText.trim(), isRe = /^\/(.+)\/[a-z]*$/.test(whole), out = { res: [], regex: false, bad: "", hash: [] }, esc = t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    // "#name" words are bookmarks and keywords, not words to find in the text
+    const raw = isRe ? whole : whole.split(/\s+/).filter(w => { if (w[0] !== "#") return true; const g = slug(w.slice(1)); if (g) out.hash.push(g); return false; }).join(" ");
     const m = /^\/(.+)\/[a-z]*$/.exec(raw);
     if (m) { out.regex = true; try { out.res.push(new RegExp(m[1], "giu")); } catch (e) { out.bad = String(e.message || e).split(": ").pop(); } }
     else fold(raw).split(/\s+/).filter(Boolean).forEach(w => {
@@ -1182,6 +1247,7 @@ async function viewReview(id, pageArg, tabArg) {
     if (fTags.size && ![...fTags].every(t => (p.tags || []).includes(t))) return false;
     if (fMeaning && hits() && !hits().some(x => x.page === p.n)) return false;
     const tt = textTerms();
+    if (tt.hash.length) { const names = hashNames(); if (!tt.hash.every(g => hashMatch(p, g, names))) return false; }
     if (tt.res.length) { const plain = p.lines.map(l => l.text).join(" "), text = fold(plain); if (!tt.res.every(re => has(re, text) || (tt.regex && has(re, plain)))) return false; }
     return true;
   }
@@ -1325,9 +1391,25 @@ async function viewReview(id, pageArg, tabArg) {
         filtering() ? h("button", { class: "btn link small", onclick: () => { fStatus = new Set(); fTags = new Set(); fText = ""; fMeaning = false; draw(); } }, "Show all") : null,
         filtering() && shown.length ? h("button", { class: "btn link small", onclick: () => { selPages = new Set(shown.map(p => p.n)); anchor = null; draw(); } }, "Select these") : null),
       h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" },
-        h("input", { id: "ftext", type: "search", class: "grow", value: fText, placeholder: "Words in the text · trad* · /regex/", "aria-label": "Show pages whose text has these words", style: "flex:1 1 180px;min-height:34px",
-                     title: "Pages that have all these words. * stands for any letters and ? for one (trad*, h?zer, *mente). Write /…/ for a regular expression, for example /a[ñn]o de 17\\d\\d/. Accents and capitals are ignored.",
-                     oninput: e => { fText = e.target.value; draw(); }, onkeydown: e => e.stopPropagation() }),
+        h("div", { class: "hwrap", style: "flex:1 1 180px" },
+          h("input", { id: "ftext", type: "search", value: fText, placeholder: "Words in the text · #keyword or bookmark · trad* · /regex/", "aria-label": "Show pages whose text has these words", style: "width:100%;min-height:34px",
+                     autocomplete: "off", role: "combobox", "aria-expanded": String(!!(sug && sug.items.length)), "aria-controls": "hsug",
+                     title: "Pages that have all these words. # suggests keywords and bookmarks: Tab completes, and #name shows the pages that carry it. * stands for any letters and ? for one (trad*, h?zer, *mente). Write /…/ for a regular expression, for example /a[ñn]o de 17\\d\\d/. Accents and capitals are ignored.",
+                     oninput: e => { fText = e.target.value; sug = sugFor(e.target); draw(); },
+                     onclick: e => { const g = sugFor(e.target); if ((g && g.q) !== (sug && sug.q) || !!g !== !!sug) { sug = g; draw(); } },
+                     onblur: () => { setTimeout(() => { if (sug && document.activeElement !== document.getElementById("ftext")) { sug = null; draw(); } }, 150); },
+                     onkeydown: e => { e.stopPropagation();
+                       if (!sug) return;
+                       if (e.key === "Escape") { e.preventDefault(); sug = null; draw(); return; }
+                       if (!sug.items.length) return;
+                       if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); sug.at = (sug.at + (e.key === "ArrowDown" ? 1 : sug.items.length - 1)) % sug.items.length; draw(); return; }
+                       if (e.key === "Tab" || e.key === "Enter") { e.preventDefault(); sugTake(); } } }),
+          sug ? h("div", { class: "hsug", id: "hsug", role: "listbox" },
+            sug.items.length ? sug.items.map((x, k) => h("button", { class: "hs" + (k === sug.at ? " on" : ""), role: "option", "aria-selected": String(k === sug.at), "data-k": x.kind + x.slug + (x.page || ""),
+                onpointerdown: e => { e.preventDefault(); sugTake(k); } },
+                h("b", {}, "#" + x.slug), x.label !== x.slug ? h("span", { class: "lb" }, x.label) : null, h("span", { class: "nt" }, x.note)))
+              : h("div", { class: "hint", style: "padding:8px 10px;font-size:12.5px" }, sug.empty ? "No keywords or bookmarks yet. Bookmark a page with B, or build the keyword list." : "No keyword or bookmark begins like that."),
+            sug.items.length ? h("div", { class: "hk" }, "Tab to complete · ↑ ↓ to choose") : null) : null),
         h("input", { id: "fquery", type: "search", value: query, placeholder: "Search by meaning: what are you looking for?", "aria-label": "Search by meaning", style: "flex:2 1 260px;min-height:34px",
                      oninput: e => { query = e.target.value; }, onkeydown: e => { e.stopPropagation(); if (e.key === "Enter") findNow(query); } }),
         h("button", { class: "btn small", disabled: !sum.ready || (finding && ["asking", "indexing"].includes(finding.state)), title: "Find the pages that speak of this, in any wording or language", onclick: () => findNow(query) }, "Search")),
@@ -1762,7 +1844,8 @@ async function viewReview(id, pageArg, tabArg) {
                             onmousemove: e => { if (!wall && cols === 1 && popFor !== q.n && !dragSel) { showPop(q, e.currentTarget); popFor = q.n; } }, onmouseleave: () => { if (popFor === q.n) hidePop(); } },
                 h("img", { src: img(id, q.n, true), alt: "", loading: "lazy", draggable: "false" }),
                 pv.why[q.n] && (wall || cols > 1) ? h("span", { class: "why" }, pv.why[q.n]) : null,
-                tg.length && (wall || cols > 1) ? h("span", { class: "tgs" }, tg.length) : null,
+                tg.length && (wall || cols > 1) && tagFiltering() ? h("span", { class: "tgs" }, tg.length) : null,
+                q.bookmark ? h("span", { class: "bkm", title: "Bookmarked: " + q.bookmark }) : null,
                 (q.masks || []).length ? h("span", { class: "mkd", title: `${plural(q.masks.length, "masked area")} on this page` }) : null,
                 h("span", { class: "pn" }, h("b", {}, q.n), h("span", {}, l.text)))]; })))])),
        selBar(pv.chosen),
@@ -2086,8 +2169,8 @@ async function viewReview(id, pageArg, tabArg) {
       doc.cover && (doc.cover.custom || doc.cover.page > 1) ? h("button", { class: "btn small", onclick: () => coverPage(1) }, "Use the first page") : null,
       h("button", { class: "btn link small", onclick: () => { coverMenu = false; draw(); } }, "Close")) : null;
     const configFields = () => [
-          h("label", { class: "check" }, h("input", { type: "checkbox", checked: follow, onchange: e => { follow = e.target.checked; try { localStorage.setItem("traslado.follow." + id, follow ? "1" : "0"); } catch (x) { /* fine */ } draw(); } }),
-            h("span", {}, h("b", {}, "Follow the model"), h("div", { class: "hint" }, "While the document is being transcribed, go to each page as the model starts on it and show its text as it is written."))),
+          h("label", { class: "check" }, h("input", { type: "checkbox", checked: followPref, onchange: e => setFollow(e.target.checked, true) }),
+            h("span", {}, h("b", {}, "Follow the model"), h("div", { class: "hint" }, "While the document is being transcribed, go to each page as the model starts on it and show its text as it is written. During a run, the Following control on the progress bar (or F) turns it on and off."))),
           h("div", { class: "field" }, h("label", { for: "kind" }, "Kind of document"),
             h("select", { id: "kind", onchange: e => opt("kind", e.target.value) },
               [["letters", "Letters"], ["notebook", "Notebook or journal"], ["form", "Form with fields"], ["lists", "Lists and tables"], ["other", "Anything else"]]
@@ -2183,7 +2266,9 @@ async function viewReview(id, pageArg, tabArg) {
           ctlBtn("ask", "Ask the model", "M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z", "Have the language model read the transcription to answer a question: slow, and every search is kept")),
         h("span", { class: "tgrow" }),
         sum.active > 0 ? h("div", { class: "tprog" },
-            h("div", { class: "row", style: "gap:8px;font-size:12px" }, h("b", { class: "grow" }, nowText), h("span", { class: "hint" }, !doc.paused && sum.eta != null ? fmtDur(sum.eta) + " left" : "")),
+            h("div", { class: "row", style: "gap:8px;font-size:12px" }, h("b", { class: "grow" }, nowText), h("span", { class: "hint" }, !doc.paused && sum.eta != null ? fmtDur(sum.eta) + " left" : ""),
+              h("button", { class: "folchip", "aria-pressed": String(follow), title: follow ? "Following the model: each page opens as the model starts on it. Click, or press F, to stay where you are." : "Not following. Click, or press F, to go to the page being transcribed and keep up with the model.",
+                            onclick: () => setFollow(!follow, true) }, h("i", {}), follow ? "Following" : "Follow")),
             h("div", { class: "bar tbar", role: "img", "aria-label": `${sum.ready} of ${sum.pages} pages finished` }, h("span", { style: `width:${mainPct().toFixed(2)}%` })))
           : h("span", { class: "pill " + (sum.flags ? "amber" : "green") }, sum.errors && !sum.ready ? "Could not be transcribed" : (sum.flags ? `${plural(sum.flags, "line")} to review` : "All transcribed")),
         sum.active > 0 ? h("button", { class: "btn small", onclick: async () => { await patch({ paused: !doc.paused }); draw(); } }, doc.paused ? "Resume" : "Pause") : null,
@@ -2211,7 +2296,9 @@ async function viewReview(id, pageArg, tabArg) {
             (p.columns || []).slice(1).map((c, k) => h("i", { class: "coldiv", "data-k": "c" + k, title: `Transcribed as ${p.columns.length} columns, left to right`, style: `left:${c[0] / 10}%` })),
             maskLayer(p),
             h("div", { class: "selbox" + (region && region.busy ? " busy" : ""), hidden: !box,
-                       style: box ? `left:${box.x0 / 10}%;top:${box.y0 / 10}%;width:${(box.x1 - box.x0) / 10}%;height:${(box.y1 - box.y0) / 10}%` : "" }),
+                       style: box ? `left:${box.x0 / 10}%;top:${box.y0 / 10}%;width:${(box.x1 - box.x0) / 10}%;height:${(box.y1 - box.y0) / 10}%` : "" },
+              box && !region.busy ? h("button", { class: "mx", "aria-label": "Remove this box", title: "Remove this box (Esc)",
+                onpointerdown: e => e.stopPropagation(), onclick: e => { e.stopPropagation(); region = null; noteDraft = null; draw(); } }, "×") : null),
             (() => { const ls = ready && textSel.length > 1 ? p.lines.filter(l => textSel.includes(l.id) && l.top != null) : [];
               if (ls.length < 2 || marking) return null;
               const x0 = Math.min(...ls.map(l => l.left != null ? l.left : 15)), x1 = Math.max(...ls.map(l => l.right != null ? l.right : 985)), y0 = Math.min(...ls.map(l => l.top)), y1 = Math.max(...ls.map(l => l.bottom));
@@ -2237,7 +2324,16 @@ async function viewReview(id, pageArg, tabArg) {
           foldBtn("atl", "Hide the transcription", () => setFold("text", true), "›"),
           side2)),
       h("div", { class: "foot" },
-        h("div", { class: "msg" }, !ready ? "" : (left ? `${plural(left, "line")} left to review on this page` : "Nothing left to review on this page")),
+        h("div", { class: "msg" }, h("span", {}, !ready ? "" : (left ? `${plural(left, "line")} left to review on this page` : "Nothing left to review on this page")),
+          /* the bookmark of the open page: here, where there is always room for its name */
+          page().bookmark
+              ? h("span", { class: "bmk" }, svg("M4 2.5h8v11.5l-4-3-4 3z", 13),
+                  bmEdit ? h("input", { id: "bmname", type: "text", value: page().bookmark, maxlength: 60, "aria-label": "Name of this page's bookmark",
+                      onkeydown: e => { e.stopPropagation(); if (e.key === "Enter") e.target.blur(); if (e.key === "Escape") { bmEdit = false; draw(); } },
+                      onblur: e => { if (!bmEdit) return; bmEdit = false; const v = e.target.value.trim(); if (v && v !== page().bookmark) setBookmark(n, true, v); else draw(); } })
+                    : h("button", { class: "btn link small", title: "Rename this bookmark. Find it again with #" + slug(page().bookmark) + " in the search", onclick: () => { bmEdit = true; draw(); const i = document.getElementById("bmname"); if (i) { i.focus(); i.select(); } } }, page().bookmark),
+                  h("button", { class: "bmx", "aria-label": "Take the bookmark off this page", title: "Take the bookmark off (B)", onclick: () => { bmEdit = false; setBookmark(n, false); } }, "×"))
+              : h("button", { class: "btn small bmadd", title: "Bookmark this page (B). Name it, and find it again with # in the search", onclick: async () => { await setBookmark(n, true); bmEdit = true; draw(); const i = document.getElementById("bmname"); if (i) { i.focus(); i.select(); } } }, svg("M4 2.5h8v11.5l-4-3-4 3z", 13), " Bookmark")),
         h("span", { class: "split" },
           h("button", { class: "btn opt first", disabled: !undone.length, "aria-label": "Undo", title: "Undo the last change (Ctrl+Z)", onclick: () => step(-1) }, svg("M6 3.5 2.5 7 6 10.5M3 7h6.5a3.5 3.5 0 0 1 0 7H7", 15)),
           h("button", { class: "btn opt", disabled: !redone.length, "aria-label": "Redo", title: "Redo (Ctrl+Y)", onclick: () => step(1) }, svg("M10 3.5 13.5 7 10 10.5M13 7H6.5a3.5 3.5 0 0 0 0 7H9", 15))),
@@ -2318,12 +2414,18 @@ async function viewReview(id, pageArg, tabArg) {
       if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); deleteLines([...lineSel]); return; }
       if (e.key === "Escape") { lineSel = new Set(); draw(); return; }
     }
+    const inField = ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName || "") || e.target.isContentEditable;
     if (maskSel != null && e.key === "Escape") { maskSel = null; editPts = null; draw(); return; }
+    if (maskSel != null && !inField && (e.key === "Delete" || e.key === "Backspace")) {       // the chosen mask is removed
+      e.preventDefault(); const k = maskSel; maskSel = null; editPts = null; setMasks((page().masks || []).filter((_x, j) => j !== k)); return; }
+    if (region && !region.busy && !inField && e.key === "Escape") { e.preventDefault(); region = null; noteDraft = null; draw(); return; }   // the box drawn on the scan
     if (e.metaKey || e.ctrlKey || e.altKey || ["INPUT", "TEXTAREA", "SELECT"].includes((e.target.tagName || "")) || e.target.isContentEditable) return;
     // pages: left and right arrows (or Page Up / Page Down), Home and End, in every tab
     const N = doc.pages.length, to = { ArrowRight: n + 1, PageDown: n + 1, ArrowLeft: n - 1, PageUp: n - 1, Home: 1, End: N }[e.key];
     if (to != null) { e.preventDefault(); if (to >= 1 && to <= N && to !== n) { goPage(to); const row = root.querySelector('.prow[aria-current="true"]'); if (row) row.scrollIntoView({ block: "nearest" }); } return; }
     if (e.key === "t" || e.key === "T") { e.preventDefault(); overlay = !overlay; draw(); return; }      // the text over the scan, on and off
+    if ((e.key === "f" || e.key === "F") && sum.active > 0) { e.preventDefault(); setFollow(!follow, true); return; }   // keep up with the model, or stay here
+    if (e.key === "b" || e.key === "B") { e.preventDefault(); setBookmark(n, !page().bookmark); return; }                // bookmark this page, or take it off
     if (e.key === "n" || e.key === "N") { e.preventDefault(); nextFlag(); return; }                     // on to the next line waiting for review
     if (tab !== "text") return;
     const p = page();
@@ -2357,7 +2459,8 @@ async function viewReview(id, pageArg, tabArg) {
     if (editing != null || typing || drag || poly || nodeDrag || dragSel || sizing || renaming || (region && region.busy) || !(sum.active > 0 || page().state !== "ready" || busy || jobsOn || groupRun)) return;
     const sig = () => JSON.stringify([doc.pages.map(q => [q.state, q.lines.length]), doc.outline.state, doc.outline.sections.length, engine && engine.state, engine && engine.message, engine && engine.live, doc.jobs, doc.vocab, doc.pages.map(q => [q.tags, q.masks]), doc.options, doc.name, doc.cover, sum.ready, sum.flags, doc.paused]);
     try { const before = sig(); await load();
-      if (follow && engine && engine.doc === id && engine.page && engine.page !== n && engine.state === "working") { goPage(engine.page); return; }
+      if (!(sum.active > 0) && follow !== followPref) follow = followPref;      // the run is over: back to the document's setting for the next one
+      if (follow && engine && engine.doc === id && engine.page && engine.page !== n && engine.state === "working") { byModel = true; goPage(engine.page); byModel = false; return; }
       if (sig() !== before) { draw(); const lt = root.querySelector(".livepage .livetext"); if (lt) lt.scrollTop = lt.scrollHeight; } } catch (e) { /* next tick */ }
   }, 800);
   alive.cleanup = () => { const rg = document.getElementById("routeguide"); if (rg) rg.remove(); if (window.CSS && CSS.highlights) CSS.highlights.delete("search"); clearInterval(timer); document.removeEventListener("keydown", onKey); document.removeEventListener("selectionchange", onSelChange); hidePop(); window.removeEventListener("resize", onResize); clearInterval(ticker); window.removeEventListener("mousemove", onStir); clearTimeout(stillT); root.classList.remove("stirring");
@@ -2368,7 +2471,8 @@ async function viewReview(id, pageArg, tabArg) {
   // ---- where to land. Still being read: a few pages across, following the model, the text as running text.
   // Finished: where this document was left, or its first page, with the whole structure listed.
   let saved = null;
-  try { follow = localStorage.getItem("traslado.follow." + id) !== "0"; } catch (e) { /* no storage here */ }
+  try { followPref = localStorage.getItem("traslado.follow." + id) !== "0"; } catch (e) { /* no storage here */ }
+  follow = followPref;
   try { saved = JSON.parse(localStorage.getItem("traslado.view." + id) || "null"); } catch (e) { /* no storage here */ }
   if (sum.active > 0 && !doc.paused && pageArg == null) {
     pw = Math.max(pw, 372); blockText = true;      // about three pages across
@@ -2383,8 +2487,9 @@ async function viewReview(id, pageArg, tabArg) {
 // ---------------------------------------------------------------------------------------------- export
 async function viewExport(id, fmtArg) {
   const alive = guard();
-  const st = { fmt: "docx", source: fmtArg === "traslado", layout: "reflow", mark: true, images: false, plain: false, page: 1, prev: null, busy: false, saved: "" };
-  const FORMATS = [["docx", "Word", ".docx, editable"], ["pdf", "Searchable PDF", "The scan with the text behind it"], ["md", "Markdown", ".md, plain and portable"], ["txt", "Plain text", ".txt"]];
+  const st = { fmt: fmtArg === "traslado" ? "traslado" : "docx", layout: "reflow", mark: true, images: false, plain: false, page: 1, prev: null, busy: false, saved: "" };
+  const FORMATS = [["docx", "Word", ".docx, editable"], ["pdf", "Searchable PDF", "The scan with the text behind it"], ["md", "Markdown", ".md, plain and portable"], ["txt", "Plain text", ".txt"],
+                   ["traslado", "Traslado file", "Scans, text and history, for another Traslado user"]];
   async function load() { st.prev = await api("GET", `/api/docs/${id}/preview?layout=${st.layout}&page=${st.page}&plain=${st.plain ? 1 : 0}&all=1`); }
   async function set(patch) { Object.assign(st, patch); st.saved = ""; try { await load(); } catch (e) { toast(e.message); } draw(); toPage(st.page); }
   /* The preview is the whole document in one scrolling column, a marked break before each page. The number at
@@ -2422,11 +2527,11 @@ async function viewExport(id, fmtArg) {
   async function run() {
     st.busy = true; st.saved = ""; draw();
     try {
-      const r = await api("POST", `/api/docs/${id}/export`, { format: st.fmt, layout: st.layout, mark: st.mark, images: st.images, plain: st.plain, source: st.source });
+      const r = await api("POST", `/api/docs/${id}/export`, { format: st.fmt, layout: st.layout, mark: st.mark, images: st.images, plain: st.plain });
       if (r instanceof Response) {
         const blob = await r.blob(), cd = r.headers.get("content-disposition") || "";
         const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
-        const a = h("a", { href: URL.createObjectURL(blob), download: m ? decodeURIComponent(m[1]) : `${st.prev.name}.${st.source ? "traslado" : st.fmt}` });
+        const a = h("a", { href: URL.createObjectURL(blob), download: m ? decodeURIComponent(m[1]) : `${st.prev.name}.${st.fmt}` });
         document.body.append(a); a.click(); a.remove();
         st.saved = "Downloaded.";
       } else if (r.saved) st.saved = r.saved;
@@ -2457,7 +2562,7 @@ async function viewExport(id, fmtArg) {
   }
   function draw() {
     if (!alive()) return;                                  // another screen is open now
-    const pv = st.prev, pdf = st.fmt === "pdf", share = false, plain = st.fmt === "md" || st.fmt === "txt";
+    const pv = st.prev, pdf = st.fmt === "pdf", share = st.fmt === "traslado", plain = st.fmt === "md" || st.fmt === "txt";
     mount(
       h("div", { class: "toolbar" }, h("a", { class: "back", href: `#/review/${id}/${st.page}` }, svg(ICON.back), "Back to review"),
         h("div", { class: "title" }, h("h1", {}, share ? "Share " : "Export ", pv.name))),
@@ -2472,6 +2577,7 @@ async function viewExport(id, fmtArg) {
             h("span", { class: "grow" }),
             h("button", { class: "btn small", id: "pprev", disabled: st.page <= 1, onclick: () => toPage(st.page - 1, true) }, "Previous page"),
             h("button", { class: "btn small", id: "pnext", disabled: st.page >= pv.pages, onclick: () => toPage(st.page + 1, true) }, "Next page")),
+          share ? h("div", { class: "hint", style: "font-size:13px;color:var(--ink2);max-width:660px" }, "A Traslado file is opened in Traslado, not read as a document. This is the transcription that travels in it, with the scans and the history.") : null,
           pdf ? h("div", { class: "hint", style: "font-size:13px;color:var(--ink2);max-width:660px" }, "The PDF shows the scans themselves. The reviewed text sits invisibly on each written line, so the file can be searched and its text selected and copied.") : null,
           h("div", { class: "doc" + (pdf ? " scans" : "") }, body()),
           !pdf && !share && st.mark && pv.unreviewed ? h("div", { class: "hint", style: "font-size:13px;color:var(--ink2)" }, "Highlighted text is on lines you have not reviewed yet.") : null),
@@ -2492,17 +2598,15 @@ async function viewExport(id, fmtArg) {
               h("span", {}, "The original page image above each page's text")) : null),
           pv.period && !share ? h("label", { class: "check" }, h("input", { type: "checkbox", checked: st.plain, onchange: e => set({ plain: e.target.checked }) }),
             h("span", {}, "Write expanded abbreviations without brackets", h("div", { class: "hint" }, pdf ? "q[ue] is stored as que in the hidden text, so searches find it." : "q[ue] is written que."))) : null,
-          h("div", { class: "field srcopt" + (st.source ? " on" : ""), style: "gap:0" }, h("div", { class: "label" }, "Source data"),
-            h("label", { class: "check" }, h("input", { type: "checkbox", checked: st.source, onchange: e => set({ source: e.target.checked }) }),
-              h("span", {}, h("b", {}, "Include the source data"),
-                h("div", { class: "hint" }, `Saves a Traslado file: the ${FORMATS.find(f => f[0] === st.fmt)[1]} export together with the ${plural(pv.pages, "scan")}, the transcription with its structure, the keyword list and the history of ${plural(pv.changes, "change")}${pv.people.length ? " by " + pv.people.join(", ") : ""}.`))),
-            st.source ? h("div", { class: "hint", style: "margin-top:6px" }, "Another Traslado user opens it by dropping it on their library, and can review and edit it. When they send theirs back, drop it on your library: the two copies are merged, each line taking the latest decision, with every change kept under its author. Avoid both of you having a model transcribe the same page separately; only one of the two can be kept.") : null),
+          share ? h("div", { class: "field", style: "gap:6px" }, h("div", { class: "label" }, "What is in it"),
+            h("div", { class: "hint" }, `The ${plural(pv.pages, "scan")}, the transcription with its structure, the keyword list, the bookmarks and the history of ${plural(pv.changes, "change")}${pv.people.length ? " by " + pv.people.join(", ") : ""}.`),
+            h("div", { class: "hint" }, "Another Traslado user opens it by dropping it on their library, and can review and edit it. When they send theirs back, drop it on your library: the two copies are merged, each line taking the latest decision, with every change kept under its author. Avoid both of you having a model transcribe the same page separately; only one of the two can be kept.")) : null,
           pv.unreviewed && !share ? h("div", { class: "warn" }, h("b", {}, `${plural(pv.unreviewed, "line is", "lines are")} still waiting for review`),
             h("p", {}, "You can export now. Those lines use the first transcription."), h("a", { href: `#/review/${id}/1`, style: "font-weight:600" }, "Review them first")) : null,
           h("div", { class: "stick" },
             st.saved ? h("div", { class: "good" }, st.saved === "Downloaded." ? "Downloaded." : ["Saved to ", st.saved, " ",
               S.app.native ? h("button", { class: "btn link small", onclick: () => api("POST", "/api/reveal", { path: st.saved }) }, S.app.mac ? "Show in Finder" : "Show in folder") : null]) : null,
-            h("button", { class: "btn primary big", disabled: st.busy, onclick: run }, st.busy ? "Saving…" : `Export as ${FORMATS.find(f => f[0] === st.fmt)[1]}${st.source ? " with the source data" : ""}…`)))));
+            h("button", { class: "btn primary big", disabled: st.busy, onclick: run }, st.busy ? "Saving…" : share ? "Save a Traslado file…" : `Export as ${FORMATS.find(f => f[0] === st.fmt)[1]}…`)))));
   }
   await load();
   draw();

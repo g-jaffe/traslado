@@ -77,6 +77,7 @@ Things that help with difficult pages:
 - **Two pages or columns in one picture** are found and transcribed separately.
 - **Marginal notes** are kept apart from the main text and exported as notes.
 - **Transcription settings** hold the instructions for the model, for one page or the whole document.
+- **Bookmarks** (press B) mark pages to come back to. Type `#` in the search to find them, and keywords, by name.
 - **Search** finds words, or pages by meaning. **Keyword and entity extraction** builds a list of names,
   places and terms.
 
@@ -85,8 +86,8 @@ highlighted in the export so a reader knows which they are.
 
 ![The export screen: a scrolling preview with page breaks, and the format choices](docs/images/export.png)
 
-To work on a document with someone else, tick **Include the source data**. That saves a Traslado file with the
-scans, the text and the history of changes. They drop it on their library, review, and send theirs back; the
+To work on a document with someone else, choose the **Traslado file** format. That saves the scans, the text
+and the history of changes in one file. They drop it on their library, review, and send theirs back; the
 two copies merge.
 
 ## Choosing a model

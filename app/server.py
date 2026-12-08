@@ -535,6 +535,27 @@ def create_app(settings=None, store=None, engine=None):
         engine.restart(doc_id, n)
         return send_doc(doc_id)
 
+    @app.post("/api/docs/<doc_id>/pages/<int:n>/bookmark")
+    def set_bookmark(doc_id, n):
+        """Bookmark a page, rename its bookmark, or (with an empty name and on: false) take it off. A bookmark is
+        a name on a page for finding it again: "#name" in the search. It travels in shared files."""
+        body = request.get_json(force=True) or {}
+        name = " ".join(str(body.get("name") or "").split())[:60]
+        if body.get("on", True) and not name:
+            name = f"Page {n}"
+        if not body.get("on", True):
+            name = ""
+        who = settings.who
+
+        def change(d):
+            p = d["pages"][n - 1]
+            if (p.get("bookmark") or "") == name:
+                return
+            p["bookmark"] = name
+            d["history"].append(new_event(who, "bookmark", page=n, rev=p.get("rev"), data={"name": name}))
+        store.mutate(doc_id, change)
+        return send_doc(doc_id)
+
     @app.put("/api/docs/<doc_id>/pages/<int:n>/masks")
     def set_masks(doc_id, n):
         """The masks of one page as the editor leaves them: areas painted over before the page is read, so
