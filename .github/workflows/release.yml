@@ -1,0 +1,81 @@
+# Builds the installers on GitHub's machines: a .dmg for each kind of Mac and a Setup.exe for Windows.
+#
+#   - Push a tag like v0.26.0 (./packaging/release.sh does it): the installers are built and attached to a
+#     Release, which is the download page and what the app's update check reads.
+#   - Or run it by hand from the Actions tab ("Run workflow"): the installers appear as artifacts of the run
+#     and nothing is published.
+name: Build and release
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write            # the last job creates the Release
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14          # Apple Silicon
+            arch: arm64
+          - runner: macos-15-intel    # Intel. GitHub renames these from time to time: check the current label.
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: brew install create-dmg
+      - run: ./packaging/build_mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Traslado-mac-${{ matrix.arch }}
+          path: packaging/dist/*.dmg
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Inno Setup (makes the Setup.exe)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - shell: pwsh
+        run: ./packaging/build_win.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Traslado-win-x64
+          path: packaging/dist/*-Setup.exe
+          if-no-files-found: error
+
+  release:
+    # Publishes whatever was built, so that one failed build (the Intel Mac one, say) does not hold back the rest.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag has to be the app's version
+        run: |
+          V="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' app/__init__.py)"
+          if [ "v$V" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but app/__init__.py says $V. The app would never see itself as up to date."
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l out
+          ls out/* >/dev/null            # stops here if nothing was built
+          gh release create "$GITHUB_REF_NAME" out/* --title "Traslado ${GITHUB_REF_NAME#v}" --generate-notes
