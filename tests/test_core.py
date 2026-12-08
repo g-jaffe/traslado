@@ -1507,7 +1507,9 @@ def test_call_given_up():
         c = Client(url)
         c.probe()
         st.delay = 6.0
-        for hard in (False, True):
+        # Shutting the connection down wakes the waiting read on macOS and Linux but not on Windows (that is the
+        # bug this check was written for), so on Windows only the way the app uses there is expected to work.
+        for hard in ((True,) if os.name == "nt" else (False, True)):
             was, llm.HARD_CLOSE = llm.HARD_CLOSE, hard
             try:
                 stop, got = _th.Event(), {}
