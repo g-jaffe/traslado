@@ -180,7 +180,7 @@ def create_app(settings=None, store=None, engine=None):
                 "engine": engine.snapshot(), "bundled": engine_info(), "arch": machine_arch(),
                 "native": app.native["window"] is not None, "kinds": list(DOC_KINDS), "reasons": FIX_REASONS,
                 "formats": exporter.NAMES, "user_name": settings.who, "user_name_set": bool(s.get("user_name")),
-                "posix": os.name == "posix", "saved_notes": s.get("saved_notes") or [], "detector": detect.available(), "download": dl_state(), "embed_url": (s.get("embed") or {}).get("url") or "", "update": updates.state(), "windows": os.name == "nt"}
+                "posix": os.name == "posix", "saved_notes": s.get("saved_notes") or [], "detector": detect.available(), "download": dl_state(), "embed_url": (s.get("embed") or {}).get("url") or "", "update": updates.state(), "windows": os.name == "nt", "mac": IS_MAC}
 
     def spp():
         sp = engine.speed()
@@ -1165,9 +1165,13 @@ def create_app(settings=None, store=None, engine=None):
     @app.post("/api/reveal")
     def reveal():
         path = (request.get_json(force=True) or {}).get("path")
-        if path in saved_paths and IS_MAC and os.path.exists(path):
-            subprocess.Popen(["open", "-R", path])
-            return jsonify(ok=True)
+        if path in saved_paths and os.path.exists(path):
+            if IS_MAC:
+                subprocess.Popen(["open", "-R", path])
+                return jsonify(ok=True)
+            if os.name == "nt":
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+                return jsonify(ok=True)
         return jsonify(ok=False)
 
     return app

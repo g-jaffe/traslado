@@ -1,4 +1,4 @@
-"""The llama-server the app starts itself ("Run it for me on this Mac").
+"""The llama-server the app starts itself ("Run it for me on this computer").
 
 It is started with the model's own multi-token-prediction (MTP) drafts when the build and the model have them:
 about 2.2x faster writing with identical output. A model without an MTP head makes the server exit at startup

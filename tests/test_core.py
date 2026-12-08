@@ -669,14 +669,18 @@ def test_region_and_notes():
 def test_reread_restarts():
     """Asking for a page again, or changing its note while it is being read, gives up the call in progress and
     starts over at once; a call for another page is left alone."""
-    srv, st, url = mock_llm.start(delay=1.2)
+    # The stand-in model takes SLOW seconds over a call. "At once" means well inside one call's length: had the app
+    # waited for the call in progress, it would have taken at least SLOW. (With a 1.2 s call and a 1 s limit this
+    # check left 0.2 s of room and failed on GitHub's slower Intel Mac, though the call had been given up.)
+    SLOW = 4.0
+    srv, st, url = mock_llm.start(delay=SLOW)
     app = create_app()
     cl = app.test_client()
     H = {"X-Traslado-Token": app.token}
     try:
         st.delay = 0
         assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
-        st.delay = 1.2
+        st.delay = SLOW
         st.bodies.clear()
         img = page_image()
         pdf = io.BytesIO()
@@ -689,14 +693,14 @@ def test_reread_restarts():
         r = cl.patch(f"/api/docs/{doc_id}/pages/1", headers=H, json={"note": "Nota nueva."}).get_json()
         assert r["doc"]["pages"][0]["state"] == "waiting" and r["doc"]["pages"][0]["urgent"] is True
         wait_for(lambda: len(read_heads(st)) == 2, "the reading to start over")
-        assert time.time() - t0 < 1.0, "the call in progress was given up, not waited for"
+        assert time.time() - t0 < SLOW - 1.0, "the call in progress was given up, not waited for"
         assert "Nota nueva." in read_heads(st)[1] and "Nota nueva." not in read_heads(st)[0]
         # while page 2 is with the model, page 1 is asked for again: page 1 goes first, page 2 goes back in line
         wait_for(lambda: pages()[1]["state"] == "reading", "page 2 to be with the model", 40)
         before, t0 = len(read_heads(st)), time.time()
         cl.post(f"/api/docs/{doc_id}/pages/1/reread", headers=H)
         wait_for(lambda: pages()[0]["state"] == "reading", "page 1 to be with the model")
-        assert time.time() - t0 < 1.0 and pages()[1]["state"] == "waiting"
+        assert time.time() - t0 < SLOW - 1.0 and pages()[1]["state"] == "waiting"
         wait_for(lambda: all(p["state"] == "ready" for p in pages()), "both pages to be finished", 60)
         # (page 2's first read is given up unless it had only just finished: seven or eight calls in all)
         assert len(read_heads(st)) in (7, 8) and before in (3, 4), (before, [h[:9] for h in read_heads(st)]) or "page 1 read and checked, then page 2 (read again unless its read had just finished) checked"
@@ -1493,8 +1497,17 @@ def test_context_fit():
 
 
 if __name__ == "__main__":
+    # Checks that cannot run on Windows as written. The code they cover is the same on every system and is
+    # checked by the Mac builds; what is NOT checked on Windows is starting and stopping the real llama-server there.
+    POSIX_ONLY = {test_managed_server: "its stand-in llama-server is a script started through '#!', which Windows cannot run"}
+    skipped = []
     for fn in (test_squeezer, test_client_modes, test_free_mode_parse, test_line_logic, test_line_boxes, test_reflow_rules,
                test_structure_in_parts, test_temperature_limit, test_no_model_yet, test_runaway_recovery, test_app_flow,
                test_region_and_notes, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit):
+        if os.name == "nt" and fn in POSIX_ONLY:
+            # said out loud, never silently: this check is not run on Windows, and the reason
+            skipped.append(fn.__name__)
+            print(f"  --  NOT RUN on Windows: {fn.__name__} ({POSIX_ONLY[fn]})")
+            continue
         fn()
-    print(f"\n{len(PASSED)} checks passed")
+    print(f"\n{len(PASSED)} checks passed" + (f"; {len(skipped)} not run on Windows: {', '.join(skipped)}" if skipped else ""))

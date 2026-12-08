@@ -268,7 +268,7 @@ async function viewSettings() {
 
   function panel() {
     const f = st.found;
-    if (!f) return h("div", { class: "row" }, h("span", { class: "spinner" }), "Looking for models on this Mac…");
+    if (!f) return h("div", { class: "row" }, h("span", { class: "spinner" }), "Looking for models on this computer…");
     if (st.mode === "managed") {
       if (!f.bundled.available) return h("div", { class: "hint" }, "The llama.cpp engine is missing from this copy of the app, so it cannot run a model itself. Use one of the other two options.");
       const known = f.disk.some(m => m.path === st.modelPath);
@@ -277,23 +277,23 @@ async function viewSettings() {
           f.disk.length || st.modelPath ? h("select", { id: "disk", onchange: e => { const m = f.disk.find(x => x.path === e.target.value); if (m) pickDisk(m); st.result = null; draw(); } },
             !known && st.modelPath ? h("option", { value: st.modelPath, selected: true }, st.modelLabel || st.modelPath) : null,
             f.disk.map(m => h("option", { value: m.path, selected: m.path === st.modelPath }, `${m.name}  ·  ${m.size_gb} GB  ·  ${m.source === "Ollama" ? "from Ollama" : "file"}`)))
-            : h("div", { class: "hint" }, "No model files (.gguf) were found on this Mac. Models pulled with Ollama are found automatically; you can also choose a file, or download the default model (Qwen3.8 27B, 4-bit) from the library screen."),
+            : h("div", { class: "hint" }, "No model files (.gguf) were found on this computer. Models pulled with Ollama are found automatically; you can also choose a file, or download the default model (Qwen3.8 27B, 4-bit) from the library screen."),
           h("div", { class: "hint" }, st.modelPath ? (st.mmproj ? "Its image projector was found, so it can read page images." : "No separate image projector file was found. The test shows whether this model can read images on its own.") : "")),
         S.app.native ? h("div", {}, h("button", { class: "btn", onclick: chooseFile }, "Choose a file…"))
           : h("div", { class: "field" }, h("label", { for: "mpath" }, "Or the path of a .gguf file"),
               h("input", { id: "mpath", type: "text", value: known ? "" : st.modelPath, placeholder: "/path/to/model.gguf",
                            onchange: e => { st.modelPath = e.target.value.trim(); st.mmproj = ""; st.modelLabel = st.modelPath.split("/").pop(); st.result = null; draw(); } })),
-        S.app.arch !== "arm64" ? h("div", { class: "hint" }, "On an Intel Mac a large model runs slowly. A server on another computer is usually the better choice.") : null];
+        S.app.mac && S.app.arch !== "arm64" ? h("div", { class: "hint" }, "On an Intel Mac a large model runs slowly. A server on another computer is usually the better choice.") : null];
     }
     if (st.mode === "local") {
-      if (!f.local.length) return [h("div", {}, "No Ollama or LM Studio server was found running on this Mac."),
+      if (!f.local.length) return [h("div", {}, "No Ollama or LM Studio server was found running on this computer."),
         h("div", {}, h("button", { class: "btn", onclick: discover }, "Look again"))];
       const srv = f.local.find(x => x.url === st.localUrl) || f.local[0];
       if (srv.models.length && !srv.models.includes(st.model)) st.model = srv.models[0];
       return [
         f.local.length > 1 ? h("div", { class: "field" }, h("label", { for: "lsrv" }, "Server"),
           h("select", { id: "lsrv", onchange: e => { st.localUrl = e.target.value; st.model = ""; st.result = null; draw(); } },
-            f.local.map(x => h("option", { value: x.url, selected: x.url === srv.url }, x.name)))) : h("div", {}, h("b", {}, srv.name), " is running on this Mac."),
+            f.local.map(x => h("option", { value: x.url, selected: x.url === srv.url }, x.name)))) : h("div", {}, h("b", {}, srv.name), " is running on this computer."),
         h("div", { class: "field" }, h("label", { for: "lmodel" }, "Model"),
           h("select", { id: "lmodel", onchange: e => { st.model = e.target.value; st.result = null; } },
             srv.models.map(m => h("option", { value: m, selected: m === st.model }, m))),
@@ -321,7 +321,7 @@ async function viewSettings() {
     const now = !t ? "Reading the sensors…"
       : (t.gpu == null && t.cpu == null
           ? (t.pressure == null ? "No temperature can be read on this computer, so a limit would have no effect here."
-              : "This Mac gives no temperatures, only whether it is already slowing down for heat. A limit pauses the model while it is.")
+              : "This computer gives no temperatures, only whether it is already slowing down for heat. A limit pauses the model while it is.")
           : `Now: ${[t.gpu != null ? "GPU " + deg(t.gpu) : null, t.cpu != null ? "CPU " + deg(t.cpu) : null].filter(Boolean).join(" · ")}`);
     const limit = (key, label, start) => h("div", { class: "row" },
       h("label", { class: "check grow", style: "padding:0" }, h("input", { type: "checkbox", checked: adv[key] > 0, onchange: e => saveAdv({ [key]: e.target.checked ? start : 0 }, true) }),
@@ -361,12 +361,12 @@ async function viewSettings() {
             h("div", { class: "hint" }, "Search by meaning uses an embedding model. Leave this empty to let Traslado use the model server if it offers one, or run a small multilingual one itself (it offers to download it on the first search). Fill it in to use your own: any server with /v1/embeddings, for example llama-server started with --embedding --pooling last."))),
         updatesCard(),
         h("div", {}, h("h2", { style: "font-size:18px;font-weight:600" }, "The model"),
-          h("p", { class: "lead", style: "font-size:14px;margin-top:4px" }, "Traslado transcribes your pages with a model you run yourself. Page images go only to the place chosen here. Unless you change it, Traslado runs the model on this Mac.")),
+          h("p", { class: "lead", style: "font-size:14px;margin-top:4px" }, "Traslado transcribes your pages with a model you run yourself. Page images go only to the place chosen here. Unless you change it, Traslado runs the model on this computer.")),
         h("div", { role: "radiogroup", "aria-label": "Where the model runs", style: "display:flex;flex-direction:column;gap:10px" },
           h("button", { class: "choice", role: "radio", "aria-checked": String(st.mode === "managed"), onclick: () => setMode("managed") },
-            h("b", {}, "Run it for me on this Mac"), h("span", {}, "Traslado starts and stops the model itself, with the fastest settings it supports.")),
+            h("b", {}, "Run it for me on this computer"), h("span", {}, "Traslado starts and stops the model itself, with the fastest settings it supports.")),
           h("button", { class: "choice", role: "radio", "aria-checked": String(st.mode === "local"), onclick: () => setMode("local") },
-            h("b", {}, "Ollama or LM Studio on this Mac"), h("span", {}, "Use a model server you already run. Found automatically when one is running.")),
+            h("b", {}, "Ollama or LM Studio on this computer"), h("span", {}, "Use a model server you already run. Found automatically when one is running.")),
           h("button", { class: "choice", role: "radio", "aria-checked": String(st.mode === "remote"), onclick: () => setMode("remote") },
             h("b", {}, "On another computer"), h("span", {}, "A llama-server, relay or any OpenAI-compatible address on your network."))),
         h("div", { class: "card" }, panel(),
@@ -517,7 +517,7 @@ async function viewLibrary() {
                 : h("button", { class: "del", "aria-label": `Delete ${d.name}`, title: "Delete this document", onclick: () => { confirmId = d.id; draw(); } }, "×")))
             : h("div", { class: "empty" }, "No documents match."))
             : h("div", { class: "empty" }, "Nothing here yet. Import a scan, a phone photo or a PDF to begin."),
-          h("div", { class: "hint" }, "Documents and their text are kept on this Mac, in Traslado's folder in your Library.")))));
+          h("div", { class: "hint" }, "Documents and their text are kept on this computer and are not sent anywhere.")))));
     if (keepFocus) { const s = document.getElementById("search"); s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
   }
 
@@ -2501,7 +2501,7 @@ async function viewExport(id, fmtArg) {
             h("p", {}, "You can export now. Those lines use the first transcription."), h("a", { href: `#/review/${id}/1`, style: "font-weight:600" }, "Review them first")) : null,
           h("div", { class: "stick" },
             st.saved ? h("div", { class: "good" }, st.saved === "Downloaded." ? "Downloaded." : ["Saved to ", st.saved, " ",
-              S.app.native ? h("button", { class: "btn link small", onclick: () => api("POST", "/api/reveal", { path: st.saved }) }, "Show in Finder") : null]) : null,
+              S.app.native ? h("button", { class: "btn link small", onclick: () => api("POST", "/api/reveal", { path: st.saved }) }, S.app.mac ? "Show in Finder" : "Show in folder") : null]) : null,
             h("button", { class: "btn primary big", disabled: st.busy, onclick: run }, st.busy ? "Saving…" : `Export as ${FORMATS.find(f => f[0] === st.fmt)[1]}${st.source ? " with the source data" : ""}…`)))));
   }
   await load();

@@ -21,11 +21,15 @@ param(
   [string]$LlamaTag = ""
 )
 $ErrorActionPreference = "Stop"
+$env:PYTHONUTF8 = "1"        # the checks print characters a Windows console's default code page does not have
 Set-Location (Join-Path $PSScriptRoot "..")
 
 function Run {
-  # run a program and stop the build if it fails
-  param([string]$Exe, [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest)
+  # Run a program and stop the build if it fails. Deliberately a plain function with no declared parameters:
+  # everything after the program's name is handed on untouched. (With declared parameters PowerShell tried to
+  # read pip's "-r" as one of the function's own, and the build stopped.)
+  $Exe = $args[0]
+  $Rest = @($args | Select-Object -Skip 1)
   & $Exe @Rest
   if ($LASTEXITCODE -ne 0) { throw "$Exe $($Rest -join ' ') failed (exit $LASTEXITCODE)" }
 }
