@@ -1496,6 +1496,39 @@ def test_context_fit():
     ok("context: text calls are sized by real token counts; a call that does not fit is divided and repeated")
 
 
+def test_call_given_up():
+    """A call in progress is given up at once from another thread, by both ways of ending the connection: the
+    ordinary one, and the one Windows needs (closing the socket itself), which is tried here on any system."""
+    import threading as _th
+    from app import llm
+    srv, st, url = mock_llm.start(delay=6.0)
+    try:
+        st.delay = 0
+        c = Client(url)
+        c.probe()
+        st.delay = 6.0
+        for hard in (False, True):
+            was, llm.HARD_CLOSE = llm.HARD_CLOSE, hard
+            try:
+                stop, got = _th.Event(), {}
+                th = _th.Thread(target=lambda: got.update(c.chat([{"role": "user", "content": "hola"}], stop=stop)))
+                t0 = time.time()
+                th.start()
+                time.sleep(0.5)
+                stop.set()
+                th.join(4.0)
+                took = time.time() - t0
+                assert not th.is_alive() and took < 3.0 and got.get("error") == "stopped", (hard, took, got.get("error"))
+            finally:
+                llm.HARD_CLOSE = was
+        st.delay = 0
+        r = c.chat([{"role": "user", "content": "hola"}], stop=_th.Event())      # and the client still works afterwards
+        assert not r["error"], r["error"]
+    finally:
+        srv.shutdown()
+    ok("a call in progress is given up at once, by shutting the connection down and by closing it (Windows)")
+
+
 if __name__ == "__main__":
     # Checks that cannot run on Windows as written. The code they cover is the same on every system and is
     # checked by the Mac builds; what is NOT checked on Windows is starting and stopping the real llama-server there.
@@ -1503,7 +1536,7 @@ if __name__ == "__main__":
     skipped = []
     for fn in (test_squeezer, test_client_modes, test_free_mode_parse, test_line_logic, test_line_boxes, test_reflow_rules,
                test_structure_in_parts, test_temperature_limit, test_no_model_yet, test_runaway_recovery, test_app_flow,
-               test_region_and_notes, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit):
+               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit):
         if os.name == "nt" and fn in POSIX_ONLY:
             # said out loud, never silently: this check is not run on Windows, and the reason
             skipped.append(fn.__name__)

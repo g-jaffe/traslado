@@ -3,5 +3,9 @@ __pycache__/
 packaging/build/
 packaging/dist/
 .DS_Store
-inputs/
-outputs/
+# the user's own scans and exports: never in the repository
+/inputs/
+/outputs/
+*.gguf
+.venv/
+venv/

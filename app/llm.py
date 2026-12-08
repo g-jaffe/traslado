@@ -15,6 +15,7 @@ import base64
 import http.client
 import json
 import logging
+import os
 import re
 import socket
 import threading
@@ -87,6 +88,27 @@ def normalize_url(url):
         if u.endswith(tail):
             u = u[:-len(tail)].rstrip("/")
     return u
+
+
+# On Windows, shutting a connection down does not wake a thread that is waiting to read from it: the wait ends
+# only when the server next sends something, so a call "given up" there ran to its end (the Windows build's check
+# caught this). Closing the socket itself does wake it. HARD_CLOSE turns that on.
+HARD_CLOSE = os.name == "nt"
+
+
+def _cut(sk):
+    """End a connection from another thread, so that a read waiting on it returns at once."""
+    try:
+        sk.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    if HARD_CLOSE:
+        try:
+            # detach first: the socket object then no longer owns the handle, so the normal clean-up of the call
+            # cannot close the same handle a second time (by then it might belong to another connection)
+            socket.close(sk.detach())
+        except (OSError, ValueError):
+            pass
 
 
 def _opener(socks):
@@ -174,10 +196,7 @@ class Client:
                     while not done.wait(0.1):
                         if stop.is_set():
                             for sk in socks:
-                                try:
-                                    sk.shutdown(socket.SHUT_RDWR)
-                                except OSError:
-                                    pass
+                                _cut(sk)
                             return
                 threading.Thread(target=watch, name="traslado-call-watch", daemon=True).start()
             with _opener(socks).open(rq, timeout=self.timeout) as r:

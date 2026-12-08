@@ -562,6 +562,11 @@ interface in a headless browser against the stand-in model server:
 Not checked, because it needs a Mac, a real model or real manuscripts. Expect to find things here:
 
 - `build_mac.sh`: the app bundle, ad-hoc signing, the disk image, the llama.cpp download;
+- **giving up a call on Windows.** Until 0.29.2 a call "given up" on Windows (transcribe again, a changed
+  instruction, stop) ran to its end, because shutting a connection down does not wake a waiting read there. The
+  Windows build's check caught it. The app now closes the socket itself on Windows. That way of ending the call is
+  checked on every system (`test_call_given_up`), but whether it wakes the read on Windows is only shown by the
+  Windows build passing `test_reread_restarts`;
 - **the managed llama-server on Windows.** The check for the server the app starts itself
   (`test_managed_server`) uses a stand-in program that Windows cannot run, so the Windows build prints
   "NOT RUN on Windows" for it and carries on. Starting, pausing and stopping the real llama-server on Windows
