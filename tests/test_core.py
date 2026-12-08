@@ -701,14 +701,15 @@ def test_reread_restarts():
         r = cl.patch(f"/api/docs/{doc_id}/pages/1", headers=H, json={"note": "Nota nueva."}).get_json()
         assert r["doc"]["pages"][0]["state"] == "waiting" and r["doc"]["pages"][0]["urgent"] is True
         wait_for(lambda: len(read_heads(st)) == 2, "the reading to start over")
-        assert time.time() - t0 < SLOW - 1.0, "the call in progress was given up, not waited for"
+        assert time.time() - t0 < SLOW - 1.0, ("the call in progress was given up, not waited for", round(time.time() - t0, 2))
         assert "Nota nueva." in read_heads(st)[1] and "Nota nueva." not in read_heads(st)[0]
         # while page 2 is with the model, page 1 is asked for again: page 1 goes first, page 2 goes back in line
         wait_for(lambda: pages()[1]["state"] == "reading", "page 2 to be with the model", 40)
         before, t0 = len(read_heads(st)), time.time()
         cl.post(f"/api/docs/{doc_id}/pages/1/reread", headers=H)
         wait_for(lambda: pages()[0]["state"] == "reading", "page 1 to be with the model")
-        assert time.time() - t0 < SLOW - 1.0 and pages()[1]["state"] == "waiting"
+        took, second = time.time() - t0, pages()[1]["state"]
+        assert took < SLOW - 1.0 and second == "waiting", (round(took, 2), second)
         wait_for(lambda: all(p["state"] == "ready" for p in pages()), "both pages to be finished", 60)
         # (page 2's first read is given up unless it had only just finished: seven or eight calls in all)
         assert len(read_heads(st)) in (7, 8) and before in (3, 4), (before, [h[:9] for h in read_heads(st)]) or "page 1 read and checked, then page 2 (read again unless its read had just finished) checked"
@@ -1531,6 +1532,30 @@ def test_call_given_up():
                 assert not th.is_alive() and took < 3.0 and got.get("error") == "stopped", (hard, took, got.get("error"))
             finally:
                 llm.HARD_CLOSE = was
+        # given up before it began (the page was asked for again while it was still being prepared): nothing is sent
+        gone, n0, t0 = _th.Event(), len(st.bodies), time.time()
+        gone.set()
+        r = c.chat([{"role": "user", "content": "hola"}], stop=gone)
+        assert r["error"] == "stopped" and time.time() - t0 < 1.0 and len(st.bodies) == n0, (r["error"], time.time() - t0)
+        # and when the connection does not let go at all (a system where cutting it does not wake the read):
+        # the caller still has its answer within about a second, and the call left behind is not waited for
+        was_cut, llm._cut = llm._cut, lambda sk: None
+        st.delay = 3.0
+        try:
+            stop, got = _th.Event(), {}
+            th = _th.Thread(target=lambda: got.update(c.chat([{"role": "user", "content": "hola"}], stop=stop, on_text=lambda t: got.setdefault("late", t))))
+            t0 = time.time()
+            th.start()
+            time.sleep(0.5)
+            stop.set()
+            th.join(5.0)
+            took = time.time() - t0
+            assert not th.is_alive() and took < 2.0 and got.get("error") == "stopped", (took, got.get("error"))
+            time.sleep(max(0.0, 3.8 - (time.time() - t0)))        # by now the call left behind has had its answer
+            assert "late" not in got, "text from a call left behind is not passed on"
+        finally:
+            llm._cut = was_cut
+        st.delay = 0
         st.delay = 0
         r = c.chat([{"role": "user", "content": "hola"}], stop=_th.Event())      # and the client still works afterwards
         assert not r["error"], r["error"]

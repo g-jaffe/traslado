@@ -176,7 +176,33 @@ class Client:
     # -- one streamed call
     def chat(self, messages, extra=None, max_tokens=1024, stop=None, guard=True, on_text=None):
         """-> {text, error, finish, runaway, out_tokens, prompt_tokens, read_s, write_s, total_s, draft}.
-        The stream is cut early when the model starts repeating itself (guard) or `stop` is set."""
+        The stream is cut early when the model starts repeating itself (guard) or `stop` is set.
+
+        With `stop`, the call runs in a thread of its own and this returns within about a second of `stop` being
+        set, whatever the connection does. Cutting the connection normally ends the call at once, but how fast a
+        waiting read notices differs between systems (on Windows it could take seconds), and the person who asked
+        for something else should not wait on that. A call left behind ends by itself when its connection dies."""
+        if stop is None:
+            return self._chat(messages, extra, max_tokens, None, guard, on_text)
+        box, left = {}, threading.Event()
+        tell = None if on_text is None else (lambda text: None if left.is_set() else on_text(text))
+        t0 = time.perf_counter()
+        th = threading.Thread(target=lambda: box.update(r=self._chat(messages, extra, max_tokens, stop, guard, tell)),
+                              name="traslado-call", daemon=True)
+        th.start()
+        while th.is_alive():
+            th.join(0.05)
+            if stop.is_set() and th.is_alive():
+                th.join(0.8)                       # the cut connection normally ends it well within this
+                if th.is_alive():
+                    left.set()
+                    took = time.perf_counter() - t0
+                    return {"text": "", "error": "stopped", "finish": None, "runaway": "", "total_s": took, "read_s": took,
+                            "write_s": 0.0, "out_tokens": 0, "prompt_tokens": None, "draft": None}
+        return box["r"]
+
+    def _chat(self, messages, extra=None, max_tokens=1024, stop=None, guard=True, on_text=None):
+        """The call itself (see chat)."""
         body = {"model": self.model or "default", "messages": messages, "max_tokens": max_tokens, "temperature": 0,
                 "stream": True, "stream_options": {"include_usage": True}}
         body.update(extra or {})
@@ -185,6 +211,8 @@ class Client:
         t_first, pieces = None, 0
         try:
             done = threading.Event()
+            if stop is not None and stop.is_set():
+                raise RuntimeError("given up before it began")      # reported as "stopped" below; nothing is sent
             rq = urllib.request.Request(self.url + "/v1/chat/completions", data=json.dumps(body).encode(),
                                         headers=self._headers(stream=True))
             socks = []
@@ -193,11 +221,15 @@ class Client:
                 # has sent nothing yet: a watcher closes the connection, which ends the wait here and lets the
                 # server drop the work.
                 def watch():
-                    while not done.wait(0.1):
+                    cut = set()
+                    while not done.wait(0.05):
                         if stop.is_set():
-                            for sk in socks:
-                                _cut(sk)
-                            return
+                            # Keep at it until the call has ended: the connection may not be made yet when the
+                            # call is given up (then there was nothing to cut, and the call ran to its end).
+                            for sk in list(socks):
+                                if id(sk) not in cut:
+                                    cut.add(id(sk))
+                                    _cut(sk)
                 threading.Thread(target=watch, name="traslado-call-watch", daemon=True).start()
             with _opener(socks).open(rq, timeout=self.timeout) as r:
                 for raw in r:
