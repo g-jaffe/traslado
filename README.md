@@ -13,9 +13,6 @@ kept, abbreviations expanded in brackets). It reads other handwriting too. The n
 
 ![Reviewing a page: the scan on the left, the transcription on the right, and the model's suggestion for one line](docs/images/review.png)
 
-> **Early version.** Traslado is new and has had little use on real manuscripts. Expect rough edges, and check
-> its transcriptions against the page. The screenshots here use a made-up test page, not a real manuscript.
-
 ## What you need
 
 | | Mac | Windows |
