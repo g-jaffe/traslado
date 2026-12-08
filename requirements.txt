@@ -1,0 +1,12 @@
+# Runtime
+flask>=3.0
+pywebview>=5.0
+pillow>=10.1
+pi-heif>=0.16            # iPhone photos (HEIC), reading only; the app runs without it. Not pillow-heif: its
+                         # ready-made packages also carry the x265 encoder (GPL), which the app has no use for
+pypdfium2>=4.25
+python-docx>=1.1
+fpdf2>=2.7.8
+numpy>=1.26
+onnxruntime>=1.17       # runs the small text detector that locates lines on a page (app/detect.py)
+certifi>=2024.2          # certificates for downloading the default model from inside the packaged app

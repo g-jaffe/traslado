@@ -1,0 +1,253 @@
+"""A stand-in model server for tests and for trying the interface without a model.
+
+It speaks enough of llama-server's API for the app: /v1/models, /props, /tokenize, /health and a streamed
+/v1/chat/completions that honours the app's grammar probe, its JSON-schema probe, and the two page passes
+(it "reads" the fixed sample page below and "checks" it, returning the same doubts every time).
+
+    python tests/mock_llm.py --port 8099            # behaves like llama-server (grammar honoured)
+    python tests/mock_llm.py --port 8099 --plain    # behaves like a plain server: no grammar, fenced indented JSON
+"""
+import argparse
+import json
+import re
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# (top, bottom, role, what is written, what the first read gets wrong)
+PAGE = [
+    (60, 120, "heading", "March 14 - Seed trial, bed 3", None),
+    (160, 220, "para", "Sowed 24 rows of the heirloom beans,", None),
+    (240, 300, "text", "spacing about 6 inches apart.", "spacing about 8 inches apart."),
+    (320, 380, "text", "Soil was still cold; covered with straw.", None),
+    (420, 480, "para", "Mrs. Albright says frost is likely", "Mrs. Allbright says frost is likely"),
+    (500, 560, "text", "until the first week of April.", None),
+    (600, 660, "para", "Check again Thursday - bring twine", "Check again Thursday - bring [unclear]"),
+    (680, 740, "text", "and the long-handled hoe.", None),
+]
+SAMPLE_LINE = "Meet me at the old mill at 7"
+
+
+class State:
+    def __init__(self, plain=False, runaway_first=False, delay=0.0):
+        self.plain, self.runaway_first, self.delay = plain, runaway_first, delay
+        self.calls, self.bodies = 0, []
+        self.pace = 0.0                    # seconds between pieces of an answer, to watch it being written
+        self.confirm, self.confirms, self.regions = None, 0, []
+        self.vocab_calls, self.tag_calls, self.search_calls, self.skip_page = [], [], [], None
+        self.title_calls = []
+        self.book, self.read_images = False, []      # the answer to give when asked to confirm boxes (None: in order)
+
+
+def _schema_from(prompt):
+    m = re.search(r"JSON SCHEMA:\n(\{.*\})", prompt)
+    return json.loads(m.group(1)) if m else {}
+
+
+def _text_of(messages):
+    out, images = [], 0
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, str):
+            out.append(c)
+        else:
+            for part in c or []:
+                if part.get("type") == "text":
+                    out.append(part["text"])
+                elif part.get("type") == "image_url":
+                    images += 1
+                    out.append(f"<image {len(part['image_url']['url'])}>")
+    return "\n".join(out), images
+
+
+def answer(body, st):
+    prompt, images = _text_of(body.get("messages") or [])
+    grammar = body.get("grammar") if not st.plain else None
+    rf = body.get("response_format") or {}
+    if grammar and grammar.strip().startswith('root ::= "') and "{" not in grammar:
+        return re.match(r'root ::= "([^"]*)"', grammar.strip()).group(1)
+    if "Say hello" in prompt:
+        return "Hello."
+    if '{"ok": true}' in prompt:
+        return '{"ok": true}' if rf.get("type") == "json_schema" else "Sure: ok is true."
+    schema = _schema_from(prompt)
+    props = schema.get("properties") or {}
+    top_key = next(iter(props), None)
+    item_keys = list(((props.get(top_key) or {}).get("items") or {}).get("properties") or {})
+    if "Build a list of keywords and entities" in prompt:
+        # every capitalised word of the part that is not on the list yet is a "person"; "beans" is a keyword
+        st.vocab_calls.append(prompt)
+        known = prompt.split("ALREADY ON THE LIST", 1)[1].split("THE TEXT", 1)[0] if "ALREADY ON THE LIST" in prompt else ""
+        text = prompt.split("THE TEXT", 1)[1]
+        found = []
+        for w in re.findall(r"\b(Allbright|Albright|Thursday|April|March)\b", text):
+            if w not in known and w not in [f[0] for f in found]:
+                found.append((w, "person" if "bright" in w else "date"))
+        if "beans" in text and "beans" not in known:
+            found.append(("beans", "keyword"))
+        data = {top_key: [dict(zip(item_keys, f)) for f in found]}
+    elif "with entries from the editor's list" in prompt:
+        st.tag_calls.append(prompt)
+        entries = {int(k): t for k, t in re.findall(r"^(\d+): (.+?) \(", prompt.split("THE LIST", 1)[1].split("Use only numbers", 1)[0], re.M)}
+        hit = lambda text: [k for k, t in entries.items() if t.lower() in text.lower()]
+        if "=== PAGE" in prompt:
+            pages = re.findall(r"=== PAGE (\d+) ===\n(.*?)(?=\n\n=== PAGE|\Z)", prompt.split("Give every page exactly once.", 1)[1], re.S)
+            rows = [(int(n), hit(t)) for n, t in pages]
+            if st.skip_page:
+                rows = [r for r in rows if r[0] != st.skip_page]
+            data = {top_key: [dict(zip(item_keys, r)) for r in rows]}
+        else:
+            data = {top_key: hit(prompt.split("PAGE ", 1)[-1])}
+    elif "Suggest a title for a transcribed manuscript" in prompt:
+        st.title_calls.append(prompt)
+        data = {"title": "Cuaderno de la huerta, marzo y abril.", "about": "A garden notebook: sowing beans and waiting for the frost to end."}
+        data = dict(zip(list(props), [data["title"], data["about"]]))
+    elif "answer the editor's search" in prompt:
+        st.search_calls.append(prompt)
+        pages = re.findall(r"=== PAGE (\d+) ===", prompt)
+        data = {top_key: [dict(zip(item_keys, [int(n), "mentions the frost"])) for n in pages if int(n) % 2 == 1]}
+    elif "red boxes drawn around" in prompt:
+        n_boxes = int(re.search(r"There are (\d+) boxes", prompt).group(1))
+        m = len(re.findall(r"^\d+: ", prompt.split("LINES:\n", 1)[-1], re.M))
+        st.confirms += 1
+        data = {top_key: st.confirm if st.confirm is not None else [min(i, n_boxes) for i in range(1, m + 1)]}
+    elif "one part of the page" in prompt:
+        st.regions.append(prompt)
+        data = {top_key: [dict(zip(item_keys, [200, 450, "text", "con licencia de los superiores"])),
+                          dict(zip(item_keys, [550, 800, "text", "en Madrid, año de 1689"]))]}
+    elif "Transcribe this page" in prompt:
+        if not images:
+            data = {top_key: []}
+        elif len(prompt) and re.search(r"<image (\d+)>", prompt) and int(re.search(r"<image (\d+)>", prompt).group(1)) < 40000:
+            data = {top_key: [dict(zip(item_keys, [300, 700, "para", SAMPLE_LINE]))]}
+        else:
+            data = {top_key: [dict(zip(item_keys, [t, b, role, wrong or text])) for t, b, role, text, wrong in PAGE]}
+    elif "Work out the structure" in prompt:
+        # one section at the first line of every page in the part it was given; never at a locked place
+        body_text = prompt.split("THE TEXT", 1)[-1]
+        locked = set(re.findall(r"^(\d+\.\d+) level", prompt.split("THE TEXT", 1)[0], re.M)) if "LOCKED SECTIONS" in prompt else set()
+        firsts = {}
+        for pg, ln, words in re.findall(r"^(\d+)\.(\d+): (.*)$", body_text, re.M):
+            firsts.setdefault(int(pg), (int(ln), words))
+        data = {top_key: [dict(zip(item_keys, [pg, ln, 1, f"Part {pg}: {words[:24]}"])) for pg, (ln, words) in sorted(firsts.items())
+                          if f"{pg}.{ln}" not in locked]}
+    elif "Check a transcription" in prompt:
+        draft = re.findall(r"^(\d+): (.*)$", prompt.split("DRAFT:\n", 1)[-1], re.M)
+        truth = {wrong: (text, kind) for (_t, _b, _r, text, wrong), kind in zip(PAGE, ["", "", "number", "", "name", "", "unclear", ""]) if wrong}
+        data = {top_key: [dict(zip(item_keys, [int(i), truth[t][1], truth[t][0]])) for i, t in draft if t in truth]}
+    else:
+        return "I am a test server."
+    if st.book and "Transcribe this page" in prompt and "one part of the page" not in prompt and len(props) > 1 and images:
+        data[list(props)[1]] = True
+        st.read_images.append(len(json.dumps(body)))
+    if st.plain or not grammar:
+        if rf.get("type") == "json_schema":
+            return json.dumps(data, indent=2)
+        return "Here you go:\n```json\n" + json.dumps(data, indent=2) + "\n```"
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+class Handler(BaseHTTPRequestHandler):
+    st = None
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, obj):
+        raw = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self._send(200, {"status": "ok"})
+        if self.path == "/v1/models":
+            return self._send(200, {"data": [{"id": "mock-vision-model"}]})
+        if self.path == "/props" and not self.st.plain:
+            return self._send(200, {"default_generation_settings": {"n_ctx": getattr(self.st, "ctx_limit", 0) or 16384}, "chat_template": "x"})
+        self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(n) or b"{}")
+        if self.path == "/tokenize" and not self.st.plain:
+            return self._send(200, {"tokens": list(range(max(1, len(body.get("content", "")) // 4)))})
+        if self.path == "/v1/embeddings":
+            # a stand-in for an embedding model: words hashed into a vector, so texts sharing words lie close
+            if not getattr(self.st, "embeddings", True):
+                return self._send(501, {"error": "not an embedding model"})
+            import hashlib, math, re as _re
+            self.st.embed_calls = getattr(self.st, "embed_calls", 0) + 1
+            out = []
+            for i, t in enumerate(body.get("input") or []):
+                v = [0.0] * 96
+                for w in _re.findall(r"[a-záéíóúñ]{3,}", t.lower().split("query:")[-1]):
+                    v[int(hashlib.md5(w[:6].encode()).hexdigest(), 16) % 96] += 1.0
+                nrm = math.sqrt(sum(x * x for x in v)) or 1.0
+                out.append({"index": i, "embedding": [x / nrm for x in v]})
+            return self._send(200, {"data": out})
+        if self.path != "/v1/chat/completions":
+            return self._send(404, {"error": "not found"})
+        st = self.st
+        st.calls += 1
+        st.bodies.append(body)
+        if st.plain and "chat_template_kwargs" in body and body.get("strict_fields"):
+            return self._send(400, {"error": {"message": "unknown field"}})
+        limit = getattr(st, "ctx_limit", 0)
+        if limit:
+            # llama-server's own refusal of a text call longer than the context (real_cpt: characters per token)
+            said, images = _text_of(body["messages"])
+            asked = int(len(said) / getattr(st, "real_cpt", 4.0))
+            if not images and asked > limit:
+                st.refused = getattr(st, "refused", 0) + 1
+                return self._send(400, {"error": {"code": 400, "type": "exceed_context_size_error", "message":
+                                  f"request ({asked} tokens) exceeds the available context size ({limit} tokens), try increasing it"}})
+        text = answer(body, st)
+        if st.runaway_first and "Transcribe this page" in _text_of(body["messages"])[0] and not body.get("dry_multiplier"):
+            text = '{"lines":[{"top":1,"bottom":2,"role":"text","text":"' + "la la " * 400
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if st.delay:
+            time.sleep(st.delay)
+        try:
+            for i in range(0, len(text), 6):
+                chunk = {"choices": [{"delta": {"content": text[i:i + 6]}}]}
+                self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+                self.wfile.flush()
+                if st.pace:
+                    time.sleep(st.pace)
+            n_out = max(1, len(text) // 4)
+            last = {"choices": [{"delta": {}, "finish_reason": "stop"}],
+                    "usage": {"completion_tokens": n_out, "prompt_tokens": 900},
+                    "timings": {"prompt_ms": 400.0, "predicted_ms": n_out * 12.0, "predicted_n": n_out, "prompt_n": 900}}
+            self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\ndata: [DONE]\n\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def start(port=0, **kw):
+    """-> (server, state, base url). Runs in a daemon thread."""
+    st = State(**kw)
+    handler = type("H", (Handler,), {"st": st})
+    srv = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, st, f"http://127.0.0.1:{srv.server_port}"
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8099)
+    ap.add_argument("--plain", action="store_true")
+    ap.add_argument("--delay", type=float, default=0.0)
+    a = ap.parse_args()
+    srv, _st, url = start(a.port, plain=a.plain, delay=a.delay)
+    print("mock model server at", url, flush=True)
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass

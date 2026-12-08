@@ -1,0 +1,10 @@
+*.gguf
+.venv/
+venv/
+__pycache__/
+*.pyc
+packaging/build/
+packaging/dist/
+.DS_Store
+inputs/
+outputs/

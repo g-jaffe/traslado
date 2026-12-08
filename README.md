@@ -1,0 +1,636 @@
+# Traslado
+
+Handwriting to text on a Mac, with a model you run yourself. Drop in scans, phone photos or PDFs; the model
+reads each page and then checks its own draft against the image; you review the lines it doubts with the
+original beside the text; export to Word, searchable PDF, Markdown or plain text.
+
+The name: in Golden Age Spanish a *traslado* is a copy taken from an original, and *trasladar* is both to copy
+out and to translate. The app is aimed at 17th and 18th century Spanish manuscripts, though it reads any hand.
+
+## Early modern Spanish
+
+Each document has a switch, "Early modern Spanish hand", in its reading settings. It is on for new documents. With it on, the model is told
+to transcribe as a palaeographer would: period spelling kept exactly and never modernised (u/v, i/j/y, ç, x for
+j, missing accents, run-together words), long s written as s, struck-through words left out, and the check
+pass told that a period spelling is not an error. Abbreviations are either expanded with the supplied letters
+in square brackets (`dho` becomes `d[ic]ho`, the default) or left as written. On export, the brackets can be
+dropped (`d[ic]ho` becomes `dicho`). New documents start with the settings last chosen.
+
+These rules are prompt instructions. How well a given model follows them on real manuscripts has not been
+measured: compare a few pages with the switch on and off before relying on it.
+
+The rules also say that the letter r is often written in a shape that looks like an x ("pox" for por,
+"hechax" for hechar), and that a true x is expected only where the period spelling has one (dixo, baxo).
+
+## Build the installers and publish them
+
+The short way, on a Mac, from this folder:
+
+    ./packaging/build_mac.sh
+
+The first time, it offers to put the project in a GitHub repository of yours (`packaging/setup_repo.sh`). It
+asks for the owner, the repository's name and whether it is public, then makes this folder a git repository,
+commits it, creates the repository on GitHub, pushes, and offers to publish the version. After that it builds
+the Mac app on this Mac as before. Say no and it only builds; `./packaging/setup_repo.sh` does the setup later.
+
+- Signing in is done by GitHub's own tool, `gh` (the script offers to install it with Homebrew): it opens your
+  browser and keeps the login in the Keychain. The scripts never ask for, see or store a password or token.
+  Without `gh`, the script asks you to create an empty repository on github.com and pushes to that.
+- The repository's address ("owner/name") is written into `app/repo.py`. That is where the app looks for
+  newer versions. It is an address, not a secret.
+- A private repository works for building, but nobody else can download from it and the app's update check
+  finds nothing there, so the script leaves the address empty for a private one.
+
+**Publishing a version:**
+
+    ./packaging/release.sh
+
+It commits what has changed, pushes, and pushes the tag `v<version>`. The tag makes GitHub build three
+installers (`.github/workflows/release.yml`) and attach them to a Release, about 20 minutes later:
+
+    Traslado-<version>-arm64.dmg            Macs with Apple Silicon
+    Traslado-<version>-x64.dmg              Intel Macs
+    Traslado-<version>-win-x64-Setup.exe    Windows 10 and 11
+
+For the next version, raise `__version__` in `app/__init__.py` and run it again. If one of the three builds
+fails, the Release is still published with the others.
+
+**What people do the first time:** open `https://github.com/<owner>/<name>/releases/latest`, download the file
+for their computer, and install it (Mac: open the disk image and drag Traslado to Applications; Windows: run
+the Setup.exe, which installs for that user without an administrator password). On first launch Traslado
+offers to download the default model from Hugging Face (18 GB, and it carries on where it stopped).
+
+The installers are not signed, so the first launch needs one extra step:
+
+- Mac: right-click the app > Open (macOS 14 and earlier), or open it once, then System Settings > Privacy &
+  Security > Open Anyway (macOS 15 and later).
+- Windows: "Windows protected your PC" > More info > Run anyway.
+
+An Apple Developer ID (and notarisation) and a Windows code-signing certificate remove those steps. Neither
+is set up here.
+
+**Updates:** when Traslado starts it asks GitHub once for the latest release of its repository. If that is
+newer, the library shows "Traslado X is available" with Download (the installer for this computer, opened in
+the browser), What's new, and Skip this version. Installing over the old copy keeps documents and settings:
+they live outside the app. The request carries nothing about the user or their documents. Settings > "Look
+for a newer version when Traslado starts" turns it off; a copy built without a repository never looks.
+The app does not replace itself: the person downloads and installs, as the first time.
+
+### Building by hand
+
+**Mac:** `./packaging/build_mac.sh` gives `packaging/dist/Traslado-<version>-<arch>.dmg`. It needs Python 3.10
+or newer and an internet connection (it downloads the Python packages and llama.cpp's official macOS build).
+
+- It builds for the processor of the Mac it runs on. GitHub builds both kinds (above, or "Run workflow" on the
+  Actions tab, which builds without publishing).
+- `brew install create-dmg` first gives the arranged drag-to-Applications window. Without it the disk image
+  is plain but works the same.
+- `LLAMA_TAG=b1234 ./packaging/build_mac.sh` ships a specific llama.cpp release instead of the newest.
+- `TRASLADO_SKIP_REPO=1` skips the repository question.
+
+**Windows:** in PowerShell, `.\packaging\build_win.ps1` gives `packaging\dist\Traslado-<version>-win-x64-Setup.exe`.
+It needs Python 3.10 or newer and, for the installer, Inno Setup 6 (`winget install JRSoftware.InnoSetup`);
+without Inno Setup it makes a .zip of the program folder.
+
+- `-Backend vulkan` (the default) ships llama.cpp's Vulkan build, which uses NVIDIA, AMD and Intel graphics.
+  `-Backend cuda` ships the CUDA build: faster on NVIDIA cards, several hundred MB bigger, and no use on
+  anything else. `-Backend cpu` uses no graphics card.
+- On Windows, documents and settings are in `%LOCALAPPDATA%\Traslado`. A copy that already kept them in
+  `%USERPROFILE%\.local\share\Traslado` (running from source before 0.26.0) goes on using that folder.
+- The window needs Microsoft's WebView2, which Windows 11 and current Windows 10 already have.
+
+## The export preview
+
+The preview on the Export screen is the whole document in one scrolling column, as it will be written, with a
+dashed line and "Page N" where each page begins (for the searchable PDF: the scans, one under the other). The
+page number at the top follows the scrolling; typing a number there, or Previous page / Next page, scrolls to
+that page. Changing the format or layout keeps the page you were on. "Back to review" opens that page.
+
+## Fitting the model's context
+
+The structure pass, the keyword list, tagging, the title and the model's search send the transcription as text,
+in parts of whole pages sized to the model's context. Until 0.26.0 the size assumed three characters per token.
+Numbered lines of early modern Spanish come to about 2.4, so a part could be a little too long and the server
+refused it ("request (16448 tokens) exceeds the available context size (16384 tokens)"). Now:
+
+- before dividing the text, the app counts a sample of it with the server's own tokenizer (llama-server has
+  one) and sizes the parts from that; without a tokenizer it assumes 2.4 characters per token;
+- if a call is still refused as too long, the app counts fewer characters per token from then on, divides
+  what is left again and repeats the call. A keyword or search step is taken in two halves;
+- a single page longer than the context is shown to the structure pass with shortened lines. If even the
+  instructions do not fit, the message says to raise the context size in Settings, under Advanced.
+
+## The checks see nothing of this computer
+
+`tests/test_core.py` runs with an empty home folder and working folder, no model folders from the environment,
+no llama-server from the PATH or from a build made here, and the key kept in memory, not the Keychain. Before
+0.27.1 they looked where the app looks, so on a computer with a model and llama.cpp installed the "no model yet"
+check started loading the real model and timed out, and the checks that set an access key wrote to the real
+Keychain entry.
+
+## Licences
+
+- `THIRD_PARTY_NOTICES.md` lists the software Traslado is built on and the licence of each part. All of it may
+  be redistributed; none of it stops the source being public.
+- When an installer is built, `packaging/collect_licenses.py` copies the licence texts out of the installed
+  packages into the app (with Python's; llama.cpp's is in its own folder). Settings > Open-source licences
+  opens that folder.
+- iPhone photos (HEIC) are read with **pi-heif**, the reading-only build of the HEIC library. Until 0.27.1 the
+  app used pillow-heif, the same code whose ready-made packages also carry the x265 encoder (GPL). The app
+  never wrote HEIC, so nothing is lost. Someone running from source with pillow-heif already installed can keep
+  it: the app uses whichever is there. Reading a real HEIC photo with pi-heif has not been tried here.
+- The models are not in the repository or the installers; each person downloads them, under the model's own
+  licence.
+- **There is no LICENSE file for Traslado's own code yet.** Without one, a public repository lets people read
+  the code but grants them no right to use, change or pass it on.
+
+## Run from source
+
+    python3 -m venv .venv && . .venv/bin/activate
+    pip install -r requirements.txt
+    python traslado.py              # its own window
+    python traslado.py --browser    # no window: prints a local address to open in a browser
+
+To try the interface without a model, start the stand-in server and give its address under "On another
+computer":
+
+    python tests/mock_llm.py --port 8099        # then use http://127.0.0.1:8099/v1
+
+## First launch
+
+The app opens on the library. There is no setup screen: unless you change it, Traslado runs the model itself with
+the llama.cpp inside the app, and picks the largest vision model it finds on the Mac (models pulled with Ollama
+are found automatically). If it finds none, a banner says so and pages wait. Everything about the model is under
+**Settings**, in the library's toolbar.
+
+**The default model.** When the app runs the model itself and finds no vision model on the computer, the
+library offers to download one: Qwen3.8 27B, 4-bit (`Qwen3.8-27B-Q4_K_M.gguf` and its image projector
+`mmproj-Qwen3.8-27B-f16.gguf`, from `bartowski/Qwen3.8-27B-GGUF` on Hugging Face; 18.3 GB together, about 24 GB
+of memory to run). Nothing is downloaded until the button is pressed. The files go to the `models` folder of
+the app's data folder; a download that was stopped or cut off carries on from where it was; when both files
+are there the app uses them. The model and its source are set in `app/download.py`.
+
+| Where the model runs | What happens | Speed features |
+|---|---|---|
+| Run it for me on this Mac (default) | The app starts the llama-server inside it and stops it when you quit. | Compact grammar, thinking off, MTP drafts when the model has them |
+| Ollama or LM Studio on this Mac | Uses the server you already run. | Their JSON mode (they take no grammar) |
+| On another computer | Any OpenAI-compatible address: a llama-server, a relay. | Whatever the test finds: the grammar when the server honours one. For drafts, start that server with `--spec-type draft-mtp`. |
+
+"Test and use this model" asks the server what it supports and has the model read a sample image.
+
+## Reviewing
+
+- **Finding your place.** The left edge has two columns. The narrow one divides the document into parts: its
+  main sections once the structure is known, fifths of the page count before that. Clicking a part scrolls the
+  page list to it. The page list has one row per page (52 px tall), grouped under section titles. Resting the
+  pointer on a row shows a preview of the page with the first words of its first lines beside it.
+- **Line boxes come from a text detector, not from the model.** A small network (the PP-OCRv4 detector, 4.7 MB,
+  run on the CPU with onnxruntime, about half a second a page; `app/detect.py`) finds where writing is, with
+  real left and right edges. It finds positions only; it reads nothing. What it finds is then cleaned up:
+  writing showing through from the other side is dropped by its ink strength, pieces of the facing page at the
+  edge of the picture are dropped, and fragments are chained into lines along their slope.
+- **Boxes are matched to the text and verified.** The model's lines are aligned to the boxes in reading order,
+  and each pairing is checked by length: a forty-character line cannot be a three-word box. That is how a stray
+  box (a page edge, a folio number the model skipped) is left out instead of shifting everything below it.
+  When the match is still in doubt, the model is shown the page with the boxes numbered and asked which box
+  holds each line (one short extra call; Settings, Advanced). A line whose position is still not confirmed is
+  drawn with a dashed edge. Pages read by an earlier version are located again at the next start. If the
+  detector cannot load, the older ink measurement (`app/layout.py`) is used.
+- **Transcribe a part again.** Drag on the scan to draw a box. "Transcribe this area" sends the model only that part,
+  enlarged, and shows what it wrote next to the lines it would replace; you choose to replace them, add the
+  new lines, or discard. The change is in the history and travels in shared files.
+- **Notes for the model.** The "Transcribe again" options have a note for the page, added to the instructions
+  whenever the page or a part of it is transcribed again. Notes can be saved to a list and added to other pages with a click.
+- **Which page is being read.** A short arc travels round the border of the page the model is working on: on
+  its card in the progress screen, on its row in the review page list, and round the whole scan when it is the
+  page you are looking at.
+- **Transcribe page** (the large button in the control row under the title) starts at once: the page goes
+  ahead of the ones waiting, and the call in progress is given up (if it was for another page, that page goes
+  back in line). The small button beside it opens the "Transcribe again" options without starting anything.
+  Changing the page's note, or the document's transcription settings, while a page is being transcribed
+  starts it over. A paused document stays paused.
+- **Watching a page being read.** While a document is in progress, the top of its progress screen shows the
+  page the model is on and, beside it, the transcription appearing as the model writes it (taken from the
+  answer while it streams; the finished answer replaces it). During the check pass the lines pulse, and
+  flagged lines are underlined when it ends.
+- **Timed progress bars.** The page's bar and the document's bar move continuously, by how long pages have
+  taken on this machine with this model (the running average kept in the settings file). Before the first
+  page has finished there is nothing to go by, so the page's bar shows a moving band instead.
+- **Cover.** Each document has a cover picture, shown in the library and on its progress screen: the first
+  page unless you pick another page or upload a picture. A chosen page travels in shared files; an uploaded
+  picture stays on this computer.
+- **Document analysis configuration** (kind of document, early modern Spanish rules, abbreviations, language,
+  names to expect, never guess) is a folded row in the progress screen's main column; its closed line
+  summarises the current settings.
+- **Reading several pages again.** On the progress screen, drag across the page cards to select a run of
+  pages (Ctrl/Cmd-click adds or removes one, Shift-click extends), then "Read these pages again". They go
+  ahead of the pages still waiting. A plain click on a card still opens that page in the review.
+- **Page text.** The Transcription tab can show the page as running text (headings, paragraphs, list entries)
+  instead of one row per line. Each written line is still its own piece: click it to see it on the scan and
+  decide, edit or look at its history in the tray underneath. The same keys work in both views.
+- **Keys in the review.** Left and right arrows (or Page Up and Page Down) go to the previous and next page,
+  Home and End to the first and last; up and down move between lines; A accepts, K keeps, E edits, N goes
+  to the next flag.
+- **Showing some of the pages.** Above the page cards on the progress screen: a chip per page state (click to
+  show only those), a box for words in the text (accents and case ignored; every word must be on the page),
+  the entries of the keyword list, and a search by meaning. "Select these" turns what is shown into a
+  selection, to read again or tag.
+- **Search by meaning** has no index behind it: the model reads the transcription for each search, in parts
+  when it does not fit in its context, and names the pages that match with a few words on why. It takes as
+  long as reading the text takes the model; on a long book that is minutes, not seconds.
+- **Keywords and entities** (`app/tags.py`). Say what should be on the list and which types of entry there
+  are; the model reads the whole transcription, in parts, and proposes entries (each part is told what is
+  already listed). Edit, retype, remove and add entries by hand. Then tag the pages: one structured call per
+  page, or several pages per call. How many fit is worked out from the model's context size, the length of
+  the list, the length of the pages and the room the answer needs, and is shown before you start. A page the
+  model leaves out of a several-page answer is asked for again on its own. Tagging can be limited to the
+  selected pages. Tags show on the cards and in the review, and the list and tags travel in shared files.
+- **The library** shows documents as compact upright cards with their cover.
+- **One screen per document.** A document opens on one screen with three parts: its sections on the left, its
+  pages in the middle, and the open page (scan and text) on the right.
+  - *Toolbar*: cover, title (Rename, Suggest a title), what the model is doing with a timed progress bar,
+    Pause, Export.
+  - *Controls* (in the title row, between the title and Export): the Transcribe page button with its options
+    (it reads "Transcribe N pages" when pages are selected),
+    Transcription settings, and Keyword and entity extraction. The last three open in the right panel and
+    close again with a second press or "Close settings".
+  - *Pages*: drag the right edge of the page list to make it wider or narrower. Narrow, it is one page per
+    row; wider, the pages are cards, as many across as fit, growing with the list. Handles on the borders
+    of the scan and of the transcription (seen while the pointer moves) fold either away. With the scan folded
+    the pages take its room and the transcription keeps its width; drag the transcription's left edge to make
+    it wider or narrower.
+    A section's pages run across, and sections share a row when they fit; a section that does not fit the rest
+    of a row starts the next one. Only the lowest sections are boxed; the ones above are headings. With no
+    sections the pages simply fill the width.
+  - *Choosing pages*: drag over the pages to draw a box; every page it touches is chosen (blue). Ctrl or Cmd
+    with a click adds or removes single pages, also ones that are not next to each other; Shift-click takes a
+    run; Ctrl/Cmd/Shift with a drag adds to what is chosen. The bar under the list then offers Transcribe again, Tag
+    them, Locate lines again. While such a group runs, a progress bar takes the place of those buttons and
+    each page of the group is marked: dashed and pulsing while it waits, glowing while the model has it, a
+    green tick when done.
+    Ctrl+A (Cmd+A) chooses every page the list shows, and lets them go when pressed again. Shift- or Ctrl-click
+    on a section's box (not on a page) chooses all its pages, or lets them go if all were chosen. The box drawn
+    by dragging is anchored to the page it began on: the list can be scrolled during the drag, and scrolls by
+    itself near its top and bottom. The open page has a violet ring with a glow.
+  - *Filters* (three or more pages across): a chip per page state, words in the text, search by meaning.
+  - *Right panel*: the transcription of the open page, or whichever panel the control row has opened.
+  - *Bottom bar*: Undo and Redo (Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z; Cmd on a Mac) for decisions on lines, typed
+    changes, "accept all" and "checked", going back to the page concerned; Next flag (N), which also brings
+    that page into view in the page list and the Index; Accept all suggestions, for the open page (lines
+    flagged without a suggestion are left); Mark page checked. Undo is kept for the time the document is open,
+    and a step on a page that has since been transcribed again is refused.
+  - *Landing*: a document still being read opens about three pages across, following the model, with the page
+    being read shown as running text while it is written. A finished document opens where it was left, or on
+    its first page with text.
+- **Books photographed open: the facing page is masked.** When a picture shows part of the facing page beyond
+  the fold, its words used to be picked up too. The read pass now also says whether the picture is an open
+  book; if it is, the app looks for the fold (`layout.find_fold`: a narrow dark band running down the picture
+  with paper on both sides, found strip by strip so a crooked book works too), paints the smaller side over
+  in the colour of the paper, and reads the page once more without it. A true double page (fold near the
+  middle) is not masked. Masks are drawn hatched on the scan, each with a × to remove it; a page that has any
+  is marked on its card. To add your own, drag a box on the scan and choose "Mask this area" (Transcribe again options,
+  which also lists the page's masks). For a whole document, Transcription settings has "Books photographed open":
+  when the model sees a book (default), always look for the fold (before the first reading, so nothing is
+  read twice), or never; and buttons to look for the fold on every page now, or to take the automatic masks
+  off again. Masks travel in shared files.
+- **Typing straight into the text.** Page text is the usual view of the transcription; line by line is one
+  box with numbered rows. In both, clicking a line selects it (and shows it on the scan) and puts the cursor
+  in it: type, and the change is saved when you leave the line or press Enter (which goes to the next line).
+  Esc puts the text back. Flagged lines keep their Accept / Keep choices in the tray underneath.
+- **Index.** The left column, the Index, lists the sections; double-clicking one, or its Edit button, switches the
+  same column to the structure as text (see Structure), with Apply, an optional note for the model and
+  "Rewrite with the model"; Done goes back to the list. Pages before the first section belong to it, and the
+  model's structure must start at the document's first line, so no pages are left under a placeholder.
+- **Suggest a title** (beside Rename) has the model read the transcription, in parts when it is long, each
+  part given the title and summary so far, and names the document; Undo is offered.
+- **Leaving a screen.** An answer that arrives after a screen was left (the search for model servers in
+  Settings could take ten seconds on Windows) no longer draws the old screen over the new one.
+- **Nothing jumps.** Screens update in place: only what changed is touched, so scroll positions, focus and
+  loaded images stay. The model's state (working, cooling, starting, not reachable) is a small icon in the
+  toolbar with the details in its tooltip, instead of a banner that pushes the page down.
+- **Overlay transcription** (formerly "Text over scan"; the overlaid lines can be clicked and typed in; the switch beside the zoom buttons, or the T key) draws the transcription on the written lines with no background, only a thin light edge
+  around the letters, sized to span each line.
+- **Changes are still recorded** (who, what, when), because that is how two people's copies of a document
+  are merged, but the review no longer shows a history.
+
+### Review again, accepting on many pages, one settings panel (0.16)
+
+- **Review again** runs only the check of the text against the scan, not the transcription: for the open
+  page (bottom bar) or the selected pages (the bar under the page list). Lines you decided or typed keep
+  their text and are shown to the model as they stand; open flags and suggestions are dropped and made again.
+- **Accept suggestions on many pages.** "Accept selected" / "Accept all" in the Pages header and "Accept
+  suggestions (N)" in the selection bar. With nothing selected it covers the whole document and asks first.
+  It is one step for Undo.
+- **Expected time** is shown on the Transcribe and Review again buttons before they are pressed, and as time
+  left while a group runs. It comes from this computer's own measurements: the average check time of this
+  document's pages for a review, the measured time per page for a transcription, times the number of pages.
+- **Transcription settings** is one panel: "This page" (note for the model, excluded areas, a part of the
+  page, line positions) and "The whole document". The options button beside Transcribe is gone.
+
+### Columns and two-page pictures (0.25)
+
+- **Detection** (`detect.columns`): from the text detector's pieces, an upright band with no writing in it, at
+  least 1.8 % of the picture wide, with a real share of the writing on each side, divides the picture into
+  columns. A thin column (speakers' names beside a play's text, notes in a margin) is joined to its nearer
+  neighbour and does not split the page.
+- **Transcription**: each column is cut out and transcribed on its own, left to right, and its lines are
+  placed, indented and checked for marginal notes within that column. The page's lines are the columns one
+  after the other. The divisions are drawn on the scan. It can be switched off for a document
+  ("Two pages or columns in one picture" in Transcription settings).
+- **Folds**: a fold is no longer masked when nothing is written beyond it (a ruled frame or the edge of the
+  leaves can look like one).
+
+### Patterns in "Words in the text" (0.24.1)
+
+Plain words are looked for anywhere, as before, and all of them must be on the page. A word with `*` (any
+letters) or `?` (one letter) is matched as a whole word: `trad*`, `h?zer`, `*mente`. Text written between
+slashes is a regular expression: `/a[ñn]o de 17\d\d/`. Accents and capitals are ignored in every case, and what
+matched is marked in the transcription.
+
+### Search results (0.24)
+
+- **Search by meaning returns the top pages by similarity** (5, 10, 20 or 50; 10 unless changed), not every
+  page above a cut-off. They are listed under the search box, ranked, each with its similarity score and the
+  passage; clicking one opens the page at the passage. With "Only these pages" on, the page list shows just
+  those pages, in order of similarity, with rank and score on each card.
+- **Ask the model** shows the expected time before a search (from this computer's measured reading speed),
+  and each past search folds and unfolds on its own; a new one unfolds and the others fold away.
+
+### Marked areas and marginal notes (0.23)
+
+- **A marked area's text** is offered with three plain choices: *Add as a marginal note*, *Replace the N
+  lines in the box* (the lines that would go are listed), *Add to the text as new lines*.
+- **A note is one note, however many lines.** Lines made a note together (select them in the page text, then
+  "Make these N lines a marginal note"), or transcribed from one marked area, are one footnote.
+- **Cleaning the text of a note.** When a marked area is added as a marginal note and lines of the
+  transcription lie partly in that area, the area is masked and the page is transcribed again without it, so
+  the note's words leave the running text. The note itself is kept through that and any later transcription
+  of the page. Decisions already made on that page's lines are made again.
+- **Line by line** lists marginal notes in a part of their own after the text.
+- **The page card of Transcription settings** runs: masks, a part of the page, line positions, instructions
+  for the model, then the button to transcribe the page again.
+
+### Marginal notes, search by meaning with embeddings, asking the model (0.22)
+
+- **Marginal notes are footnotes.** A line can have the role "margin". The model is asked to give notes
+  written in the margin that way; a short line whose box lies wholly outside the text column is also taken as
+  one (`pipeline.margin_from_boxes`); and any line can be made one, or moved back, from the bar under the
+  text. A marginal note is left out of the running text: a small number stands at the line it is level with,
+  and the notes are listed under the page's text. Exports number them through the document and write them as
+  footnotes: `[^n]` definitions in Markdown, `[n]` in plain text and Word, after each page's text.
+- **Search by meaning** (the search box above the pages) uses an embedding model (`app/embed.py`). Every few
+  lines of the transcription become a vector, kept in the document's folder (`search.npz`) and redone only for
+  pages whose text changed; a question becomes a vector and the nearest passages are the answer, best first.
+  Opening a found page puts the selection on the passage. The model is multilingual (Qwen3-Embedding 0.6B,
+  `Qwen/Qwen3-Embedding-0.6B-GGUF`, Q8, 0.64 GB). It comes from, in order: an embedding server set under
+  Settings; the model server, if it answers `/v1/embeddings`; the app's own llama.cpp started a second time,
+  with the model offered for download on the first search.
+- **Ask the model** (title row) is the slow search: the language model reads the transcription in parts and
+  answers a description or a question. It has its own panel, and every search is kept with the document
+  ("Past searches") so it can be shown again without asking again.
+
+### Paragraphs, indentation, search marks (0.20)
+
+- **Enter** in the page text is a line break where the cursor is: at the start of a line that line begins a
+  new paragraph; at its end the next line does; inside a line the line is broken in two and the second part
+  begins a new paragraph (it shares the first part's place on the scan). **Backspace** at the start of a line
+  takes off its indentation, then its paragraph break. **Tab** and **Shift+Tab** set a line in and back, up
+  to four steps. All of it can be undone, travels in shared files, and is written in the plain text and Word
+  exports (Markdown and PDF do not show indentation).
+- **Indentation from the scan.** When a page is transcribed, a line whose box starts clearly right of the
+  left margin but runs to the right margin is taken as the start of a paragraph and shown set in
+  (`pipeline.indent_from_boxes`). Short lines set in from both sides are left alone. Pages transcribed before
+  this keep their layout until transcribed again.
+- **Words searched for** in "Words in the text" are marked in the transcription and in the overlaid text. It
+  uses the browser's highlight feature, which leaves the text itself untouched; a WebKit older than Safari
+  17.2 simply shows no marks.
+- **The open page** in the page list has the violet as its own border, in place of the state-coloured one.
+
+### The page text as one text, one highlight style (0.19)
+
+- **Page text is edited as text.** The whole page is one editable text: click and drag across lines, Ctrl+A,
+  Shift with the arrow keys, type over a selection, delete across lines. What changed is worked out line by
+  line afterwards: a line whose words differ is an edit, a line that is gone or empty is removed (words left
+  from the end of a selection stay with their own line). It is saved when the cursor moves to another line,
+  on Enter (which goes on to the next line) and on leaving the text; Esc puts unsaved typing back. Ctrl+Z
+  inside the text is the text's own undo; outside it, the app's. Line by line view keeps a box per line.
+- **A selection over several lines** is shown as one area on the scan.
+- **One highlight.** The open page has a thin violet ring. The page being transcribed has the same violet
+  line with small white-rimmed beads travelling along it; the old pink and amber arcs are gone.
+- **Pages header.** "Accept all suggestions" is in the review colour. "Status colours" switches the pages'
+  state colours off and on; the open page's ring and the beads stay.
+- **Page list width** stops at 168 px, where a row still holds its number and longest label, and turns into
+  cards only once two full-width cards fit. While its edge is dragged, one page is held at its height.
+- **Review card.** No explanatory sentence above a suggestion; "Transcribed" and "Suggested"; "Keep
+  original". "Accept suggestion" and "Mark page checked" are green.
+
+### Deleting lines, leaving all as they are (0.18)
+
+- **Delete lines.** Emptying a line while typing in it removes the line. Ctrl- or Cmd-click lines in the
+  transcription to select several (Shift-click takes the run from the line the cursor is on), then "Delete N
+  lines" or the Delete key. "Delete line" is also in the bar under the text. All of it can be undone, and a
+  removal travels in shared files.
+- **Leave all as they are** sits next to "Leave as it is" on a line flagged with nothing suggested, and
+  settles every such line on the page at once.
+- **A page of nothing but [unclear]** is taken as a page with no writing (a blank leaf, a cover).
+- **A suggested title** is announced once, when it is made, not each time the document is opened.
+
+### Settings panel, highlighting, follow (0.17.1)
+
+- **Transcription settings** has two cards: the open page (instructions for the transcription model, the
+  instruction library, excluded areas, a part of the page) and "Whole document", folded until opened.
+  Explanations under the settings are hidden until "ⓘ Help" in the panel's header is switched on.
+- **The guide** from a settings button runs down both sides of the button from the middle of its top edge,
+  meets where the line leaves at the bottom, and the line ends a short way down each side of the panel.
+- **Review highlighting** (a tick box above the transcription) switches the marks of each line's state off
+  and on, in the text and on the scan. The choice is remembered.
+- **Follow the model** is on for every document unless it was switched off for that document.
+
+### Masks, folds and the page in progress (0.14)
+
+- **Find fold** (above the scan, and in the Transcribe again options) looks for a book's fold on the open page
+  at once. What it found stays in a strip under the scan until dismissed: where the fold is and how much is
+  masked, or that none was found. The whole-document button in Transcription settings leaves its result
+  under the button: pages looked at, pages with a fold, pages newly masked, pages left alone because their
+  masks were drawn by hand.
+- **The fold finder** (`layout.find_fold`) looks for a faint darker line in the outer two fifths of the
+  picture, in ten horizontal strips, and accepts it when at least six strips agree on one straight line. The
+  mask is a four-cornered shape that follows the line, so a leaning fold gets a leaning mask.
+- **When the fold is looked for.** Every transcription of a page that has no mask looks again, before the
+  page is sent: with "Always look for the fold", any fold found is masked; with the default setting, a fold
+  seen in at least eight of the ten strips is masked straight away, and a fainter one only if the model then
+  says the picture is an open book. A page whose mask you removed by hand is left alone until you press Find
+  fold or "Look for the fold on every page now".
+- **A page asked for animates at once** on its card ("Starting"), before the model has taken it up.
+- **Masks are shapes.** *Exclude area* places corners with clicks; the first corner again, a double-click or
+  Enter closes the shape, Backspace takes a corner back, Esc cancels. Corners snap to the picture's edges and
+  into line with other corners (Alt places one freely). A mask clicked on the scan shows its corners: drag
+  them, drag a small mark between two corners to make a new one, double-click a corner to remove it. A mask
+  that is edited becomes yours and is no longer replaced automatically.
+- **The page in progress** is marked by two arcs travelling round it, each a pink-to-amber core in a
+  near-black casing, so it shows on white panels and on the dark surround of a photograph.
+
+## Structure
+
+When the last page of a document is read (or when you ask), the model reads the transcription and proposes its
+sections, with titles and levels (`app/outline.py`). A long document is sent in parts of whole pages, each part
+told what was found before it. The document's first line always starts a section: if the model leaves the
+opening pages out, it is asked what they are.
+
+In the review, the far-left column lists the sections by name, down to a depth you choose (1 to 3 levels);
+clicking a name goes to its first page. Under the list is a folded **Structure** editor. It shows the whole
+structure as one text, one section per line:
+
+    # Vida de la madre Ana @ 1.1
+    ## Capitulo primero @ 3.1
+    ### De su niñez @ 3.14
+
+The number of `#` is the level, then the title, then `@ page.line` where the section starts. Edit titles,
+levels and places, delete a line to remove a section, add a line to make one ("Add at the selected line" writes
+it for the line selected on the page), then Apply (Ctrl+Enter). A line that cannot be understood is marked red
+and nothing is applied until it is fixed. The padlock at the right end of each line locks that section: the line
+is highlighted, every call of a rewrite is told the locked sections, and the answer is checked in code so a
+locked section keeps its place, level and title whatever the model returns.
+
+## Sharing and merging
+
+Export with **Include the source data** ticked saves a `.traslado` file: the document as it stands, finished
+or not, with its scans, structure, keyword list and full history, and the export in the chosen format in an
+`export` folder inside it (the file is a zip). Another Traslado user drops it on their library to review and edit
+it, and can let their own model transcribe the remaining pages.
+
+Dropping a file for a document you already have merges the two copies (`app/package.py`): histories are joined
+by change id, pages read on only one side come across, and every line takes the latest decision either person
+made. The file can go back and forth indefinitely. If both people change the same line, the later change wins
+and the earlier one stays in the history. If both let a model read the same page separately, only one reading
+can be kept (the one with more review work on it). Set your name in Settings so changes are attributed.
+
+## Temperature limit, speed and time left
+
+- **Temperature limit** (Settings): a GPU and a CPU limit in degrees C for this computer. Before each page the
+  app waits until the machine is 5 degrees below a limit it has reached. A model the app runs itself is also
+  paused in place mid-page (the process is stopped and continued), so one long page cannot overheat it.
+  Temperatures come from `nvidia-smi` where there is an NVIDIA card, from the Mac's own sensors on Apple
+  Silicon, and from the system's sensors on Linux (`app/thermal.py`). A model on another computer cannot be
+  measured from here: use "rest after every page" for that.
+- **Speed and time left.** After the first page with a model, the app knows its seconds per page (recent pages
+  count more) and shows the time left for each document, including documents queued ahead of it.
+
+## How it is made fast
+
+All structured calls go through `app/llm.py`, which applies the measured recipe from the Squeezer handoff:
+
+- **Squeezer compact grammar** (`app/vendor/squeezer.py`, unchanged): one Squeezer per schema, built once;
+  the wire schema and the format note are shown in the prompt; every answer comes back through `parse()`.
+- **Thinking off** (`chat_template_kwargs`) and temperature 0 on every call.
+- **MTP drafts** for the server the app starts: tried first, with a fallback to starting without, remembered
+  per model file (`app/llama_runtime.py`).
+- **Hard limits**: 300 characters per line and a bounded fix list in the grammar; a stream guard cuts a model
+  that starts repeating itself, and the one retry adds the DRY sampler. DRY is not used on first attempts,
+  because a faithful transcription may legitimately repeat.
+- **Prompt order for caching**: instruction, schema and document settings first, then the image, then the
+  draft, so a server's prompt cache re-reads as little as possible.
+- **The check pass writes only what it would change**, not the page again.
+- **Short field names** are a switch under Advanced, off by default, as the handoff asks.
+
+The processing screen shows tokens written and seconds for the last call, for before/after comparisons.
+
+## What has been checked, and what has not
+
+Checked here (Linux, no Mac, no real model), by `python tests/test_core.py` (19 checks) and by driving the
+interface in a headless browser against the stand-in model server:
+
+- the Squeezer self-test and the app's schemas; what is sent on a grammar server and on a JSON-mode server;
+- a document through import, both passes, review decisions and every export; the Word file and the searchable
+  PDF were reopened, and the PDF's hidden text was confirmed to sit on the measured line box;
+- line boxes on drawn test pages: a clean one, and one with a dark scanner bed, a gutter shadow, mirrored
+  show-through, a facing page at the edge and a tilt of up to 4 degrees; stray boxes and unlocated lines;
+  the numbered-box confirmation with a stand-in answer, including answers that must be refused;
+- reading a marked area, replacing its lines, page notes reaching both passes, and both surviving a merge;
+- screens redrawing in place: scroll position and elements unchanged through updates while pages are read
+  with a rest between them;
+- structure: one pass, a 40-page document sent in parts, locked sections sent with every part and kept;
+- sharing: a document passed between two libraries twice with changes on both sides, ending identical, with
+  one history; damaged and hostile files refused;
+- the temperature limit with simulated readings, and pausing and continuing a real process;
+- first launch without setup; the app-started server's logic with a stand-in binary;
+- every screen at 1280x860; the PyInstaller recipe and the frozen app's `--selfcheck` (on Linux).
+
+Not checked, because it needs a Mac, a real model or real manuscripts. Expect to find things here:
+
+- `build_mac.sh`: the app bundle, ad-hoc signing, the disk image, the llama.cpp download;
+- **everything about Windows packaging.** `build_win.ps1`, the Inno Setup recipe and the Windows half of
+  `fetch_llama.py` were written without a Windows machine or PowerShell to run them. The fetch was tried
+  against a made-up release only. Expect to fix things on the first run;
+- **the GitHub side.** `setup_repo.sh` and `release.sh` were run against a stand-in for `gh` and a local
+  repository, not against GitHub: the real sign-in, the "workflow" permission, repository creation and the
+  release workflow (`release.yml`) have never run. The update check was tried against a stand-in server, not
+  api.github.com;
+- the native window, the Save and Choose-file dialogs, the Keychain;
+- **the temperature limit on Windows.** Until 0.8.0 the model could only be paused in the middle of a call on
+  macOS and Linux, so on Windows the limit applied between calls only, and the structure pass (several long
+  calls with no pause between them when a document finishes) could run well past it. Now the model process is
+  suspended on Windows as well (the system call Task Manager's "Suspend" uses), and the structure pass and
+  the keyword passes wait to cool, and rest, between their parts. The Windows suspend was written without a
+  Windows machine to try it on. A model on a server the app did not start still cannot be paused mid-call;
+- **Ctrl-C with the window open.** Fixed by a route that does not depend on the main thread (which is inside
+  the window system while the window is open); tried here with a main thread held outside Python, not with a
+  real window on Windows;
+- **reading the Mac's temperature sensors.** The code uses the same system interface other monitoring tools
+  use, but it has never run on a Mac. Settings shows what it can read; if it shows nothing, the limit has no
+  effect and the rest-between-pages setting is the fallback;
+- pausing a llama-server that is using the GPU through Metal (pausing a process is standard; its effect on a
+  model mid-generation on Apple hardware is untested);
+- **the detector inside the Mac build.** The frozen app was built and self-checked with the detector on
+  Linux only. It adds `numpy` and `onnxruntime` (roughly 60 MB in the app). I could not confirm from here that
+  current `onnxruntime` releases still ship wheels for Intel Macs; if `pip` cannot install it there, pin an
+  older release in `requirements.txt`. Without it the app still runs and uses the ink measurement;
+- **line boxes on real manuscripts.** The detector was trained on printed and handwritten text in general,
+  not on early modern hands, and here it has only seen drawn pages in a modern font. Expect it to be much
+  better than before on page edges and show-through, and expect misses on very cursive or faded lines,
+  interlinear additions and marginalia; those are what the dashed edge and the drag box are for. On a tilted
+  page a box covers the whole slope of its line, so it is taller than the line;
+- **giving up a call on a real llama-server.** The app closes the connection at once; how quickly the server
+  then frees itself for the next call while it is still reading an image was not measured;
+- **fold finding on real photographs.** It is tested on drawn pages with a clean dark gap between the leaves.
+  A real gutter is a soft shadow, sometimes with the page curving into it; expect misses, and sometimes a
+  mask that starts a little early or late. A fold that leans is masked with an upright rectangle at its
+  average position. Whether a real model sets the "book" flag reliably is also untested; "Always look for the
+  fold" does not depend on it;
+- **how well a real model builds a keyword list, tags pages several at a time, or searches by meaning.** The
+  mechanics are tested with a stand-in; the quality is not. Several pages per call is faster but asks more of
+  the model: compare it with one page per call on a few pages before trusting it on a book;
+- whether a real model answers the numbered-box question well (it is used only when its answer is consistent);
+- how well a real model structures a real book, and whether its titles are good;
+- reading accuracy, the early modern Spanish rules, MTP drafts together with image input, and speed.
+
+## Layout
+
+    traslado.py              entry point
+    app/main.py              window, lifecycle, logging
+    app/server.py            local API (127.0.0.1 only, per-session token)
+    app/pipeline.py          the two passes, the worker thread, the connection test
+    app/llm.py               the model client: probe, grammar / JSON / free paths
+    app/llama_runtime.py     the llama-server the app starts and stops
+    app/models.py            finding models and their image projectors
+    app/schemas.py           the two schemas and prompts, and the early modern Spanish rules
+    app/detect.py            the text detector: where the lines of writing are
+    app/models/              the detector network (PP-OCRv4 det, Apache-2.0; see NOTICE.txt)
+    app/layout.py            matching lines to boxes; the older ink measurement (fallback)
+    app/outline.py           the structure pass: parts, prompts, locked sections
+    app/tags.py              keyword and entity lists, tagging pages, search by meaning
+    app/package.py           .traslado files: writing, checking, merging by history
+    app/thermal.py           temperature sensors
+    app/store.py             documents on disk
+    app/ingest.py            PDFs and images to pages
+    app/export.py            Word, PDF, Markdown, text
+    app/web/                 the interface (no build step, nothing loaded from the network)
+    app/vendor/squeezer.py   the Squeezer 0.7.0, unchanged
+    packaging/               build scripts (Mac, Windows), repository setup, release, PyInstaller and
+                             Inno Setup recipes, llama.cpp fetch, icon
+    app/repo.py              the GitHub repository this copy is published in (for the update check)
+    app/update.py            the update check
+    tests/                   checks and the stand-in model server
+
+Data: `~/Library/Application Support/Traslado`. Logs: `~/Library/Logs/Traslado` (`traslado.log`,
+`llama-server.log`). The access key for a remote server is kept in the macOS Keychain, never in a file or log.

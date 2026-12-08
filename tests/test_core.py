@@ -1,0 +1,1500 @@
+"""End-to-end checks of everything that does not need a Mac or a real model. Run:  python tests/test_core.py
+
+Covered: the Squeezer's own selftest; what the app sends on each kind of server (grammar / JSON-schema / free);
+the capability probe; a full document through both passes via the HTTP API; line decisions; pause, re-read and
+recovery from a model stuck repeating itself; every export format; the request token.
+"""
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+os.environ["TRASLADO_HOME"] = tempfile.mkdtemp(prefix="traslado-test-")
+os.environ.pop("TRASLADO_API_KEY", None)
+# The checks must come out the same on any computer, so they see none of this one's models, engines or keys:
+# an empty home folder (where LM Studio, Ollama, Hugging Face and llama.cpp keep models), no model folders from
+# the environment, an empty working folder, no llama-server from the PATH or a build made here, no Keychain.
+_EMPTY = tempfile.mkdtemp(prefix="traslado-home-")
+for _v in ("HOME", "USERPROFILE", "LOCALAPPDATA"):
+    os.environ[_v] = _EMPTY
+for _v in ("LLAMA_MODELS", "LLAMA_CACHE", "HF_HUB_CACHE", "HF_HOME", "OLLAMA_MODELS", "XDG_DATA_HOME", "TRASLADO_LLAMA_SERVER",
+           "TRASLADO_REPO", "TRASLADO_UPDATE_API"):
+    os.environ.pop(_v, None)
+os.environ["TRASLADO_NO_KEYCHAIN"] = "1"
+os.environ["TRASLADO_NO_LOCAL_ENGINE"] = "1"
+os.chdir(_EMPTY)
+
+import mock_llm                                            # noqa: E402
+from PIL import Image, ImageDraw, ImageFont                # noqa: E402
+
+from app import export as exporter, ingest, schemas        # noqa: E402
+from app.llm import Client, LLMError                       # noqa: E402
+from app.pipeline import apply_fixes, normalize_lines, place_lines      # noqa: E402
+from hard_page import hard_page                                           # noqa: E402
+from app.server import create_app                          # noqa: E402
+from app.vendor import squeezer as sqz                     # noqa: E402
+
+PASSED = []
+
+
+def ok(name):
+    PASSED.append(name)
+    print("  ok  " + name, flush=True)
+
+
+def page_image(w=1240, h=1754):
+    """The mock server's sample page, drawn where its line positions say."""
+    img = Image.new("RGB", (w, h), "#FBF8EF")
+    d = ImageDraw.Draw(img)
+    font = ImageFont.load_default(size=44)
+    for top, bottom, _role, text, _wrong in mock_llm.PAGE:
+        d.text((110, h * top / 1000 + 8), text, fill="#23314F", font=font)
+    return img
+
+
+def as_bytes(img, fmt="JPEG"):
+    buf = io.BytesIO()
+    img.save(buf, fmt)
+    return buf.getvalue()
+
+
+def wait_for(fn, what, limit=30):
+    t0 = time.time()
+    while time.time() - t0 < limit:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.1)
+    raise AssertionError("timed out waiting for " + what)
+
+
+def test_squeezer():
+    sqz.cmd_selftest(None)
+    for name, schema in (("read", schemas.READ_SCHEMA), ("check", schemas.CHECK_SCHEMA)):
+        for short in ("off", "auto", "all"):
+            sq = sqz.Squeezer(schema, "compact", short)
+            assert sq.grammar.startswith("root ::=")
+            sample = ({"lines": [{"top": 1, "bottom": 2, "role": "para", "text": 'He said "hi", twice'}]} if name == "read"
+                      else {"fixes": [{"line": 3, "kind": "name", "text": "Mrs. Albright"}]})
+            assert sq.parse(sq.encode(sample)) == sample, (name, short)
+    sq = sqz.Squeezer(schemas.READ_SCHEMA, "compact", "off")
+    assert "jchar{0,300}" in sq.grammar, "the line length limit must be a hard limit in the grammar"
+    ok("squeezer selftest; the app's two schemas round-trip in every key setting")
+
+
+def test_client_modes():
+    for plain in (False, True):
+        srv, st, url = mock_llm.start(plain=plain)
+        try:
+            c = Client(url)
+            caps = c.probe()
+            assert caps["grammar"] is (not plain), caps
+            assert caps["json_schema"] is True, caps
+            assert c.mode == ("json_schema" if plain else "grammar")
+            st.bodies.clear()
+            data, info = c.structured("read", schemas.READ_SCHEMA, schemas.READ_INSTRUCTION.format(guess=schemas.GUESS_BEST),
+                                      ingest.sample_image(), None, schemas.SYSTEM)
+            assert data["lines"][0]["text"] == mock_llm.SAMPLE_LINE
+            body = st.bodies[-1]
+            assert body["temperature"] == 0
+            parts = body["messages"][-1]["content"]
+            assert [p["type"] for p in parts] == ["text", "image_url"], "fixed text first, then the image"
+            if plain:
+                assert "grammar" not in body and body["response_format"]["type"] == "json_schema"
+            else:
+                assert body["grammar"].startswith("root ::=") and "response_format" not in body
+                assert body["chat_template_kwargs"] == {"enable_thinking": False}
+                assert "FORMAT: write the JSON on ONE line" in parts[0]["text"], "the Squeezer's note must be in the prompt"
+                assert "dry_multiplier" not in body, "DRY is for retries only"
+            # short keys: the wire schema and legend go in the prompt, the answer comes back with ordinary keys
+            data, info = c.structured("read", schemas.READ_SCHEMA, schemas.READ_INSTRUCTION.format(guess=schemas.GUESS_BEST),
+                                      ingest.sample_image(), None, schemas.SYSTEM, short_keys=True)
+            assert data["lines"][0]["text"] == mock_llm.SAMPLE_LINE and set(data["lines"][0]) == {"top", "bottom", "role", "text"}
+            assert c.squeezer("read", schemas.READ_SCHEMA) is c.squeezer("read", schemas.READ_SCHEMA), "one Squeezer per schema"
+        finally:
+            srv.shutdown()
+    try:
+        Client("http://127.0.0.1:9").probe()
+        raise AssertionError("an unreachable server must raise")
+    except LLMError as e:
+        assert e.retryable
+    ok("client: grammar on llama.cpp-like servers, JSON-schema fallback elsewhere, short keys, unreachable server")
+
+
+def test_free_mode_parse():
+    from app.llm import _strip_wrapping
+    assert json.loads(_strip_wrapping('<think>hm</think>Here:\n```json\n{"a": 1}\n```')) == {"a": 1}
+    ok("free mode: thinking blocks and code fences are stripped")
+
+
+def test_line_logic():
+    raw = [{"top": t, "bottom": b, "role": r, "text": w or x} for t, b, r, x, w in mock_llm.PAGE]
+    lines, hints = normalize_lines(raw)
+    assert [ln["id"] for ln in lines] == list(range(1, 9)) and len(hints) == 8
+    assert place_lines(lines, hints, None)[0] == "model" and lines[0]["top"] == 60, "without an image the model's positions are the fallback"
+    assert not any(ln["box_ok"] for ln in lines), "positions taken from the model are never marked as confirmed"
+    apply_fixes(lines, [{"line": 3, "kind": "number", "text": "spacing about 6 inches apart."},
+                        {"line": 1, "kind": "word", "text": lines[0]["draft"]},        # same as the draft: not a fix
+                        {"line": 99, "kind": "word", "text": "x"}])                    # no such line
+    assert [ln["status"] for ln in lines] == ["ok", "ok", "flag", "ok", "ok", "ok", "flag", "ok"]
+    assert lines[6]["suggest"] is None, "an [unclear] line with no suggestion is still flagged"
+    bad, hints = normalize_lines([{"top": 900, "bottom": 950, "role": "x", "text": "a"}, {"top": 10, "bottom": 5, "role": "text", "text": "b"}])
+    assert place_lines(bad, hints, None)[0] is None and bad[0]["top"] is None and bad[0]["role"] == "text"
+    ok("line logic: fixes become flags; unusable positions are dropped")
+
+
+def test_line_boxes():
+    """Boxes are located on the image and matched to the model's lines, checked against the text. So a model
+    that reports shifted or rescaled positions, a stray box off the page, or a line that was not located do
+    not move the highlights off the writing."""
+    from app import detect, layout
+    from app.pipeline import apply_confirmation, marked_image, region_lines, replace_region
+    img = page_image()
+    texts = [t[3] for t in mock_llm.PAGE]
+    # the simple ink measurement (the fallback when the detector cannot load)
+    ink = layout.detect_lines(img)
+    assert len(ink) == 8, ink
+    assert layout.detect_lines(Image.new("RGB", (800, 1100), "#EFE6CF")) == [] and layout.align([None, None], []) == ([None, None], 0.0, [False, False])
+    # the detector
+    assert detect.available(), "the text detector model is part of the app"
+    boxes = detect.lines(img)
+    assert len(boxes) == 8, boxes
+    for bx, (top, _bottom, _r, text, _w) in zip(boxes, mock_llm.PAGE):
+        assert abs(bx["top"] - (top + 8)) <= 12 and 15 <= bx["bottom"] - bx["top"] <= 50, bx
+        assert 60 <= bx["left"] <= 100, bx                       # the writing starts at 110 of 1240 pixels
+    widths = [bx["right"] - bx["left"] for bx in boxes]
+    order = sorted(range(8), key=lambda k: len(texts[k]))
+    assert widths[order[0]] < widths[order[-1]] - 100, "left and right edges follow each line: a short line gets a short box"
+    # the model's positions: shifted down by a third of the page and on another scale
+    raw = [{"top": t * 1.6 + 300, "bottom": b * 1.6 + 300, "role": r, "text": x} for t, b, r, x, _w in mock_llm.PAGE]
+    lines, hints = normalize_lines(raw)
+    kind, doubt, located = place_lines(lines, hints, img)
+    assert kind == "image" and not doubt and len(located) == 8
+    assert [ln["top"] for ln in lines] == [bx["top"] for bx in boxes] and all(ln["box_ok"] for ln in lines)
+    assert [ln["right"] for ln in lines] == [bx["right"] for bx in boxes]
+    # stray boxes: one above the page (a page edge), one short one in the middle. The text decides.
+    stray = ([{"top": 5, "bottom": 30, "left": 400, "right": 470}] + boxes[:4]
+             + [{"top": boxes[3]["bottom"] + 4, "bottom": boxes[4]["top"] - 4, "left": 900, "right": 980}] + boxes[4:])
+    placed, share, agree = layout.align(hints, stray, texts)
+    assert [x["top"] for x in placed] == [bx["top"] for bx in boxes] and share == 1.0 and all(agree)
+    placed, share, agree = layout.align([None] * 8, stray, texts)
+    assert [x["top"] for x in placed] == [bx["top"] for bx in boxes], "also with no positions from the model at all"
+    # a line that was not located gets a box between its neighbours, marked as not confirmed
+    placed, share, agree = layout.align(hints, boxes[:3] + boxes[4:], texts)
+    assert share == 7 / 8 and all(placed) and boxes[2]["bottom"] <= placed[3]["top"] < placed[3]["bottom"] <= boxes[4]["top"]
+    assert agree == [True, True, True, False, True, True, True, True]
+    # a hard page: tilted, with the scanner bed, the gutter shadow, writing showing through and a facing page
+    for tilt in (0.0, 2.5, -2.0):
+        hard, truth = hard_page(tilt=tilt)
+        found = detect.lines(hard)
+        assert len(found) == len(truth) == 8, (tilt, found)
+        for f, (_text, x0, y0, x1, y1) in zip(found, truth):      # truth is where the line was drawn before tilting
+            slack = 12 if tilt == 0 else 60
+            assert abs((f["top"] + f["bottom"]) / 2 - (y0 + y1) / 2) <= slack, (tilt, f, y0, y1)
+            assert abs(f["left"] - x0) <= slack and abs(f["right"] - x1) <= slack, (tilt, f, x0, x1)
+    # the confirmation: the page with numbered boxes, and the model's answer used only when it is usable
+    path = os.path.join(os.environ["TRASLADO_HOME"], "marked-test.jpg")
+    img.save(path, "JPEG")
+    assert marked_image(path, stray, 1200)[:2] == b"\xff\xd8"
+    lines, hints = normalize_lines(raw)
+    assert apply_confirmation(lines, stray, [2, 3, 4, 5, 7, 8, 9, 10]) and [ln["top"] for ln in lines] == [bx["top"] for bx in boxes]
+    lines[0]["top"] = 1
+    assert not apply_confirmation(lines, stray, [1, 1, 1, 1, 1, 1, 1, 1]) and not apply_confirmation(lines, stray, [9, 8, 7, 6, 5, 4, 3, 2])
+    assert not apply_confirmation(lines, stray, [1, 2, 3]) and not apply_confirmation(lines, stray, "x") and lines[0]["top"] == 1
+    # lines read from a part of the page land in page coordinates; replaced lines go, the others keep their ids
+    part, _h = normalize_lines([{"top": 200, "bottom": 450, "role": "text", "text": "uno"}, {"top": 550, "bottom": 800, "role": "text", "text": "dos"}])
+    region_lines(part, {"x0": 100, "y0": 400, "x1": 600, "y1": 500}, None)
+    assert [(ln["top"], ln["bottom"], ln["left"], ln["right"]) for ln in part] == [(420, 445, 100, 600), (455, 480, 100, 600)]
+    page = {"lines": [{"id": k, "top": k * 100} for k in range(1, 6)]}
+    fresh = replace_region(page, [3, 4], part)
+    assert [ln["id"] for ln in page["lines"]] == [1, 2, 6, 7, 5] and [ln["id"] for ln in fresh] == [6, 7]
+    ok("line boxes: located by the detector with real left and right edges, matched to the text; strays and gaps handled")
+
+
+def read_heads(st):
+    """The fixed first part of every page-reading call the stand-in server received."""
+    out = []
+    for body in st.bodies:
+        content = body["messages"][-1]["content"]
+        head = content[0]["text"] if isinstance(content, list) else ""
+        if "Transcribe this page" in head or "Check a transcription" in head:
+            out.append(head)
+    return out
+
+
+def test_app_flow():
+    srv, st, url = mock_llm.start()
+    app = create_app()
+    app.engine.start()
+    cl = app.test_client()
+    H = {"X-Traslado-Token": app.token}
+    get_doc = lambda i: cl.get(f"/api/docs/{i}", headers=H).get_json()
+    try:
+        assert cl.get("/api/state").status_code == 403, "requests without the token are refused"
+        assert cl.get("/api/state", headers=H, base_url="http://evil.example").status_code == 403, "other hosts are refused"
+        s = cl.get("/api/state", headers=H).get_json()
+        assert s["backend"]["mode"] == "managed", "a new installation assumes the model runs here, with no setup screen"
+        assert cl.get("/api/docs", headers=H).get_json()["docs"] == [], "the library works before any model is set up"
+        r = cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": "http://127.0.0.1:9"}).get_json()
+        assert r["ok"] is False and "No answer" in r["message"]
+        r = cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1", "key": "secret-key"}).get_json()
+        assert r["ok"] is True, r
+        assert r["caps"]["mode"] == "grammar" and r["state"]["has_key"]
+        assert st.bodies and all("secret-key" not in json.dumps(b) for b in st.bodies)
+        with open(os.path.join(os.environ["TRASLADO_HOME"], "settings.json")) as f:
+            assert "secret-key" not in f.read(), "the key is never written to the settings file"
+        cl.post("/api/settings", headers=H, json={"user_name": "Ana"})
+        st.bodies.clear()
+
+        # import: a two-page PDF and a PNG -> one document with three pages
+        img = page_image()
+        pdf = io.BytesIO()
+        img.save(pdf, "PDF", save_all=True, append_images=[img])
+        r = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(pdf.getvalue()), "Garden notebook.pdf"),
+                                                            (io.BytesIO(as_bytes(img, "PNG")), "extra.png")]},
+                    content_type="multipart/form-data")
+        assert r.status_code == 200, r.get_data(as_text=True)
+        doc_id = r.get_json()["doc"]["id"]
+        assert r.get_json()["doc"]["pages"] == 3 and r.get_json()["doc"]["name"] == "Garden notebook"
+        bad = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(b"not a picture"), "notes.xyz")]},
+                      content_type="multipart/form-data")
+        assert bad.status_code == 400 and "not a PDF or an image" in bad.get_json()["error"]
+
+        got = wait_for(lambda: (lambda d: d if d["summary"]["ready"] == 3 and d["summary"]["outline"] == "ready" else None)(get_doc(doc_id)),
+                       "three pages read and checked, and the structure worked out")
+        doc = got["doc"]
+        assert doc["options"]["period"] is True, "the early modern Spanish rules are on for a new document"
+        heads = read_heads(st)
+        assert len(heads) == 6 and all("early modern Spanish manuscript" in t and "d[ic]ho" in t and "Never modernise" in t for t in heads)
+        p1 = doc["pages"][0]
+        assert [ln["status"] for ln in p1["lines"]] == ["ok", "ok", "flag", "ok", "flag", "ok", "flag", "ok"], p1["lines"]
+        assert p1["lines"][2]["suggest"] == {"text": "spacing about 6 inches apart.", "kind": "number"}
+        assert p1["lines"][2]["text"] == "spacing about 8 inches apart.", "nothing changes until the user decides"
+        assert p1["boxes"] == "image" and 60 <= p1["lines"][0]["top"] <= 76 and p1["lines"][0]["right"] > 400, p1["lines"][0]
+        assert p1["stats"]["read"]["mode"] == "grammar" and p1["rev"] == 1 and p1["rid"]
+        assert cl.get(f"/api/docs/{doc_id}/pages/1/image?t={app.token}").mimetype == "image/jpeg"
+        assert cl.get(f"/api/docs/{doc_id}/pages/1/image").status_code == 403
+
+        # speed: measured from the first pages, and used to say how long the rest will take
+        sp = got["engine"]["speed"]
+        assert sp and sp["pages"] == 3 and sp["sec_per_page"] >= 0 and got["summary"]["eta"] is None, sp
+        from app.store import Store
+        waiting = dict(doc, pages=[dict(p, state=s_) for p, s_ in zip(doc["pages"], ("ready", "checking", "waiting"))])
+        assert Store.summary(waiting, 40.0, ahead=2.0)["eta"] == round((0.3 + 1.0 + 2.0) * 40), "own pages plus the queue ahead"
+        assert Store.summary(dict(waiting, paused=True), 40.0)["eta"] is None and Store.summary(waiting, None)["eta"] is None
+
+        # decisions, each recorded with who made it
+        act = lambda lid, **kw: cl.post(f"/api/docs/{doc_id}/pages/1/lines/{lid}", headers=H, json=kw).get_json()["doc"]["pages"][0]["lines"][lid - 1]
+        ln = act(3, action="accept")
+        assert (ln["text"], ln["status"]) == ("spacing about 6 inches apart.", "fixed")
+        ln = act(5, action="keep")
+        assert (ln["text"], ln["status"]) == ("Mrs. Allbright says frost is likely", "kept")
+        ln = act(7, action="edit", text="Check again Thursday - bring  twine ")
+        assert (ln["text"], ln["status"]) == ("Check again Thursday - bring twine", "edited")
+        ln = act(5, action="reopen")
+        assert ln["status"] == "flag"
+        assert cl.get("/api/docs", headers=H).get_json()["docs"][0]["flags"] == 1 + 3 + 3
+        hist = cl.get(f"/api/docs/{doc_id}/history?page=1&line=5", headers=H).get_json()["history"]
+        assert [(e["who"], e["data"]["action"], e["data"]["status"]) for e in hist] == [("Ana", "keep", "kept"), ("Ana", "reopen", "flag")]
+
+        # exports follow the structure: the first line of each page is a section in the stand-in model's answer
+        prev = cl.get(f"/api/docs/{doc_id}/preview?layout=reflow&page=1", headers=H).get_json()
+        whole = cl.get(f"/api/docs/{doc_id}/preview?layout=reflow&page=1&all=1", headers=H).get_json()
+        assert prev["sheets"] is None and [x["n"] for x in whole["sheets"]] == list(range(1, whole["pages"] + 1)) and whole["sheets"][0]["blocks"] == prev["blocks"] and whole["sheets"][0]["w"] > 0
+        assert [b["type"] for b in prev["blocks"]] == ["section", "para", "para", "para"], prev["blocks"]
+        assert prev["unreviewed"] == 7
+        md = cl.post(f"/api/docs/{doc_id}/export", headers=H, json={"format": "md", "layout": "reflow"}).get_data(as_text=True)
+        assert "## March 14 - Seed trial, bed 3" in md
+        assert "Sowed 24 rows of the heirloom beans, spacing about 6 inches apart. Soil was still cold; covered with straw." in md
+        assert "<mark>Mrs. Allbright says frost is likely</mark> until the first week of April." in md
+        txt = cl.post(f"/api/docs/{doc_id}/export", headers=H, json={"format": "txt", "layout": "lines", "mark": False}).get_data(as_text=True)
+        assert "spacing about 6 inches apart.\nSoil was still cold; covered with straw.\n" in txt and "[?]" not in txt
+        import docx
+        r = cl.post(f"/api/docs/{doc_id}/export", headers=H, json={"format": "docx", "layout": "reflow", "images": True})
+        d = docx.Document(io.BytesIO(r.get_data()))
+        assert any("spacing about 6 inches apart." in p.text for p in d.paragraphs) and len(d.inline_shapes) == 3
+        import pypdfium2 as pdfium
+        r = cl.post(f"/api/docs/{doc_id}/export", headers=H, json={"format": "pdf"})
+        out = pdfium.PdfDocument(r.get_data())
+        assert len(out) == 3
+        tp = out[0].get_textpage()
+        hidden = tp.get_text_range()
+        assert "spacing about 6 inches apart." in hidden and "long-handled hoe" in hidden, hidden
+        # the hidden text sits on its written line: the first line's box in the PDF matches the measured box
+        w_pt, h_pt = out[0].get_size()
+        l, b, r_, t = tp.get_rect(0) if tp.count_rects() else (0, 0, 0, 0)
+        box = p1["lines"][0]
+        assert abs((h_pt - t) / h_pt * 1000 - box["top"]) < 25 and abs(l / w_pt * 1000 - box["left"]) < 15 \
+            and abs(r_ / w_pt * 1000 - box["right"]) < 25, ((l, b, r_, t), box)
+
+        # re-read, pause, document settings
+        cl.post(f"/api/docs/{doc_id}/pages/2/reread", headers=H)
+        wait_for(lambda: get_doc(doc_id)["summary"]["ready"] == 3, "page 2 read again")
+        assert get_doc(doc_id)["doc"]["pages"][1]["rev"] == 2
+        cl.patch(f"/api/docs/{doc_id}", headers=H, json={"paused": True, "options": {"kind": "letters", "hints": "Albright, Thursday", "period": False}})
+        cl.post(f"/api/docs/{doc_id}/pages/3/reread", headers=H)
+        time.sleep(1.0)
+        assert get_doc(doc_id)["doc"]["pages"][2]["state"] == "waiting", "a paused document is left alone"
+        st.bodies.clear()
+        cl.patch(f"/api/docs/{doc_id}", headers=H, json={"paused": False})
+        wait_for(lambda: get_doc(doc_id)["summary"]["ready"] == 3, "page 3 after resume")
+        heads = read_heads(st)
+        assert len(heads) == 2 and all("handwritten letter" in t and "Albright, Thursday" in t for t in heads), "document settings reach the prompt"
+        assert not any("early modern Spanish" in t for t in heads), "the period rules can be switched off for a document"
+        cl.patch(f"/api/docs/{doc_id}", headers=H, json={"options": {"period": True, "abbrev": "keep"}})
+        assert "do not expand them" in schemas.doc_context(get_doc(doc_id)["doc"]["options"])
+        r2 = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(as_bytes(img, "PNG")), "second.png")]}, content_type="multipart/form-data")
+        o2 = get_doc(r2.get_json()["doc"]["id"])["doc"]["options"]
+        assert o2["period"] is True and o2["abbrev"] == "keep" and o2["kind"] == "letters" and o2["hints"] == "", o2
+        cl.delete(f"/api/docs/{r2.get_json()['doc']['id']}", headers=H)
+
+        # structure: edit it, lock a section, have the model rewrite the rest around it
+        secs = get_doc(doc_id)["doc"]["outline"]["sections"]
+        assert [(x["page"], x["line"], x["level"]) for x in secs] == [(1, 1, 1), (2, 1, 1), (3, 1, 1)] and not any(x["locked"] for x in secs)
+        secs[1].update(title="Segunda parte, de mi mano", level=2, locked=True, by="user")
+        secs.append({"title": "Sobre la helada", "level": 3, "page": 1, "line": 5, "locked": True, "by": "user"})
+        secs.append({"title": "Una mas", "level": 2, "page": 3, "line": 4, "locked": False, "by": "user"})
+        saved = cl.put(f"/api/docs/{doc_id}/outline", headers=H, json={"sections": secs}).get_json()["doc"]["outline"]["sections"]
+        assert [(x["page"], x["line"]) for x in saved] == [(1, 1), (1, 5), (2, 1), (3, 1), (3, 4)]
+        st.bodies.clear()
+        cl.post(f"/api/docs/{doc_id}/outline/build", headers=H)
+        after = wait_for(lambda: (lambda d: d["doc"]["outline"] if d["summary"]["outline"] == "ready" and st.bodies else None)(get_doc(doc_id)), "the rewrite")["sections"]
+        sent = st.bodies[-1]["messages"][-1]["content"][-1]["text"]
+        assert "LOCKED SECTIONS" in sent and "2.1 level 2: Segunda parte, de mi mano" in sent and "1.5 level 3: Sobre la helada" in sent, sent[:400]
+        assert "image_url" not in json.dumps(st.bodies[-1]), "the structure pass reads the text, not the images"
+        kept = {(x["page"], x["line"]): x for x in after}
+        assert kept[(2, 1)]["title"] == "Segunda parte, de mi mano" and kept[(2, 1)]["level"] == 2 and kept[(2, 1)]["locked"]
+        assert kept[(1, 5)]["title"] == "Sobre la helada" and kept[(1, 5)]["locked"]
+        assert (3, 4) not in kept and kept[(1, 1)]["by"] == "model", "what was not locked is the model's to rewrite"
+        assert kept[(2, 1)]["id"] == saved[2]["id"], "a locked section keeps its identity"
+        md = cl.post(f"/api/docs/{doc_id}/export", headers=H, json={"format": "md", "layout": "reflow"}).get_data(as_text=True)
+        assert "#### Sobre la helada\n\n<mark>Mrs. Allbright says frost is likely</mark>" in md, md[:600]
+        early = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(as_bytes(img, "PNG")), "early.png")]}, content_type="multipart/form-data").get_json()["doc"]["id"]
+        cl.patch(f"/api/docs/{early}", headers=H, json={"paused": True})
+        time.sleep(0.3)
+        if not any(p["lines"] for p in get_doc(early)["doc"]["pages"]):
+            assert cl.post(f"/api/docs/{early}/outline/build", headers=H).status_code == 400, "no structure before any page is read"
+        cl.delete(f"/api/docs/{early}", headers=H)
+
+        assert cl.patch(f"/api/docs/{doc_id}/pages/1", headers=H, json={"checked": True}).get_json()["summary"]["checked"] == 1
+        app.doc_id = doc_id
+        ok("app: library without setup, import, both passes, measured boxes, speed, decisions with history, exports, structure with locks")
+        test_sharing(app, cl, H, doc_id)
+        assert cl.delete(f"/api/docs/{doc_id}", headers=H).get_json()["ok"]
+        assert cl.get(f"/api/docs/{doc_id}", headers=H).status_code == 404
+    finally:
+        app.engine.shutdown()
+        srv.shutdown()
+
+
+def test_sharing(app_a, a, HA, doc_id):
+    """Ana shares a document, Beatriz reviews her copy, both keep working, and the file goes back: each side
+    ends with both people's changes and one history."""
+    from app.settings import Settings
+    from app.store import Store
+    home_b = tempfile.mkdtemp(prefix="traslado-b-")
+    set_b = Settings(os.path.join(home_b, "settings.json"))
+    set_b.update({"user_name": "Beatriz", "backend": {"mode": "remote", "url": "http://127.0.0.1:9"}})
+    app_b = create_app(set_b, Store(os.path.join(home_b, "docs")))
+    b, HB = app_b.test_client(), {"X-Traslado-Token": app_b.token}
+    share = lambda cl, H, i: cl.post(f"/api/docs/{i}/export", headers=H, json={"format": "traslado"})
+    send = lambda cl, H, data, name="Garden notebook.traslado": cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(data), name)]},
+                                                                         content_type="multipart/form-data")
+    r = share(a, HA, doc_id)
+    assert "Garden notebook.traslado" in r.headers["Content-Disposition"]
+    file_1 = r.get_data()
+    r = send(b, HB, file_1).get_json()
+    assert r["shared"] and "opened, shared by Ana" in r["messages"][0], r
+    bid = r["doc"]["id"]
+    db = b.get(f"/api/docs/{bid}", headers=HB).get_json()["doc"]
+    da = a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]
+    assert db["uid"] == da["uid"] and bid != doc_id
+    assert [[(l["text"], l["status"]) for l in p["lines"]] for p in db["pages"]] == [[(l["text"], l["status"]) for l in p["lines"]] for p in da["pages"]]
+    assert [s["title"] for s in db["outline"]["sections"]] == [s["title"] for s in da["outline"]["sections"]]
+    assert b.get(f"/api/docs/{bid}/pages/2/image?t={app_b.token}").mimetype == "image/jpeg", "the scans travel with the file"
+    # Beatriz reviews: a line on page 1, a line on page 2, marks page 2 checked, renames a section
+    b.post(f"/api/docs/{bid}/pages/1/lines/5", headers=HB, json={"action": "edit", "text": "Mrs. Albright says frost is likely"})
+    b.post(f"/api/docs/{bid}/pages/2/lines/3", headers=HB, json={"action": "accept"})
+    b.patch(f"/api/docs/{bid}/pages/2", headers=HB, json={"checked": True})
+    # meanwhile Ana changes another line, and the same line 5 earlier than Beatriz does not happen: hers is later
+    time.sleep(0.01)
+    a.post(f"/api/docs/{doc_id}/pages/3/lines/7", headers=HA, json={"action": "keep"})
+    a.post(f"/api/docs/{doc_id}/pages/1/lines/3", headers=HA, json={"action": "edit", "text": "spacing about six inches apart."})
+    file_2 = share(b, HB, bid).get_data()
+    r = send(a, HA, file_2).get_json()
+    assert "merged" in r["messages"][0] and "Beatriz" in r["messages"][0] and r["doc"]["id"] == doc_id, r
+    da = a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]
+    line = lambda d, p, l: (d["pages"][p - 1]["lines"][l - 1]["text"], d["pages"][p - 1]["lines"][l - 1]["status"])
+    assert line(da, 1, 5) == ("Mrs. Albright says frost is likely", "edited"), "her change arrives"
+    assert line(da, 2, 3) == ("spacing about 6 inches apart.", "fixed") and da["pages"][1]["checked"] is True
+    assert line(da, 3, 7)[1] == "kept" and line(da, 1, 3) == ("spacing about six inches apart.", "edited"), "and the local ones stay"
+    assert len(a.get("/api/docs", headers=HA).get_json()["docs"]) == 1, "merged into the same document, not added as a second one"
+    full = a.get(f"/api/docs/{doc_id}/history", headers=HA).get_json()["history"]
+    assert {"Ana", "Beatriz"} <= {e["who"] for e in full} and len({e["id"] for e in full}) == len(full)
+    assert [e["kind"] for e in full if e["kind"] in ("shared", "opened", "merge")] == ["shared", "opened", "shared", "merge"]
+    assert "nothing new" in send(a, HA, file_2).get_json()["messages"][0], "opening the same file twice changes nothing"
+    # and back again: Beatriz gets Ana's changes, and both copies now say the same thing
+    r = send(b, HB, share(a, HA, doc_id).get_data()).get_json()
+    assert "merged" in r["messages"][0] and "Ana" in r["messages"][0]
+    db = b.get(f"/api/docs/{bid}", headers=HB).get_json()["doc"]
+    da = a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]
+    same = lambda d: [[(l["text"], l["status"]) for l in p["lines"]] + [p["checked"]] for p in d["pages"]]
+    assert same(da) == same(db)
+    # a line's earlier text can be put back from its history
+    was = [e for e in full if e["page"] == 1 and e["line"] == 3 and e["kind"] == "line"][0]["data"]["text"]
+    a.post(f"/api/docs/{doc_id}/pages/1/lines/3", headers=HA, json={"action": "restore", "text": was})
+    assert line(a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"], 1, 3)[0] == was
+    # files that are not what they claim
+    assert send(a, HA, b"PK\x03\x04 not a zip").status_code == 400
+    import zipfile
+    evil = io.BytesIO()
+    with zipfile.ZipFile(evil, "w") as z:
+        z.writestr("manifest.json", json.dumps({"format": "traslado-document", "version": 1}))
+        z.writestr("doc.json", json.dumps({"uid": "u", "name": "x", "pages": [{"state": "ready", "lines": [{"text": "a"}]}]}))
+        z.writestr("../../escape.txt", "x")
+    r = send(a, HA, evil.getvalue())
+    assert r.status_code == 400 and "image of page 1 is missing" in r.get_json()["error"]
+    assert not os.path.exists(os.path.join(os.path.dirname(os.environ["TRASLADO_HOME"]), "escape.txt"))
+    ok("sharing: a document goes back and forth, both sides keep every change and one history; bad files are refused")
+
+    # -- the export with its source data: a Traslado file that also carries the export itself
+    import zipfile
+    r = a.post(f"/api/docs/{doc_id}/export", headers=HA, json={"format": "md", "source": True})
+    assert r.headers["Content-Disposition"].count(".traslado"), r.headers
+    z = zipfile.ZipFile(io.BytesIO(r.get_data()))
+    assert "doc.json" in z.namelist() and any(x.startswith("export/") and x.endswith(".md") for x in z.namelist()), z.namelist()
+    assert send(b, HB, r.get_data()).get_json()["shared"], "a file with an export inside still opens"
+
+    # -- several lines at once (accept all), and putting them back exactly (undo)
+    d = a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]
+    pg = next(p for p in d["pages"] if len(p["lines"]) >= 2)
+    n, was = pg["n"], [(l["id"], l["text"], l["status"]) for l in pg["lines"][:2]]
+    lines = lambda: {l["id"]: l for l in a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]["pages"][n - 1]["lines"]}
+    post = lambda body: a.post(f"/api/docs/{doc_id}/pages/{n}/lines", headers=HA, json=body)
+    assert post({"rid": pg.get("rid") or "", "changes": [{"id": i, "action": "edit", "text": f"cambio {i}"} for i, _t, _s in was]}).status_code == 200
+    assert all(lines()[i]["text"] == f"cambio {i}" and lines()[i]["status"] == "edited" for i, _t, _s in was)
+    assert post({"rid": "another-reading", "changes": [{"id": was[0][0], "action": "keep"}]}).status_code == 409, "a step for an older reading is refused"
+    assert post({"changes": [{"id": was[0][0], "action": "keep"}, {"id": 99999, "action": "keep"}]}).status_code == 409
+    assert lines()[was[0][0]]["text"] == f"cambio {was[0][0]}", "all or nothing"
+    assert post({"changes": [{"id": i, "action": "set", "text": t, "status": s} for i, t, s in was]}).status_code == 200
+    assert all((lines()[i]["text"], lines()[i]["status"]) == (t, s) for i, t, s in was), "undo puts text and status back exactly"
+    assert post({"changes": [{"id": was[0][0], "action": "set", "text": "x", "status": "nonsense"}]}).status_code == 200
+    assert lines()[was[0][0]]["text"] == was[0][1], "an unknown status changes nothing"
+
+    # -- the review alone, again: the check pass without a new transcription; decided lines keep their text
+    assert a.post(f"/api/docs/{doc_id}/recheck", headers=HA, json={"pages": []}).status_code == 400
+    keep_id = was[0][0]
+    post({"changes": [{"id": keep_id, "action": "edit", "text": "decidido a mano"}]})
+    rev = a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]["pages"][n - 1].get("rid")
+    r = a.post(f"/api/docs/{doc_id}/recheck", headers=HA, json={"pages": [n]}).get_json()
+    pgn = r["doc"]["pages"][n - 1]
+    assert r["rechecked"] == [n] and len(pgn["lines"]) == len(pg["lines"]) and pgn.get("rid") == rev, r.get("rechecked")
+    wait_for(lambda: a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]["pages"][n - 1]["state"] == "ready", "the review to be done again", 60)
+    assert lines()[keep_id]["text"] == "decidido a mano" and lines()[keep_id]["status"] == "edited", "a line decided by hand keeps its text"
+    post({"changes": [{"id": keep_id, "action": "set", "text": was[0][1], "status": was[0][2]}]})
+
+    # -- lines taken off a page and put back (undo); a page of nothing but [unclear] is a page with no writing
+    from app.pipeline import all_unclear
+    assert all_unclear([{"text": "[unclear]"}, {"text": "[Unclear] . [unclear]"}]) and not all_unclear([{"text": "[unclear]"}, {"text": "Año de 1790"}])
+    full = a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]["pages"][n - 1]["lines"]
+    gone = [full[0], full[1]]
+    r = a.post(f"/api/docs/{doc_id}/pages/{n}/lines/remove", headers=HA, json={"ids": [x["id"] for x in gone]})
+    now = r.get_json()["doc"]["pages"][n - 1]["lines"]
+    assert r.status_code == 200 and [x["id"] for x in now] == [x["id"] for x in full[2:]]
+    assert a.post(f"/api/docs/{doc_id}/pages/{n}/lines/remove", headers=HA, json={"ids": [gone[0]["id"]]}).status_code == 409
+    packed = a.post(f"/api/docs/{doc_id}/export", headers=HA, json={"format": "traslado"}).get_data()
+    got_b = send(b, HB, packed).get_json()
+    b_lines = b.get(f"/api/docs/{got_b['doc']['id']}", headers=HB).get_json()["doc"]["pages"][n - 1]["lines"]
+    assert [x["id"] for x in b_lines] == [x["id"] for x in full[2:]], "the removal travels in a shared file"
+    r = a.post(f"/api/docs/{doc_id}/pages/{n}/lines/insert", headers=HA, json={"items": [{"at": 0, "line": gone[0]}, {"at": 1, "line": gone[1]}]})
+    back = r.get_json()["doc"]["pages"][n - 1]["lines"]
+    assert [(x["id"], x["text"], x["status"]) for x in back] == [(x["id"], x["text"], x["status"]) for x in full], "put back exactly"
+    assert len(a.post(f"/api/docs/{doc_id}/pages/{n}/lines/insert", headers=HA, json={"items": [{"at": 0, "line": gone[0]}]}).get_json()["doc"]["pages"][n - 1]["lines"]) == len(full), "never twice"
+
+    # -- layout: a new paragraph, an indentation, a line broken in two; indentation found from the lines' boxes
+    from app.pipeline import indent_from_boxes
+    mk = lambda left, right=950, role="text": {"role": role, "box_ok": True, "left": left, "right": right, "top": 0, "bottom": 10}
+    found = indent_from_boxes([mk(100), mk(180), mk(102), mk(98), mk(300, 700), mk(101), mk(160, 950, "heading"), mk(99, 400)])
+    assert [(x["role"], x.get("indent", 0)) for x in found] == [("text", 0), ("para", 1), ("text", 0), ("text", 0), ("text", 0), ("text", 0), ("heading", 0), ("text", 0)], found
+    L = lambda: a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]["pages"][n - 1]["lines"]
+    tgt = L()[2]
+    a.post(f"/api/docs/{doc_id}/pages/{n}/lines/{tgt['id']}", headers=HA, json={"action": "format", "role": "para", "indent": 2})
+    got = next(x for x in L() if x["id"] == tgt["id"])
+    assert got["role"] == "para" and got["indent"] == 2 and got["text"] == tgt["text"] and got["status"] == tgt["status"]
+    txt = exporter.to_text(a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"], "reflow", False)
+    assert ("\n        " + tgt["text"].split()[0]) in txt, "the indentation is written in the plain text export"
+    words = tgt["text"].split(); cut = len(words) // 2
+    r = a.post(f"/api/docs/{doc_id}/pages/{n}/lines/{tgt['id']}/split", headers=HA, json={"left": " ".join(words[:cut]), "right": " ".join(words[cut:])}).get_json()
+    after = r["doc"]["pages"][n - 1]["lines"]; k = [x["id"] for x in after].index(tgt["id"])
+    assert after[k]["text"] == " ".join(words[:cut]) and after[k + 1]["id"] == r["made"] and after[k + 1]["text"] == " ".join(words[cut:]) and after[k + 1]["role"] == "para"
+    assert a.post(f"/api/docs/{doc_id}/pages/{n}/lines/{tgt['id']}/split", headers=HA, json={"left": "", "right": "x"}).status_code == 409
+    a.post(f"/api/docs/{doc_id}/pages/{n}/lines/remove", headers=HA, json={"ids": [r["made"]]})
+    a.post(f"/api/docs/{doc_id}/pages/{n}/lines", headers=HA, json={"changes": [{"id": tgt["id"], "action": "set", "text": tgt["text"], "status": tgt["status"], "role": tgt["role"], "indent": 0}]})
+    assert [(x["id"], x["text"], x["role"], x.get("indent") or 0) for x in L()] == [(x["id"], x["text"], x["role"], 0) for x in full], "joined and put back as it was"
+
+    # -- marginal notes: found from the boxes, kept out of the running text, written as footnotes
+    from app.pipeline import margin_from_boxes
+    mg = margin_from_boxes([mk(200, 900), mk(205, 905), mk(60, 180), mk(198, 902), mk(210, 600), mk(915, 990), mk(201, 899), mk(400, 520)])
+    assert [x["role"] for x in mg] == ["text", "text", "margin", "text", "text", "margin", "text", "text"], [x["role"] for x in mg]
+    note = L()[3]
+    a.post(f"/api/docs/{doc_id}/pages/{n}/lines/{note['id']}", headers=HA, json={"action": "format", "role": "margin"})
+    d_now = a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]
+    anchors = exporter.note_anchors(d_now["pages"][n - 1]["lines"])
+    assert anchors[note["id"]] in (L()[2]["id"], L()[4]["id"]), anchors
+    md, tx = exporter.to_markdown(d_now, "reflow", False), exporter.to_text(d_now, "lines", False)
+    assert "[^1]" in md and f"[^1]: {note['text']}" in md, "a footnote in Markdown"
+    assert "[1]" in tx and f"[1] {note['text']}" in tx
+    assert exporter.to_docx(d_now, app_a.store, "reflow", True, False, False)[:2] == b"PK"
+    a.post(f"/api/docs/{doc_id}/pages/{n}/lines/{note['id']}", headers=HA, json={"action": "format", "role": note["role"]})
+    # several lines made a note together are one note; a note from a marked area cleans the transcription of itself
+    three = L()[1:4]
+    post({"changes": [{"id": x["id"], "action": "format", "role": "margin", "grp": "g1"} for x in three]})
+    d_now = a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]
+    groups = exporter.note_groups(d_now["pages"][n - 1]["lines"])
+    assert len(groups) == 1 and [x["id"] for x in groups[0]] == [x["id"] for x in three]
+    md = exporter.to_markdown(d_now, "reflow", False)
+    assert md.count("[^1]: ") == 1 and three[0]["text"].split()[0] in md.split("[^1]: ")[1].split("\n")[0] and three[2]["text"].split()[-1] in md.split("[^1]: ")[1].split("\n")[0]
+    post({"changes": [{"id": x["id"], "action": "format", "role": x["role"]} for x in three]})
+    base = L()
+    tgt2 = next(x for x in base if x.get("top") is not None)
+    box = {"x0": max(0, tgt2["left"] - 5), "y0": max(0, tgt2["top"] - 3), "x1": min(1000, tgt2["left"] + 120), "y1": min(1000, tgt2["bottom"] + 3)}
+    r = a.post(f"/api/docs/{doc_id}/pages/{n}/region/apply", headers=HA, json={"box": box, "clean": True, "removed": [],
+               "lines": [{"text": "nota al margen", "role": "margin"}, {"text": "de dos renglones", "role": "margin"}]}).get_json()
+    pg2 = r["doc"]["pages"][n - 1]
+    assert r["again"] is True and pg2["state"] == "waiting" and [x["text"] for x in pg2["lines"]] == ["nota al margen", "de dos renglones"] and all(x["pin"] for x in pg2["lines"])
+    assert any(m["x0"] == box["x0"] and m["by"] == "user" for m in pg2["masks"]), "the note's area is masked"
+    wait_for(lambda: a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]["pages"][n - 1]["state"] == "ready", "the page to be transcribed again without the note", 60)
+    after = L()
+    kept = [x for x in after if x.get("pin")]
+    assert [x["text"] for x in kept] == ["nota al margen", "de dos renglones"] and len(after) > 2 and len({x["id"] for x in after}) == len(after), "the note outlives the new transcription"
+    assert len(exporter.note_groups(after)) == 1
+
+
+def test_region_and_notes():
+    """Reading a marked part of a page again, a note for the model on one page, and the saved notes."""
+    from app import package
+    srv, st, url = mock_llm.start()
+    app = create_app()
+    app.engine.start()
+    cl = app.test_client()
+    H = {"X-Traslado-Token": app.token}
+    try:
+        assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
+        s = cl.get("/api/state", headers=H).get_json()
+        assert s["detector"] is True and s["advanced"]["confirm_boxes"] is True and s["saved_notes"] == []
+        r = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(as_bytes(page_image(), "PNG")), "Carta.png")]},
+                    content_type="multipart/form-data")
+        doc_id = r.get_json()["doc"]["id"]
+        get_doc = lambda: cl.get(f"/api/docs/{doc_id}", headers=H).get_json()
+        doc = wait_for(lambda: (lambda d: d["doc"] if d["summary"]["ready"] == 1 else None)(get_doc()), "the page to be read")
+        p = doc["pages"][0]
+        assert p["boxes"] == "image" and p["boxv"] == 2 and all(ln["box_ok"] and ln["left"] is not None for ln in p["lines"])
+        assert st.confirms == 0, "a page whose lines and boxes clearly match costs no extra call"
+        third, fourth = p["lines"][2], p["lines"][3]
+
+        # the line positions alone can be found again: no model call, the text untouched
+        page_calls = lambda: sum(1 for b in st.bodies if "image_url" in json.dumps(b))      # calls that send the page (the structure pass, which may run meanwhile, sends none)
+        calls = page_calls()
+        app.store.mutate(doc_id, lambda d: [ln.update(top=5, bottom=9, left=1, right=2, box_ok=False) for ln in d["pages"][0]["lines"]])
+        r = cl.post(f"/api/docs/{doc_id}/rebox", headers=H, json={"pages": [1, 7]}).get_json()
+        again = r["doc"]["pages"][0]["lines"]
+        assert r["reboxed"] == {"1": 8} and [ln["top"] for ln in again] == [ln["top"] for ln in p["lines"]] and all(ln["box_ok"] for ln in again) and page_calls() == calls
+        assert [ln["text"] for ln in again] == [ln["text"] for ln in p["lines"]]
+        # a note for the model on this page, kept in a list for other pages
+        note = "The hand writes long s; names of nuns are abbreviated."
+        r = cl.patch(f"/api/docs/{doc_id}/pages/1", headers=H, json={"note": note}).get_json()
+        assert r["doc"]["pages"][0]["note"] == note and r["doc"]["pages"][0]["checked"] is False
+        s = cl.post("/api/settings", headers=H, json={"saved_notes": [note, note, "  ", "Second  note"]}).get_json()
+        assert s["saved_notes"] == [note, "Second note"]
+
+        # mark an area over lines 3 and 4: it is read on its own, with the note, and nothing changes yet
+        box = {"x0": 60, "y0": third["top"] - 8, "x1": 900, "y1": fourth["bottom"] + 8}
+        assert cl.post(f"/api/docs/{doc_id}/pages/1/region", headers=H, json={"box": {"x0": 1, "y0": 1, "x1": 5, "y1": 3}}).status_code == 400
+        r = cl.post(f"/api/docs/{doc_id}/pages/1/region", headers=H, json={"box": box, "note": "Read the date carefully."})
+        got = r.get_json()
+        assert r.status_code == 200 and [ln["text"] for ln in got["lines"]] == ["con licencia de los superiores", "en Madrid, año de 1689"], got
+        assert got["removed"] == [third["id"], fourth["id"]], got
+        assert len(st.regions) == 1 and "Read the date carefully." in st.regions[0] and "early modern Spanish" in st.regions[0]
+        for ln in got["lines"]:
+            assert box["y0"] <= ln["top"] < ln["bottom"] <= box["y1"] and box["x0"] <= ln["left"] < ln["right"] <= box["x1"], ln
+        assert [ln["id"] for ln in get_doc()["doc"]["pages"][0]["lines"]] == list(range(1, 9))
+
+        # put it on the page: the two old lines go, the new ones take their place, the rest keep their ids
+        r = cl.post(f"/api/docs/{doc_id}/pages/1/region/apply", headers=H, json={"box": got["box"], "lines": got["lines"], "removed": got["removed"]})
+        doc = r.get_json()["doc"]
+        lines = doc["pages"][0]["lines"]
+        assert [ln["id"] for ln in lines] == [1, 2, 9, 10, 5, 6, 7, 8] and lines[2]["text"] == "con licencia de los superiores"
+        hist = cl.get(f"/api/docs/{doc_id}/history", headers=H).get_json()["history"]
+        ev = next(e for e in hist if e["kind"] == "region")
+        assert ev["who"] and ev["data"]["removed"] == [3, 4] and third["text"] in ev["data"]["from"]
+        assert any(e["kind"] == "note" for e in hist)
+
+        # the page without its note: a second reading of the page carries the note to the model
+        st.bodies.clear()
+        cl.post(f"/api/docs/{doc_id}/pages/1/reread", headers=H)
+        wait_for(lambda: get_doc()["summary"]["ready"] == 1 and len(get_doc()["doc"]["pages"][0]["lines"]) == 8, "the page to be read again")
+        heads = read_heads(st)
+        assert len(heads) == 2 and all(note in t for t in heads), "the page's note goes with both passes"
+
+        # a colleague's copy made before the region was applied takes it in on merge, once
+        full = app.store.get(doc_id)
+        mine = package.clean_document(json.loads(json.dumps(full)))
+        assert mine["pages"][0]["note"] == note and mine["pages"][0]["boxv"] == 2
+        base = {"uid": "u1", "name": "x", "pages": [{"n": 1, "rev": 1, "rid": "r", "state": "ready",
+                "lines": [{"id": k, "text": f"l{k}", "draft": f"l{k}", "top": k * 100, "bottom": k * 100 + 50} for k in range(1, 6)]}], "history": []}
+        a_copy, b_copy = package.clean_document(json.loads(json.dumps(base))), package.clean_document(json.loads(json.dumps(base)))
+        from app.pipeline import replace_region
+        from app.store import new_event
+        fresh = replace_region(a_copy["pages"][0], [2, 3], [{"text": "nuevo", "draft": "nuevo", "status": "ok", "role": "text", "top": 200, "bottom": 350, "left": 0, "right": 900}])
+        fresh = [dict(x) for x in fresh]
+        e = new_event("Ana", "region", page=1, rev=1, data={"lines": fresh, "removed": [2, 3], "box": {"x0": 0, "y0": 190, "x1": 900, "y1": 360}, "rid": "r"})
+        a_copy["pages"][0]["regions"] = [e["id"]]
+        a_copy["history"].append(e)
+        sent = package.clean_document(json.loads(json.dumps(a_copy)))
+        package.merge(b_copy, sent, "Luz")
+        assert [ln["id"] for ln in b_copy["pages"][0]["lines"]] == [1, 6, 4, 5] and b_copy["pages"][0]["lines"][1]["text"] == "nuevo"
+        package.merge(b_copy, sent, "Luz")
+        assert [ln["id"] for ln in b_copy["pages"][0]["lines"]] == [1, 6, 4, 5], "taking the same file in twice changes nothing"
+        ok("review: a marked area is read on its own and replaces its lines; page notes reach the model; both travel in shared files")
+    finally:
+        app.engine.shutdown()
+        srv.shutdown()
+
+
+def test_reread_restarts():
+    """Asking for a page again, or changing its note while it is being read, gives up the call in progress and
+    starts over at once; a call for another page is left alone."""
+    srv, st, url = mock_llm.start(delay=1.2)
+    app = create_app()
+    cl = app.test_client()
+    H = {"X-Traslado-Token": app.token}
+    try:
+        st.delay = 0
+        assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
+        st.delay = 1.2
+        st.bodies.clear()
+        img = page_image()
+        pdf = io.BytesIO()
+        img.save(pdf, "PDF", save_all=True, append_images=[img])
+        doc_id = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(pdf.getvalue()), "Dos.pdf")]}, content_type="multipart/form-data").get_json()["doc"]["id"]
+        app.engine.start()
+        pages = lambda: cl.get(f"/api/docs/{doc_id}", headers=H).get_json()["doc"]["pages"]
+        wait_for(lambda: pages()[0]["state"] == "reading" and len(read_heads(st)) == 1, "page 1 to be with the model")
+        t0 = time.time()
+        r = cl.patch(f"/api/docs/{doc_id}/pages/1", headers=H, json={"note": "Nota nueva."}).get_json()
+        assert r["doc"]["pages"][0]["state"] == "waiting" and r["doc"]["pages"][0]["urgent"] is True
+        wait_for(lambda: len(read_heads(st)) == 2, "the reading to start over")
+        assert time.time() - t0 < 1.0, "the call in progress was given up, not waited for"
+        assert "Nota nueva." in read_heads(st)[1] and "Nota nueva." not in read_heads(st)[0]
+        # while page 2 is with the model, page 1 is asked for again: page 1 goes first, page 2 goes back in line
+        wait_for(lambda: pages()[1]["state"] == "reading", "page 2 to be with the model", 40)
+        before, t0 = len(read_heads(st)), time.time()
+        cl.post(f"/api/docs/{doc_id}/pages/1/reread", headers=H)
+        wait_for(lambda: pages()[0]["state"] == "reading", "page 1 to be with the model")
+        assert time.time() - t0 < 1.0 and pages()[1]["state"] == "waiting"
+        wait_for(lambda: all(p["state"] == "ready" for p in pages()), "both pages to be finished", 60)
+        # (page 2's first read is given up unless it had only just finished: seven or eight calls in all)
+        assert len(read_heads(st)) in (7, 8) and before in (3, 4), (before, [h[:9] for h in read_heads(st)]) or "page 1 read and checked, then page 2 (read again unless its read had just finished) checked"
+        assert "urgent" not in pages()[0] and len(pages()[1]["lines"]) == 8
+        ok("reading again: starts at once, ahead of the page in progress, and restarts when the page's note changes")
+    finally:
+        app.engine.shutdown()
+        srv.shutdown()
+
+
+def test_live_and_cover():
+    """The transcription can be watched while it is written, the page's time is reported for the progress bar,
+    and a document has a cover that can be another page or a picture of one's own."""
+    full = '{"lines":[{"top":60,"bottom":90,"role":"heading","text":"Vida de la \\"madre\\" Ana"},{"top":100,"bottom":130,"role":"text","text":"en el a\\u00f1o de 16'
+    assert schemas.lines_so_far(full[:20]) == [] and schemas.lines_so_far(full[:62]) == ["Vida"]
+    assert schemas.lines_so_far(full) == ['Vida de la "madre" Ana', "en el año de 16"]
+    assert schemas.lines_so_far('{l:[{t:60,b:90,r:heading,x:"Vida de la madre"},{t:1,b:2,r:text,x:"en el a') == ["Vida de la madre", "en el a"]
+    assert schemas.lines_so_far('{"l":[{"t":6,"b":9,"r":"heading","x":"Vida"},{"t":1,"b":2,"r":"te') == ["Vida"], "short keys and roles are not text"
+    srv, st, url = mock_llm.start()
+    app = create_app()
+    cl = app.test_client()
+    H = {"X-Traslado-Token": app.token}
+    try:
+        assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
+        st.pace = 0.02
+        img = page_image()
+        pdf = io.BytesIO()
+        img.save(pdf, "PDF", save_all=True, append_images=[Image.new("RGB", (600, 800), "#335577")])
+        doc_id = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(pdf.getvalue()), "Vivo.pdf")]}, content_type="multipart/form-data").get_json()["doc"]["id"]
+        app.engine.start()
+        get = lambda: cl.get(f"/api/docs/{doc_id}", headers=H).get_json()
+        part = wait_for(lambda: (lambda e: e if e.get("live") and 0 < len(e["live"]["lines"]) < 8 and e.get("step") == "read" else None)(get()["engine"]), "lines to appear while the page is read")
+        assert part["live"]["page"] == 1 and part["live"]["lines"][0].startswith("March 14"[:len(part["live"]["lines"][0])]) and part["page_elapsed"] >= 0
+        st.pace = 0
+        wait_for(lambda: get()["summary"]["ready"] == 2, "both pages to be finished", 60)
+        # the cover: page 1 by default, another page, a picture of one's own, and back
+        first = cl.get(f"/api/docs/{doc_id}/cover", headers=H).data
+        assert first[:2] == b"\xff\xd8" and get()["summary"]["cover"] == {"page": 1, "custom": False, "v": 0}
+        r = cl.put(f"/api/docs/{doc_id}/cover", headers=H, json={"page": 2}).get_json()
+        assert r["doc"]["cover"]["page"] == 2 and r["summary"]["cover"]["v"] == 1
+        second = cl.get(f"/api/docs/{doc_id}/cover", headers=H).data
+        assert second != first and second == cl.get(f"/api/docs/{doc_id}/pages/2/image?thumb=1", headers=H).data
+        r = cl.post(f"/api/docs/{doc_id}/cover", headers=H, data={"file": (io.BytesIO(as_bytes(Image.new("RGB", (900, 500), "#AA3322"), "PNG")), "mine.png")}, content_type="multipart/form-data")
+        assert r.status_code == 200 and r.get_json()["doc"]["cover"]["custom"] is True
+        own = Image.open(io.BytesIO(cl.get(f"/api/docs/{doc_id}/cover", headers=H).data))
+        assert own.size == (640, 356) and own.getpixel((10, 10))[0] > 150
+        assert cl.post(f"/api/docs/{doc_id}/cover", headers=H, data={"file": (io.BytesIO(b"nope"), "x.png")}, content_type="multipart/form-data").status_code == 400
+        assert cl.put(f"/api/docs/{doc_id}/cover", headers=H, json={"page": 99}).get_json()["doc"]["cover"] == {"page": 2, "custom": False, "v": 3}
+        assert next(d for d in cl.get("/api/docs", headers=H).get_json()["docs"] if d["id"] == doc_id)["cover"]["page"] == 2
+        # several pages sent back at once
+        assert cl.post(f"/api/docs/{doc_id}/reread", headers=H, json={"pages": []}).status_code == 400
+        r = cl.post(f"/api/docs/{doc_id}/reread", headers=H, json={"pages": [2, 1, 99, "x", 2]}).get_json()
+        assert r["reread"] == [1, 2] and all(p["state"] in ("waiting", "reading") and p["lines"] == [] for p in r["doc"]["pages"])
+        wait_for(lambda: get()["summary"]["ready"] == 2, "both pages to be read again", 60)
+        ok("progress: the text is visible while it is written and the page's time is reported; a document's cover can be changed")
+    finally:
+        app.engine.shutdown()
+        srv.shutdown()
+
+
+def test_keywords_and_tags():
+    """A list of keywords and entities built from the text, edited, used to tag pages one at a time or several
+    per call, and a search by meaning."""
+    from app import tags
+    # dividing the work: parts of whole pages, and how many pages fit in one tagging call
+    pages = [(n, "palabra " * 300) for n in range(1, 11)]                     # about 2400 characters a page
+    assert [len(x) for x in tags.parts(pages, 4096, 1000, 1500)] == [2, 2, 2, 2, 2] and len(tags.parts(pages, 32768, 1000)) == 1
+    doc = {"pages": [{"n": n, "lines": [{"text": "palabra " * 100}], "tags": []} for n in range(1, 31)]}
+    items = tags.clean_items([{"term": "Ana de San Bartolomé", "type": "person"}, {"term": "ana de san bartolome", "type": "x"}, {"term": " ", "type": "x"},
+                              {"term": "Toledo", "type": "nowhere"}], tags.DEFAULT_TYPES)
+    assert [(x["term"], x["type"]) for x in items] == [("Ana de San Bartolomé", "person"), ("Toledo", "keyword")], "no repeats, unknown types become the last type"
+    small, large, single = tags.plan(doc, items, 4096), tags.plan(doc, items, 32768), tags.plan(doc, items, 32768, batch=False)
+    assert small["per_call"] < large["per_call"] <= tags.MAX_GROUP and sum(len(g) for g in small["groups"]) == 30
+    assert single["per_call"] == 1 and len(single["groups"]) == 30
+    assert tags.plan(doc, items, 32768, only={3, 4, 9})["groups"] == [[3, 4, 9]]
+    assert not tags.plan(doc, [{"term": "x" * 60, "type": "keyword", "id": str(k)} for k in range(400)], 4096)["fits"]
+
+    srv, st, url = mock_llm.start()
+    app = create_app()
+    cl = app.test_client()
+    H = {"X-Traslado-Token": app.token}
+    try:
+        assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
+        img = page_image()
+        pdf = io.BytesIO()
+        img.save(pdf, "PDF", save_all=True, append_images=[img] * 3)
+        doc_id = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(pdf.getvalue()), "Indice.pdf")]}, content_type="multipart/form-data").get_json()["doc"]["id"]
+        get = lambda: cl.get(f"/api/docs/{doc_id}", headers=H).get_json()
+        job = lambda kind: (get()["doc"]["jobs"].get(kind) or {})
+        assert cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "vocab"}).status_code == 400, "nothing is read yet"
+        app.engine.start()
+        wait_for(lambda: get()["summary"]["ready"] == 4 and get()["summary"]["outline"] == "ready", "the pages to be read", 60)
+
+        # the list, from a description
+        r = cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "vocab", "prompt": "The people named and what is grown.", "types": ["Person", "date", "keyword"]})
+        assert r.status_code == 200 and "todo" not in r.get_json()["doc"]["jobs"]["vocab"]
+        wait_for(lambda: job("vocab").get("state") == "done", "the list to be built")
+        v = get()["doc"]["vocab"]
+        assert "The people named and what is grown." in st.vocab_calls[0] and "person, date, keyword" in st.vocab_calls[0]
+        terms = {x["term"]: x for x in v["items"]}
+        assert set(terms) >= {"Allbright", "beans", "April"} and terms["Allbright"]["type"] == "person" and terms["beans"]["count"] == 4
+        assert v["types"] == ["person", "date", "keyword"] and v["items"][0]["count"] >= v["items"][-1]["count"], "most frequent first"
+        # edited by hand: one removed, one renamed, one added
+        keep = [x for x in v["items"] if x["term"] != "April"]
+        next(x for x in keep if x["term"] == "beans")["term"] = "heirloom beans"
+        r = cl.put(f"/api/docs/{doc_id}/vocab", headers=H, json={"items": keep + [{"term": "straw", "type": "keyword"}]}).get_json()
+        items = r["doc"]["vocab"]["items"]
+        assert "April" not in [x["term"] for x in items] and next(x for x in items if x["term"] == "straw")["by"] == "user"
+        assert next(x for x in items if x["term"] == "heirloom beans")["by"] == "user" and r["summary"]["tagging"]["per_call"] == 4
+
+        # tagging: all pages in one call, the page the model leaves out asked for on its own
+        st.skip_page = 3
+        assert cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "tag", "batch": True}).status_code == 200
+        wait_for(lambda: job("tag").get("state") == "done", "the pages to be tagged")
+        assert len(st.tag_calls) == 2 and st.tag_calls[0].count("=== PAGE") == 5 and "PAGE 3:" in st.tag_calls[1]
+        d = get()["doc"]
+        by_id = {x["id"]: x["term"] for x in d["vocab"]["items"]}
+        assert all({by_id[t] for t in p["tags"]} >= {"heirloom beans", "straw", "Allbright"} for p in d["pages"]), [p["tags"] for p in d["pages"]]
+        assert next(x for x in d["vocab"]["items"] if x["term"] == "straw")["tagged"] == 4
+        # only the chosen pages, one call each
+        st.tag_calls.clear(); st.skip_page = None
+        cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "tag", "batch": False, "pages": [2, 4]})
+        wait_for(lambda: job("tag").get("state") == "done", "two pages to be tagged")
+        assert len(st.tag_calls) == 2 and all("=== PAGE" not in c for c in st.tag_calls)
+        # removing an entry takes its tags off the pages
+        gone = next(x for x in d["vocab"]["items"] if x["term"] == "straw")["id"]
+        r = cl.put(f"/api/docs/{doc_id}/vocab", headers=H, json={"items": [x for x in d["vocab"]["items"] if x["id"] != gone]}).get_json()
+        assert all(gone not in p["tags"] for p in r["doc"]["pages"])
+
+        # search by meaning
+        cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "search", "query": "when is it too cold to plant?"})
+        wait_for(lambda: job("search").get("state") == "done", "the search")
+        res = job("search")["result"]
+        assert [h["page"] for h in res["hits"]] == [1, 3] and res["hits"][0]["why"] == "mentions the frost" and "too cold to plant" in st.search_calls[0]
+        cl.delete(f"/api/docs/{doc_id}/jobs/search", headers=H)
+        assert "search" not in get()["doc"]["jobs"]
+        # a title from the text: applied as the document's name, and in the history as the model's
+        assert tags.title_step.__doc__ and len(tags.parts([(n, "x" * 2400) for n in range(1, 9)], 4096, len(tags.TITLE_INSTRUCTION) + 900, 1500)) > 1
+        cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "title"})
+        wait_for(lambda: job("title").get("state") == "done", "the title")
+        assert get()["doc"]["name"] == "Cuaderno de la huerta, marzo y abril" and job("title")["result"]["was"] == "Indice" and len(st.title_calls) == 1
+        # the list and the tags travel in a shared file
+        from app import package
+        copy = package.clean_document(json.loads(json.dumps(app.store.get(doc_id))))
+        assert len(copy["vocab"]["items"]) == len(r["doc"]["vocab"]["items"]) and copy["pages"][0]["tags"] == r["doc"]["pages"][0]["tags"] and copy["jobs"] == {}
+        kinds = [e["kind"] for e in cl.get(f"/api/docs/{doc_id}/history", headers=H).get_json()["history"]]
+        assert kinds.count("vocab") >= 3 and kinds.count("tagged") == 2
+        ok("keywords: a list built from the text and edited, pages tagged singly or several per call, search by meaning")
+    finally:
+        app.engine.shutdown()
+        srv.shutdown()
+
+
+def test_fold_masks():
+    """A book photographed open: the fold is found, the facing page is masked before the page is read, and the
+    editor can change the masks."""
+    from app import layout
+    hard, _truth = hard_page(tilt=1.0)
+    f = layout.find_fold(hard)
+    assert f and f["side"] == "right" and 880 <= f["cut"] <= 915, f
+    assert layout.find_fold(page_image()) is None and layout.find_fold(hard_page(facing=False)[0]) is None, "a loose sheet has no fold"
+    dbl = Image.new("RGB", (1600, 1100), "#EADFC6")
+    ImageDraw.Draw(dbl).rectangle([790, 0, 812, 1100], fill="#6B6257")
+    assert layout.find_fold(dbl) is None, "a true double page is not masked: neither side is the wrong one"
+    assert layout.clean_masks([{"x0": 10, "y0": 0, "x1": 300.4, "y1": 1000, "by": "auto"}, {"x0": 5, "y0": 5, "x1": 6, "y1": 900}, "x"]) == [{"x0": 10, "y0": 0, "x1": 300, "y1": 1000, "by": "auto"}]
+    path = os.path.join(os.environ["TRASLADO_HOME"], "fold-test.jpg")
+    hard.convert("RGB").save(path, "JPEG")
+    covered = ingest.masked(path, layout.fold_mask(path))
+    w, h = covered.size
+    strip = covered.crop((int(w * 0.93), int(h * 0.2), int(w * 0.99), int(h * 0.8))).convert("L")
+    assert max(strip.getdata()) - min(strip.getdata()) < 40, "nothing of the facing page is left to read"
+
+    srv, st, url = mock_llm.start()
+    app = create_app()
+    cl = app.test_client()
+    H = {"X-Traslado-Token": app.token}
+    try:
+        assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
+        st.bodies.clear()
+        st.book = True                                    # the model says: this is an open book
+        pdf = io.BytesIO()
+        hard.convert("RGB").save(pdf, "PDF", save_all=True, append_images=[page_image()])
+        doc_id = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(pdf.getvalue()), "Libro.pdf")]}, content_type="multipart/form-data").get_json()["doc"]["id"]
+        assert cl.get(f"/api/docs/{doc_id}", headers=H).get_json()["doc"]["options"]["fold"] == "auto"
+        app.engine.start()
+        get = lambda: cl.get(f"/api/docs/{doc_id}", headers=H).get_json()
+        wait_for(lambda: get()["summary"]["ready"] == 2, "both pages to be read", 60)
+        p1, p2 = get()["doc"]["pages"]
+        assert len(p1["masks"]) == 1 and p1["masks"][0]["by"] == "auto" and p1["masks"][0]["x1"] == 1000 and 880 <= p1["masks"][0]["x0"] <= 915, p1["masks"]
+        assert p2["masks"] == [] and not p2.get("mask_keep"), "a page with no fold gets no mask, and is not asked about again"
+        reads = [h for h in read_heads(st) if "Transcribe this page" in h]
+        assert len(reads) == 2, "a fold plain to see is masked before the first transcription: each page is transcribed once"
+        assert all(ln["right"] is None or ln["right"] < p1["masks"][0]["x0"] for ln in p1["lines"]) and len(p1["lines"]) == 8
+        # the editor's own masks: added, kept through a new reading, and no automatic one comes back when removed
+        mine = [{"x0": 0, "y0": 0, "x1": 1000, "y1": 80}]
+        r = cl.put(f"/api/docs/{doc_id}/pages/1/masks", headers=H, json={"masks": p1["masks"] + mine}).get_json()
+        assert [m["by"] for m in r["doc"]["pages"][0]["masks"]] == ["auto", "user"]
+        r = cl.put(f"/api/docs/{doc_id}/pages/1/masks", headers=H, json={"masks": []}).get_json()
+        assert r["doc"]["pages"][0]["masks"] == []
+        cl.post(f"/api/docs/{doc_id}/pages/1/reread", headers=H)
+        wait_for(lambda: get()["summary"]["ready"] == 2, "page 1 to be read again", 60)
+        assert get()["doc"]["pages"][0]["masks"] == [], "removed by hand stays removed"
+        # for the whole document: find the folds, and take the automatic masks off again
+        r = cl.post(f"/api/docs/{doc_id}/masks", headers=H, json={"action": "find"}).get_json()
+        assert r["masked"] == [1] and r["doc"]["pages"][0]["state"] == "waiting"
+        wait_for(lambda: get()["summary"]["ready"] == 2, "page 1 to be read with its mask", 60)
+        # a faint fold that leans: found, and the mask follows the lean as a four-cornered shape
+        from PIL import Image as _I, ImageDraw as _D
+        faint = _I.new("L", (900, 1200), 232); dr = _D.Draw(faint)
+        for y in range(1200):
+            x = 780 + y * 40 // 1200
+            for k, v in enumerate((228, 222, 214, 204, 196)): dr.point((x - 4 + k, y), fill=v)
+        f = layout.find_fold(faint)
+        assert f and f["side"] == "right" and 855 <= f["top"] <= 880 and 895 <= f["bottom"] <= 925 and f["strips"] >= 8, f
+        fm = layout.fold_mask(faint)[0]
+        assert fm["pts"] == [[f["top"], 0], [1000, 0], [1000, 1000], [f["bottom"], 1000]] and fm["x0"] == f["top"] and fm["by"] == "auto", fm
+        assert layout.find_fold(_I.new("L", (900, 1200), 232)) is None
+        tri = layout.clean_masks([{"pts": [[900, 0], [1000.4, 0], [1000, 700]], "by": "user"}, {"pts": [[1, 1], [2, 2]]}, {"pts": [[0, 0], [3, 0], [0, 3]]}])
+        assert tri == [{"x0": 900, "y0": 0, "x1": 1000, "y1": 700, "pts": [[900, 0], [1000, 0], [1000, 700]], "by": "user"}], tri
+        import tempfile as _t
+        fp = os.path.join(_t.mkdtemp(), "f.png"); _I.new("RGB", (200, 200), (240, 236, 220)).save(fp); im2 = _I.open(fp); _D.Draw(im2).rectangle([150, 10, 190, 60], fill=(20, 20, 20)); im2.save(fp)
+        out = ingest.masked(fp, tri).convert("L")
+        assert out.getpixel((190, 20)) > 200 and out.getpixel((155, 55)) < 60, "a shape covers what lies inside it and nothing else"
+        # looking for the fold on one page: a hand-drawn mask stays, the result says what was found
+        r = cl.put(f"/api/docs/{doc_id}/pages/1/masks", headers=H, json={"masks": tri}).get_json()
+        assert r["doc"]["pages"][0]["masks"] == tri
+        r = cl.post(f"/api/docs/{doc_id}/pages/1/masks/find", headers=H).get_json()
+        got = r["doc"]["pages"][0]["masks"]
+        assert r["fold"] and r["masked"] == [1] and got[0] == tri[0] and got[1]["by"] == "auto" and len(got[1]["pts"]) == 4, (r["fold"], got)
+        assert cl.post(f"/api/docs/{doc_id}/pages/1/masks/find", headers=H).get_json()["masked"] == [], "found again: nothing changes"
+        r = cl.post(f"/api/docs/{doc_id}/masks", headers=H, json={"action": "find"}).get_json()
+        assert 1 in r["skipped"] and r["looked"] == len(r["doc"]["pages"]) - 1 and isinstance(r["folds"], list), (r["skipped"], r["looked"])
+        cl.put(f"/api/docs/{doc_id}/pages/1/masks", headers=H, json={"masks": [got[1]]})
+        r = cl.post(f"/api/docs/{doc_id}/masks", headers=H, json={"action": "clear"}).get_json()
+        assert r["masked"] == [1] and r["doc"]["pages"][0]["masks"] == []
+        wait_for(lambda: get()["summary"]["ready"] == 2, "page 1 to be read without it", 60)
+        # switched off for the document: the model's "book" changes nothing; switched to always: masked before the first reading
+        r = cl.patch(f"/api/docs/{doc_id}", headers=H, json={"options": {"fold": "on"}}).get_json()
+        assert r["doc"]["options"]["fold"] == "on"
+        app.store.mutate(doc_id, lambda d: d["pages"][0].update(mask_keep=False))
+        n0 = len([h for h in read_heads(st) if "Transcribe this page" in h])
+        cl.post(f"/api/docs/{doc_id}/pages/1/reread", headers=H)
+        wait_for(lambda: get()["summary"]["ready"] == 2, "page 1 with the fold looked for first", 60)
+        assert len(get()["doc"]["pages"][0]["masks"]) == 1 and len([h for h in read_heads(st) if "Transcribe this page" in h]) == n0 + 1, "one reading, already masked"
+        assert any(e["kind"] == "masks" for e in cl.get(f"/api/docs/{doc_id}/history", headers=H).get_json()["history"])
+        ok("book folds: the facing page is found and masked before reading; masks can be edited, removed, and set for a whole document")
+    finally:
+        app.engine.shutdown()
+        srv.shutdown()
+
+
+def test_confirm_boxes():
+    """When lines and located boxes do not clearly match, the model is shown the numbered boxes and asked."""
+    from app import settings as settings_mod, store as store_mod
+    from app.pipeline import Engine
+    srv, st, url = mock_llm.start()
+    try:
+        # the model transcribes eight lines but only seven can be located on the page (the fourth is not there)
+        img = Image.new("RGB", (1240, 1754), "#FBF8EF")
+        d = ImageDraw.Draw(img)
+        for k, (top, _b, _r, text, _w) in enumerate(mock_llm.PAGE):
+            if k != 3:
+                d.text((110, 1754 * top / 1000 + 8), text, fill="#23314F", font=ImageFont.load_default(size=44))
+        s = settings_mod.Settings()
+        s.update({"backend": {"mode": "remote", "url": url + "/v1", "model": ""}})
+        store = store_mod.Store()
+        doc = store.create("Confirmar")
+        store.add_page(doc["id"], img, ingest.thumbnail(img))
+        st.confirm = [1, 2, 3, 0, 4, 5, 6, 7]
+        eng = Engine(s, store)
+        eng.start()
+        try:
+            p = wait_for(lambda: (lambda p: p if p["state"] == "ready" else None)(store.get(doc["id"])["pages"][0]), "the page to be read")
+        finally:
+            eng.shutdown()
+        assert st.confirms == 1, "one extra call, with the numbered boxes"
+        asked = next(b for b in st.bodies if "red boxes drawn around" in json.dumps(b))
+        assert any(part.get("type") == "image_url" for part in asked["messages"][-1]["content"])
+        tops = [ln["top"] for ln in p["lines"]]
+        assert tops[3] is None and p["lines"][3]["box_ok"] is False, "the line the model says has no box gets none, not a neighbour's"
+        rest = [t for t in tops if t is not None]
+        assert len(rest) == 7 and rest == sorted(rest) and all(ln["box_ok"] for k, ln in enumerate(p["lines"]) if k != 3)
+        assert p["stats"]["read"]["tokens"] > 0
+        ok("line boxes: a doubtful match is settled by showing the model the numbered boxes")
+    finally:
+        srv.shutdown()
+
+
+def test_runaway_recovery():
+    srv, st, url = mock_llm.start(runaway_first=True)
+    try:
+        c = Client(url)
+        c.probe()
+        st.bodies.clear()
+        data, info = c.structured("read", schemas.READ_SCHEMA, schemas.READ_INSTRUCTION.format(guess=schemas.GUESS_BEST),
+                                  as_bytes(page_image()), None, schemas.SYSTEM)
+        assert info["attempts"] == 2 and len(data["lines"]) == 8
+        assert "dry_multiplier" not in st.bodies[0] and st.bodies[1]["dry_multiplier"] == sqz.DRY["dry_multiplier"]
+        ok("a model stuck repeating itself is cut off and retried once with the DRY sampler")
+    finally:
+        srv.shutdown()
+
+
+FAKE_SERVER = """#!{python}
+# a stand-in llama-server: --help advertises draft-mtp; with FAKE_NO_MTP=1 it exits when asked for drafts,
+# the way the real one does for a model without an MTP head
+import os, sys, time
+sys.path.insert(0, {tests!r})
+a = sys.argv[1:]
+if "--help" in a:
+    print("--spec-type [none|draft-mtp|ngram-simple]  --mmproj FILE")
+    sys.exit(0)
+if "--spec-type" in a and os.environ.get("FAKE_NO_MTP") == "1":
+    print("error: this model has no MTP head")
+    sys.exit(1)
+import mock_llm
+mock_llm.start(int(a[a.index("--port") + 1]))
+while True:
+    time.sleep(60)
+"""
+
+
+def test_managed_server():
+    """The server the app starts itself: drafts are tried first, the fallback is remembered per model, the
+    process is stopped on shutdown, and the whole path works through 'Test connection'."""
+    from app.llama_runtime import ManagedServer
+    from app.settings import Settings
+    tmp = tempfile.mkdtemp(prefix="traslado-fake-")
+    exe = os.path.join(tmp, "llama-server")
+    with open(exe, "w") as f:
+        f.write(FAKE_SERVER.format(python=sys.executable, tests=os.path.dirname(os.path.abspath(__file__))))
+    os.chmod(exe, 0o755)
+    model = os.path.join(tmp, "model-q4_k_m.gguf")
+    proj = os.path.join(tmp, "mmproj-model-f16.gguf")
+    for p in (model, proj):
+        open(p, "wb").write(b"GGUF")
+    from app import models
+    assert models.projector_for(model) == proj, "the projector next to the model is found"
+    os.environ["TRASLADO_LLAMA_SERVER"] = exe
+    try:
+        st = Settings(os.path.join(tmp, "settings.json"))
+        ms = ManagedServer(st)
+        os.environ["FAKE_NO_MTP"] = "1"
+        url = ms.ensure(model, proj, 8192)
+        assert ms.mtp is False and st.get()["mtp_known"][os.path.realpath(model)] is False
+        log = open(ms.logfile).read()
+        assert log.count("$ llama-server") >= 2 and "--spec-type draft-mtp" in log and "--mmproj" in log
+        assert Client(url).probe()["grammar"] is True
+        pid = ms.proc.pid
+        ms.stop()
+        time.sleep(0.5)
+        assert ms.status()["state"] == "stopped"
+        try:
+            os.kill(pid, 0)
+            alive = open(f"/proc/{pid}/stat").read().split()[2] != "Z" if os.path.exists(f"/proc/{pid}/stat") else True
+        except OSError:
+            alive = False
+        assert not alive, "the server process must be gone after stop()"
+        os.environ["FAKE_NO_MTP"] = "0"
+        st.update({"mtp_known": {}})
+        ms.ensure(model, proj, 8192)
+        assert ms.mtp is True and st.get()["mtp_known"][os.path.realpath(model)] is True
+        ms.stop(final=True)
+        try:
+            ms.ensure(model, proj, 8192)
+            raise AssertionError("no start after the app has begun to quit")
+        except RuntimeError:
+            pass
+        # the same through the app
+        app = create_app()
+        cl, H = app.test_client(), {"X-Traslado-Token": app.token}
+        r = cl.post("/api/backend/test", headers=H, json={"mode": "managed", "model_path": model}).get_json()
+        assert r["ok"] is True and r["caps"]["mode"] == "grammar" and r["caps"]["mtp"] is True, r
+        assert r["state"]["backend"]["mmproj_path"] == proj
+        app.engine.shutdown()
+        ok("managed server: MTP tried first, fallback remembered, projector passed, stopped on quit")
+    finally:
+        os.environ.pop("TRASLADO_LLAMA_SERVER", None)
+        os.environ.pop("FAKE_NO_MTP", None)
+
+
+def test_reflow_rules():
+    page = {"lines": [{"text": "A quite extra-", "role": "para", "status": "ok"}, {"text": "ordinary day", "role": "text", "status": "ok"},
+                      {"text": "eggs", "role": "item", "status": "ok"}, {"text": "milk -", "role": "item", "status": "ok"},
+                      {"text": "two pints", "role": "text", "status": "flag"}]}
+    b = exporter.page_blocks(page, "reflow")
+    assert exporter._flat(b[0]["parts"]) == "A quite extraordinary day"
+    assert [x["type"] for x in b] == ["para", "item", "item"] and exporter._flat(b[2]["parts"]) == "milk - two pints"
+    assert len(exporter.page_blocks(page, "lines")) == 5
+    old = {"id": "x", "name": "Carta", "pages": [{"n": 1, "lines": [
+        {"text": "Digo q[ue] V[uestra] m[erce]d me a d[ic]ho", "role": "para", "status": "ok"},
+        {"text": "la [unclear] de n[uest]ra madre", "role": "text", "status": "ok"}]}]}
+    assert "Digo q[ue] V[uestra] m[erce]d me a d[ic]ho la [unclear] de n[uest]ra madre" in exporter.to_text(old, "reflow")
+    assert "Digo que Vuestra merced me a dicho la [unclear] de nuestra madre" in exporter.to_text(old, "reflow", plain=True)
+    ok("reflow: split words are rejoined, list entries keep their continuation lines; brackets can be dropped")
+
+
+def test_structure_in_parts():
+    """A document longer than the model's context is sent in parts of whole pages; every part is told the
+    locked sections and what was found before it."""
+    from app import outline
+
+    class Fake:
+        mode, calls = "grammar", []
+
+        def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop):
+            self.calls.append(tail)
+            pages = sorted({int(x) for x in __import__("re").findall(r"^(\d+)\.1: ", tail.split("THE TEXT", 1)[1], __import__("re").M)})
+            return {"sections": [{"page": p, "line": 1, "level": 9, "title": f"Carta {p}"} for p in pages] +
+                                [{"page": 999, "line": 1, "level": 1, "title": "not in this part"}]}, {"out_tokens": 50, "total_s": 1.0}
+    doc = {"pages": [{"n": n, "lines": [{"id": i, "text": f"linea {i} de la pagina {n} " + "palabra " * 6} for i in range(1, 6)]} for n in range(1, 41)],
+           "outline": {"sections": [{"id": "keep", "title": "Prologo de la autora", "level": 1, "page": 7, "line": 1, "locked": True, "by": "user"}]}}
+    fake = Fake()
+    secs, info = outline.build(fake, doc, n_ctx=4096)
+    assert info["calls"] == len(fake.calls) >= 3, info
+    assert all("LOCKED SECTIONS" in t and "7.1 level 1: Prologo de la autora" in t for t in fake.calls)
+    assert "SECTIONS ALREADY FOUND" not in fake.calls[0] and "SECTIONS ALREADY FOUND" in fake.calls[1] and "1.1 level 3: Carta 1" not in fake.calls[0]
+    seen = [int(x) for t in fake.calls for x in __import__("re").findall(r"^(\d+)\.1: ", t.split("THE TEXT", 1)[1], __import__("re").M)]
+    assert seen == list(range(1, 41)), "every page is sent exactly once"
+    assert len(secs) == 40 and [s["page"] for s in secs] == list(range(1, 41)) and all(1 <= s["level"] <= 3 for s in secs)
+    seven = next(s for s in secs if s["page"] == 7)
+    assert (seven["id"], seven["title"], seven["locked"]) == ("keep", "Prologo de la autora", True)
+    # the first pages are never left outside the structure: the model is asked what they are
+    class Late:
+        mode, asked, fail = "grammar", [], False
+
+        def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop):
+            if name == "opening":
+                self.asked.append(tail)
+                if self.fail:
+                    raise LLMError("no answer")
+                return {"title": "Licencia y dedicatoria."}, {"out_tokens": 9, "total_s": 0.2}
+            self.tails = getattr(self, "tails", []) + [tail]
+            return {"sections": [{"page": 3, "line": 1, "level": 1, "title": "Capitulo primero"}]}, {"out_tokens": 20, "total_s": 1.0}
+    short = {"pages": [{"n": n, "lines": [{"id": i, "text": f"linea {i} de la pagina {n}"} for i in range(1, 4)]} for n in range(1, 6)],
+             "outline": {"sections": [], "prompt": "Una seccion por carta."}}
+    late = Late()
+    secs, info = outline.build(late, short, n_ctx=8192)
+    assert [(s["page"], s["line"], s["title"]) for s in secs] == [(1, 1, "Licencia y dedicatoria"), (3, 1, "Capitulo primero")] and info["calls"] == 2
+    assert "THE EDITOR'S NOTE" in late.tails[0] and "Una seccion por carta." in late.tails[0], "the editor's note for the model goes with the call"
+    assert "pages 1 to 3" in late.asked[0] and "pagina 2" in late.asked[0] and "pagina 4" not in late.asked[0]
+    late.fail = True
+    secs, _ = outline.build(late, short, n_ctx=8192)
+    assert (secs[0]["page"], secs[0]["line"]) == (1, 1) and secs[0]["title"].startswith("linea 1 de la pagina 1"), "and if that fails, its own first words, never a placeholder"
+    # the model may not give sections of one branch the same title
+    doc3 = {"pages": [{"n": n, "lines": [{"id": 1, "text": f"A la madre priora de {['Toledo', 'Avila', 'Toledo', 'Burgos'][n - 1]} salud"}]} for n in range(1, 5)]}
+    got = outline.tidy([{"page": 2, "line": 1, "level": 2, "title": "Carta"}, {"page": 3, "line": 1, "level": 2, "title": "carta"}, {"page": 4, "line": 1, "level": 1, "title": "Cartas"}],
+                       [{"id": "k", "page": 1, "line": 1, "level": 1, "title": "Cartas", "locked": True}], doc3)
+    titles = [x["title"] for x in got]
+    assert titles[:2] == ["Cartas", "Carta"] and titles[2].startswith("carta: A la madre priora de Toledo") and titles[3].startswith("Cartas: A la madre priora de Burgos"), titles
+    same = outline.tidy([{"page": 1, "line": 1, "level": 1, "title": "Uno"}, {"page": 2, "line": 1, "level": 2, "title": "Nota"}, {"page": 3, "line": 1, "level": 1, "title": "Dos"}, {"page": 4, "line": 1, "level": 2, "title": "Nota"}], [], doc3)
+    assert [x["title"] for x in same] == ["Uno", "Nota", "Dos", "Nota"], "the same title in different branches is fine"
+    ok("structure: long documents go in parts; locked sections are kept exactly; the opening pages always get a section; no repeated titles in a branch")
+
+
+def test_temperature_limit():
+    """The limit: waiting between pages until the machine has cooled, and pausing the app's own model in place."""
+    from app import thermal
+    from app.pipeline import Engine
+    from app.settings import Settings
+    from app.store import Store
+    assert thermal.over({"gpu": 84, "cpu": 60, "pressure": None}, 80, 0) and not thermal.over({"gpu": 79, "cpu": 99, "pressure": None}, 80, 0)
+    assert thermal.over({"gpu": 76, "cpu": None, "pressure": None}, 80, 0, margin=5) and not thermal.over({"gpu": 74, "cpu": None, "pressure": None}, 80, 0, margin=5)
+    assert thermal.over({"gpu": None, "cpu": None, "pressure": True}, 0, 90) and not thermal.over({"gpu": 95, "cpu": 95, "pressure": True}, 0, 0)
+    assert set(thermal.read()) == {"gpu", "cpu", "pressure", "source"}
+    tmp = tempfile.mkdtemp(prefix="traslado-heat-")
+    st = Settings(os.path.join(tmp, "settings.json"))
+    st.update({"advanced": {"temp_limit_gpu": 80}})
+    eng = Engine(st, Store(os.path.join(tmp, "docs")))
+    temps = iter([85, 83, 79, 76, 74])
+    real = thermal.read
+    seen = []
+    thermal.read = lambda max_age=2.0: {"gpu": next(temps), "cpu": None, "pressure": None, "source": "test"}
+    eng.stop.wait = lambda s: seen.append(eng.status["state"])           # no real sleeping in the test
+    try:
+        eng._cool()
+        assert seen == ["cooling"] * 4, "it waits until five degrees below the limit, not just under it"
+        assert "GPU at" in eng.status["message"]
+        thermal.read = lambda max_age=2.0: {"gpu": None, "cpu": None, "pressure": None, "source": ""}
+        eng._cool()
+        assert "no effect" in eng.thermal_note
+    finally:
+        thermal.read = real
+    if hasattr(__import__("signal"), "SIGSTOP") and os.path.exists("/proc"):
+        import subprocess
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        eng.managed.proc = proc
+        state = lambda: open(f"/proc/{proc.pid}/stat").read().rsplit(")", 1)[1].split()[0]
+        assert eng.managed.suspend(True) and wait_for(lambda: state() == "T", "the model process to stop") and eng.managed.suspended
+        assert eng.managed.suspend(False) and wait_for(lambda: state() in "SR", "the model process to continue")
+        eng.managed.suspend(True)
+        eng.managed.stop()
+        assert proc.wait(10) is not None, "a paused model is still shut down cleanly"
+    ok("temperature limit: waits to cool between pages; the app's own model is paused in place and continued")
+
+
+def test_no_model_yet():
+    """With nothing set up, the app assumes it runs the model itself; when it cannot, it says so and waits."""
+    from app.pipeline import Engine
+    from app.settings import Settings
+    from app.store import Store
+    tmp = tempfile.mkdtemp(prefix="traslado-first-")
+    st, store = Settings(os.path.join(tmp, "settings.json")), Store(os.path.join(tmp, "docs"))
+    doc = store.create("Primer cuaderno")
+    assert doc["options"]["period"] is True and doc["uid"] and doc["history"][0]["kind"] == "created"
+    store.add_page(doc["id"], page_image(), ingest.thumbnail(page_image()))
+    eng = Engine(st, store)
+    eng.start()
+    try:
+        wait_for(lambda: eng.status["state"] == "nomodel", "the engine to report that there is no model")
+        assert "Settings" in eng.status["message"] and store.get(doc["id"])["pages"][0]["state"] == "waiting"
+    finally:
+        eng.shutdown()
+    ok("first run: no setup screen is needed; a missing model is reported and pages wait for it")
+
+
+def test_default_model_download():
+    """The default model: fetched on request into the data folder, picked up where an interrupted download
+    stopped, and handed to the app when both files are there. The period rules know the x-shaped r."""
+    import http.server, threading as _th
+    from app import download
+    assert download.DEFAULT_MODEL["files"][0]["name"] == "Qwen3.8-27B-Q4_K_M.gguf" and download.DEFAULT_MODEL["repo"]
+    assert "looks like an x" in schemas.period_rules({"period": True}) and "hechar" in schemas.period_rules({"period": True})
+    blobs = {"m.gguf": os.urandom(300000), "mmproj-m.gguf": os.urandom(50000)}
+    seen = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            data = blobs[self.path.rsplit("/", 1)[-1].split("?")[0]]
+            rng = self.headers.get("Range")
+            seen.append(rng)
+            start = int(rng.split("=")[1].rstrip("-")) if rng else 0
+            self.send_response(206 if rng else 200)
+            self.send_header("Content-Length", str(len(data) - start)); self.end_headers()
+            self.wfile.write(data[start:])
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    _th.Thread(target=srv.serve_forever, daemon=True).start()
+    old = os.environ.get("TRASLADO_HOME")
+    os.environ["TRASLADO_HOME"] = tempfile.mkdtemp(prefix="traslado-dl-")
+    try:
+        got = {}
+        model = {"label": "Test", "repo": "r", "needs": "little", "files": [{"name": "m.gguf", "role": "model", "gb": 0.0003}, {"name": "mmproj-m.gguf", "role": "mmproj", "gb": 0.00005}]}
+        d = download.Downloader(on_done=lambda paths, label: got.update(paths=paths, label=label), base=f"http://127.0.0.1:{srv.server_address[1]}/{{repo}}/{{name}}", model=model)
+        assert d.state()["state"] == "idle" and not d.state()["present"]
+        with open(d.paths()["model"] + ".part", "wb") as f:    # a download that was interrupted a third of the way
+            f.write(blobs["m.gguf"][:100000])
+        assert d.start() == ""
+        wait_for(lambda: d.state()["state"] in ("done", "error"), "the download to finish", 20)
+        st = d.state()
+        assert st["state"] == "done" and st["present"] and st["got"] == st["total"] == 350000, st
+        assert open(d.paths()["model"], "rb").read() == blobs["m.gguf"] and open(d.paths()["mmproj"], "rb").read() == blobs["mmproj-m.gguf"]
+        assert seen[0] == "bytes=100000-" and seen[1] is None and got["label"] == "Test" and got["paths"]["mmproj"].endswith("mmproj-m.gguf"), seen
+        # the app: offered in the state it reports, and used once it has arrived unless a model was chosen
+        from app.settings import Settings
+        from app.store import Store
+        tmp = tempfile.mkdtemp(prefix="traslado-dl2-")
+        sset = Settings(os.path.join(tmp, "settings.json"))
+        app = create_app(sset, Store(os.path.join(tmp, "docs")))
+        cl, H2 = app.test_client(), {"X-Traslado-Token": app.token}
+        r = cl.get("/api/docs", headers=H2).get_json()["download"]
+        assert r["label"].startswith("Qwen3.8 27B") and r["gb"] > 17 and r["state"] == "idle", r
+        app.downloader.on_done({"model": "/x/model.gguf", "mmproj": "/x/mmproj.gguf"}, "Qwen3.8 27B (4-bit)")
+        assert sset.get()["backend"]["model_path"] == "/x/model.gguf" and sset.get()["backend"]["mmproj_path"] == "/x/mmproj.gguf"
+        app.downloader.on_done({"model": "/y/other.gguf"}, "Other")
+        assert sset.get()["backend"]["model_path"] == "/x/model.gguf", "a model already chosen is not replaced"
+    finally:
+        srv.shutdown()
+        if old is None: os.environ.pop("TRASLADO_HOME", None)
+        else: os.environ["TRASLADO_HOME"] = old
+    ok("default model: Qwen3.8 27B 4-bit offered when there is none; the download resumes and the app then uses it")
+
+
+def test_embedding_search():
+    """Search by meaning with an embedding model: the document is prepared once, kept up to date page by page,
+    and a question finds the pages that speak of it; without an embedding model the app says what to do."""
+    from app import embed
+    from app.settings import Settings
+    from app.store import Store
+    srv, st, url = mock_llm.start()
+    tmp = tempfile.mkdtemp(prefix="traslado-find-")
+    sset = Settings(os.path.join(tmp, "settings.json"))
+    sset.update({"backend": {"mode": "remote", "url": url + "/v1", "model": "mock-vision-model"}})
+    store = Store(os.path.join(tmp, "docs"))
+    doc = store.create("Cartas")
+    texts = [["Sali de la ciudad de Lima con mi madre", "y llegamos al puerto del Callao."],
+             ["El navio zarpo con viento contrario", "y la tempestad duro tres dias en la mar."],
+             ["Mi hermano enfermo de calenturas", "y el medico mando sangrarle dos veces."]]
+    for lines in texts:
+        store.add_page(doc["id"], page_image(), ingest.thumbnail(page_image()))
+    def fill(d):
+        for p, lines in zip(d["pages"], texts):
+            p.update(state="ready", lines=[{"id": k + 1, "text": t, "draft": t, "status": "ok", "role": "text", "suggest": None} for k, t in enumerate(lines)])
+    store.mutate(doc["id"], fill)
+    assert [t for _i, t in embed.chunks(store.get(doc["id"])["pages"][0])] == [" ".join(texts[0])]
+    app = create_app(sset, store)
+    cl, H = app.test_client(), {"X-Traslado-Token": app.token}
+    try:
+        find = lambda q: cl.post(f"/api/docs/{doc['id']}/find", headers=H, json={"q": q}).get_json()
+        assert cl.post(f"/api/docs/{doc['id']}/find", headers=H, json={"q": " "}).status_code == 400
+        assert find("tempestad en la mar")["state"] == "indexing"
+        wait_for(lambda: find("tempestad en la mar")["state"] == "ready", "the document to be prepared for searching", 30)
+        r = find("tempestad en la mar")
+        assert r["hits"] and r["hits"][0]["page"] == 2 and r["hits"][0]["line"] == 1 and "tempestad" in r["hits"][0]["why"], r
+        assert find("medico calenturas hermano")["hits"][0]["page"] == 3
+        calls = st.embed_calls
+        find("Lima madre")
+        assert st.embed_calls == calls + 1, "a prepared document costs one call a question"
+        store.mutate(doc["id"], lambda d: d["pages"][0]["lines"][0].update(text="Sali de la villa de Potosi con mi madre"))
+        assert find("Potosi")["state"] == "indexing"
+        wait_for(lambda: find("Potosi")["state"] == "ready", "the changed page to be done again", 30)
+        assert find("villa de Potosi")["hits"][0]["page"] == 1 and st.embed_calls <= calls + 6, "only the changed page is embedded again"
+        st.embeddings = False                              # a server with no embedding model, and no engine of the app's own
+        app.embedder.works.clear()
+        store.mutate(doc["id"], lambda d: d["pages"][1]["lines"][0].update(text="El navio zarpo al alba"))
+        wait_for(lambda: find("navio")["state"] in ("unavailable", "error"), "the app to say there is no embedding model", 30)
+        r = find("navio")
+        assert r["state"] == "unavailable" and ("--embedding" in r["error"] or r["error"] == "download"), r
+        assert embed.EMBED_MODEL["repo"] == "Qwen/Qwen3-Embedding-0.6B-GGUF"
+    finally:
+        srv.shutdown()
+    ok("search by meaning: an embedding index per document, updated page by page; a clear message when no embedding model is there")
+
+
+def test_columns():
+    """Two pages in one picture (or a page in columns): each column is transcribed on its own, left to right;
+    a thin column of names beside the text does not split a page; the document can switch it off."""
+    from PIL import Image as _I, ImageDraw as _D
+    from app import detect
+    one = page_image()
+    two = _I.new("RGB", (one.width * 2 + 60, one.height), (244, 240, 228))
+    two.paste(one, (0, 0)); two.paste(one, (one.width + 60, 0))
+    cols = detect.columns(two)
+    assert len(cols) == 2 and 440 <= cols[0][1] <= 560 and cols[0][0] == 0 and cols[1][1] == 1000, cols
+    assert detect.columns(one) == [], "a single page is one column"
+    srv, st, url = mock_llm.start()
+    app = create_app()
+    app.engine.start()
+    cl = app.test_client()
+    H = {"X-Traslado-Token": app.token}
+    try:
+        assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
+        r = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(as_bytes(two, "PNG")), "spread.png")]}, content_type="multipart/form-data")
+        doc_id = r.get_json()["doc"]["id"]
+        get_doc = lambda: cl.get(f"/api/docs/{doc_id}", headers=H).get_json()
+        doc = wait_for(lambda: (lambda d: d["doc"] if d["summary"]["ready"] == 1 else None)(get_doc()), "the spread to be transcribed")
+        p = doc["pages"][0]
+        reads = [b for b in st.bodies if "Transcribe this column only" in json.dumps(b)]
+        assert len(reads) == 2 and "column 1 of 2" in json.dumps(reads[0]) and "column 2 of 2" in json.dumps(reads[1]), len(reads)
+        assert p["columns"] == [list(c) for c in cols] and len(p["lines"]) == 16 and [l["id"] for l in p["lines"]] == list(range(1, 17))
+        left, right = p["lines"][:8], p["lines"][8:]
+        assert all(l["right"] <= cols[0][1] + 5 for l in left) and all(l["left"] >= cols[1][0] - 5 for l in right), "each column's lines lie in its own half"
+        assert [l["text"] for l in left] == [l["text"] for l in right] and p["boxes"] == "image"
+        # switched off for the document: the picture is transcribed in one go
+        cl.patch(f"/api/docs/{doc_id}", headers=H, json={"options": dict(doc["options"], columns="off")})
+        before = len(st.bodies)
+        cl.post(f"/api/docs/{doc_id}/pages/1/reread", headers=H)
+        doc = wait_for(lambda: (lambda d: d["doc"] if d["summary"]["ready"] == 1 and d["doc"]["pages"][0].get("columns") == [] else None)(get_doc()), "the spread to be transcribed whole")
+        assert not any("Transcribe this column only" in json.dumps(b) for b in st.bodies[before:]) and len(doc["pages"][0]["lines"]) == 8
+    finally:
+        srv.shutdown()
+    ok("columns: two pages in one picture are transcribed one after the other, each in its own half")
+
+
+def test_updates():
+    """The update check: versions compare as numbers, the installer for this computer is picked, a failure is a
+    sentence and never an exception, nothing is asked without a repository, and a skipped version stays quiet."""
+    import urllib.error
+    from app import update, __version__ as mine
+    assert update.newer("v99.0.0") and not update.newer("v" + mine) and not update.newer("v0.0.1") and not update.newer("nightly")
+    assert update.newer("0.10.0", "0.9.9") and not update.newer("0.9.9", "0.10.0")
+    assert update.valid_repo("ana/traslado") and not update.valid_repo("") and not update.valid_repo("ana/tras lado") and not update.valid_repo("../x/y")
+    assets = [{"name": "Traslado-99.0.0-arm64.dmg", "browser_download_url": "https://github.com/a/t/releases/download/v99.0.0/Traslado-99.0.0-arm64.dmg", "size": 5},
+              {"name": "Traslado-99.0.0-x64.dmg", "browser_download_url": "https://github.com/a/t/releases/download/v99.0.0/Traslado-99.0.0-x64.dmg", "size": 6},
+              {"name": "Traslado-99.0.0-win-x64-Setup.exe", "browser_download_url": "https://github.com/a/t/releases/download/v99.0.0/Traslado-99.0.0-win-x64-Setup.exe", "size": 7},
+              {"name": "Evil-arm64.dmg", "browser_download_url": "http://elsewhere.example/Evil-arm64.dmg", "size": 1}]
+    assert update.pick_asset(assets, "Darwin", "arm64")["size"] == 5 and update.pick_asset(assets, "Darwin", "x64")["size"] == 6
+    assert update.pick_asset(assets, "Windows", "x64")["size"] == 7 and update.pick_asset(assets, "Linux", "x64") is None
+    assert update.pick_asset(assets[3:], "Darwin", "arm64") is None, "only GitHub's own addresses are offered"
+    app = create_app()
+    cl = app.test_client()
+    H = {"X-Traslado-Token": app.token}
+    up = app.updates
+    asked = []
+    release = {"tag_name": "v99.0.0", "html_url": "https://github.com/a/t/releases/tag/v99.0.0", "body": "New things.", "assets": assets}
+    up.fetch = lambda url: (asked.append(url), release)[1]
+    # no repository in this copy: nothing is asked, nothing is shown
+    up.repo = ""
+    assert not up.enabled() and cl.post("/api/update/check", headers=H).get_json()["update"]["found"] is None and not asked
+    assert cl.get("/api/state", headers=H).get_json()["update"]["repo"] == ""
+    up.repo = "a/t"
+    st = cl.post("/api/update/check", headers=H).get_json()["update"]
+    assert asked == ["https://api.github.com/repos/a/t/releases/latest"] and st["found"]["version"] == "99.0.0" and st["show"] and st["current"] == mine
+    assert cl.get("/api/docs", headers=H).get_json()["update"]["show"]
+    assert up.link("page") == release["html_url"] and (up.link("asset") or "").startswith("https://github.com/")
+    # "Skip this version": quiet until a newer one
+    assert cl.post("/api/update/skip", headers=H).get_json()["update"]["show"] is False
+    release["tag_name"] = "v99.1.0"
+    assert cl.post("/api/update/check", headers=H).get_json()["update"]["show"] is True
+    # the same version, or an older one: nothing
+    release["tag_name"] = "v" + mine
+    st = cl.post("/api/update/check", headers=H).get_json()["update"]
+    assert st["found"] is None and not st["show"] and not st["error"] and up.link("asset") is None
+    assert cl.post("/api/update/open", headers=H, json={"what": "asset"}).status_code == 400
+    # no release yet / private, and no network: a sentence
+    def gone(url): raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+    up.fetch = gone
+    assert "private" in cl.post("/api/update/check", headers=H).get_json()["update"]["error"]
+    def offline(url): raise OSError("no route")
+    up.fetch = offline
+    assert "could not be reached" in cl.post("/api/update/check", headers=H).get_json()["update"]["error"]
+    # the switch
+    assert up.enabled()
+    assert cl.post("/api/settings", headers=H, json={"check_updates": False}).get_json()["update"]["on"] is False and not up.enabled()
+    from app import repo as _repo
+    assert _repo.REPO == "" or update.valid_repo(_repo.REPO)
+    ok("updates: a newer release is found, offered once per version, and failures are plain sentences")
+
+
+def test_context_fit():
+    """Calls over a document's text are sized by how many tokens the text really is for the model, not by a guess:
+    measured with the server's tokenizer, and when a call is refused as longer than the context, the text is
+    divided again and the call repeated."""
+    import re as _re
+    from app import llm, outline
+    said = "The server returned an error: HTTP 400: request (16448 tokens) exceeds the available context size (16384 tokens), try increasing it"
+    assert llm.overflow(LLMError(said)) == (16448, 16384) and llm.overflow(LLMError("The server refused the access key.")) is None
+    assert llm.overflow(LLMError("This model's maximum context length is 8192 tokens. However, you requested 9000 tokens")) == (9000, 8192)
+    assert llm.overflow(LLMError("HTTP 400: the prompt is too long for the context window")) == (0, 0)
+
+    class Tight:
+        """A model for which this text is 1.5 characters a token, and a server that refuses what does not fit."""
+        mode = "grammar"
+
+        def __init__(self, ctx):
+            self.ctx, self.sent, self.refused = ctx, [], 0
+
+        def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop):
+            asked = int((len(instruction) + len(tail) + len(system)) / 1.5)
+            if asked > self.ctx:
+                self.refused += 1
+                raise LLMError(f"The server returned an error: HTTP 400: request ({asked} tokens) exceeds the available context size ({self.ctx} tokens), try increasing it")
+            if name == "opening":
+                return {"title": "Principio"}, {"out_tokens": 5, "total_s": 0.1}
+            self.sent.append(tail)
+            pages = sorted({int(x) for x in _re.findall(r"^(\d+)\.1: ", tail.split("THE TEXT", 1)[1], _re.M)})
+            return {"sections": [{"page": p, "line": 1, "level": 1, "title": f"Carta {p}"} for p in pages]}, {"out_tokens": 50, "total_s": 1.0}
+    doc = {"pages": [{"n": n, "lines": [{"id": i, "text": f"linea {i} de la pagina {n} " + "palabra " * 9} for i in range(1, 31)]} for n in range(1, 61)],
+           "outline": {"sections": []}}
+    llm.FIT["cpt"] = 3.0                                   # what the app assumed until 0.26.0
+    tight = Tight(16384)
+    secs, info = outline.build(tight, doc, n_ctx=16384)
+    seen = [int(x) for t in tight.sent for x in _re.findall(r"^(\d+)\.1: ", t.split("THE TEXT", 1)[1], _re.M)]
+    assert tight.refused >= 1 and seen == list(range(1, 61)), (tight.refused, seen[:5])
+    assert [s["page"] for s in secs] == list(range(1, 61)) and info["calls"] == len(tight.sent) and llm.cpt() < 3.0, (info, len(tight.sent), llm.cpt(), len(secs))
+    # one page that is longer than the context by itself: shown with shorter lines; never an endless loop
+    llm.FIT["cpt"] = 3.0
+    big = {"pages": [{"n": 1, "lines": [{"id": i, "text": "palabra " * 14} for i in range(1, 400)]}], "outline": {"sections": []}}
+    one = Tight(9000)
+    secs, info = outline.build(one, big, n_ctx=9000)
+    assert one.refused >= 1 and len(one.sent) == 1 and secs and secs[0]["page"] == 1
+    llm.FIT["cpt"] = 3.0
+    try:
+        outline.build(Tight(300), big, n_ctx=300)
+        raise AssertionError("a context too small for the instructions has to end in a message")
+    except LLMError as e:
+        assert "context" in str(e) and "Settings" in str(e), str(e)
+    # through the app: the tokenizer is asked first (here it says 4 characters a token while the server counts
+    # 1.2), the search step that is refused is taken in halves, and the search still finishes
+    llm.FIT["cpt"] = 2.4
+    srv, st, url = mock_llm.start()
+    app = create_app()
+    app.engine.start()
+    cl = app.test_client()
+    H = {"X-Traslado-Token": app.token}
+    try:
+        assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
+        files = [(io.BytesIO(as_bytes(page_image(), "PNG")), f"p{k:02d}.png") for k in range(1, 13)]
+        doc_id = cl.post("/api/docs", headers=H, data={"files": files}, content_type="multipart/form-data").get_json()["doc"]["id"]
+        get = lambda: cl.get(f"/api/docs/{doc_id}", headers=H).get_json()
+        wait_for(lambda: get()["summary"]["ready"] == 12 and get()["doc"]["outline"].get("state") in ("ready", "error"), "twelve pages to be transcribed", 120)
+        chars = sum(len(l["text"]) for p in get()["doc"]["pages"] for l in p["lines"])
+        st.ctx_limit, st.real_cpt = int(chars / 1.2 * 0.75) + 1200, 1.2      # the whole text at once cannot fit
+        app.engine.client = None
+        assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
+        cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "search", "query": "when is it too cold to plant?"})
+        job = wait_for(lambda: (lambda j: j if j.get("state") in ("done", "error") else None)(get()["doc"]["jobs"].get("search") or {}), "the search", 60)
+        assert job["state"] == "done" and getattr(st, "refused", 0) >= 1 and job["total"] >= 2, (job.get("error"), getattr(st, "refused", 0), job.get("total"))
+        assert llm.cpt() < 3.6, llm.cpt()
+    finally:
+        llm.FIT["cpt"] = 2.4
+        srv.shutdown()
+    ok("context: text calls are sized by real token counts; a call that does not fit is divided and repeated")
+
+
+if __name__ == "__main__":
+    for fn in (test_squeezer, test_client_modes, test_free_mode_parse, test_line_logic, test_line_boxes, test_reflow_rules,
+               test_structure_in_parts, test_temperature_limit, test_no_model_yet, test_runaway_recovery, test_app_flow,
+               test_region_and_notes, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit):
+        fn()
+    print(f"\n{len(PASSED)} checks passed")

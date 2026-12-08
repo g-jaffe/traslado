@@ -1,0 +1,1201 @@
+"""The local web server behind the window. It listens on 127.0.0.1 only, on a port chosen at start, and every
+request must carry the session token the window was given, so other programs and web pages on the machine
+cannot use it."""
+import io
+import logging
+import os
+import secrets
+import subprocess
+import threading
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+
+from flask import Flask, Response, abort, jsonify, request, send_file
+
+from . import APP_NAME, __version__, detect, tags, export as exporter, ingest, keychain, models, outline, package, thermal
+from . import download
+from . import embed
+from . import update
+import webbrowser
+from .llm import Client, LLMError, normalize_url
+from .paths import IS_MAC, machine_arch, web_dir
+from .pipeline import Engine, NoModel, engine_info, replace_region
+from .schemas import DOC_KINDS, FIX_REASONS, ROLES
+from .settings import Settings
+from .store import DEFAULT_OPTIONS, Store, new_event
+
+log = logging.getLogger("traslado.server")
+LOCAL_SERVERS = [("Ollama", "http://127.0.0.1:11434"), ("LM Studio", "http://127.0.0.1:1234")]
+
+
+def create_app(settings=None, store=None, engine=None):
+    settings = settings or Settings()
+    store = store or Store()
+    engine = engine or Engine(settings, store)
+    app = Flask(APP_NAME, static_folder=None)
+    app.config["MAX_CONTENT_LENGTH"] = 4 * 2 ** 30
+    app.token = secrets.token_urlsafe(24)
+    app.native = {"window": None}                      # set by main.py when there is a real window
+    app.engine, app.store, app.settings = engine, store, settings
+    saved_paths = set()
+    HISTORY_SENT = 300                                 # the newest changes sent with a document; the rest on request
+    web = web_dir()
+
+    # -- access
+    @app.before_request
+    def guard():
+        host = (request.host or "").split(":")[0]
+        if host not in ("127.0.0.1", "localhost"):
+            abort(403)
+        if request.path.startswith("/api/"):
+            given = request.headers.get("X-Traslado-Token") or request.args.get("t")
+            if not given or not secrets.compare_digest(given, app.token):
+                abort(403)
+
+    @app.after_request
+    def headers(resp):
+        resp.headers["Cache-Control"] = "no-store"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
+    @app.errorhandler(KeyError)
+    def missing(_e):
+        return jsonify(error="That document no longer exists."), 404
+
+    # -- the page itself
+    @app.get("/")
+    def index():
+        html = (web / "index.html").read_text(encoding="utf-8").replace("__TOKEN__", app.token)
+        return Response(html, mimetype="text/html")
+
+    @app.get("/static/<path:name>")
+    def static_file(name):
+        p = (web / name).resolve()
+        if web.resolve() not in p.parents or not p.is_file():
+            abort(404)
+        return send_file(p)
+
+    # -- state and settings
+    def model_ready(paths, label):
+        """The default model has arrived: use it, unless a model was chosen meanwhile."""
+        b = settings.get()["backend"]
+        if b.get("mode") == "managed" and not b.get("model_path"):
+            settings.update({"backend": dict(b, model_path=paths["model"], mmproj_path=paths.get("mmproj", ""), model_label=label)})
+        engine.poke()
+    downloader = download.Downloader(on_done=model_ready)
+    app.downloader = downloader
+    seen_models = {"t": 0.0, "any": False}
+    embedder = embed.Embedder(settings, key=lambda: keychain.get_key() if settings.get()["backend"].get("mode") == "remote" else None)
+    index = embed.Index(store, embedder)
+    app.embedder = embedder
+    updates = update.Updates(settings)
+    app.updates = updates
+
+    @app.post("/api/docs/<doc_id>/find")
+    def find(doc_id):
+        """Search by meaning. The first search of a document prepares it (and so does one after its text changed):
+        the answer then says "indexing" with how far it is, and the interface asks again."""
+        q = " ".join(str((request.get_json(force=True) or {}).get("q") or "").split())
+        if not q:
+            return jsonify(error="Type what to look for."), 400
+        try:
+            k = max(1, min(50, int((request.get_json(force=True) or {}).get("k") or 10)))
+        except (TypeError, ValueError):
+            k = 10
+        out = index.find(doc_id, q, k)
+        if out.get("state") == "unavailable" and out.get("error") == "download":
+            out["download"] = embedder.downloader.state()
+        return jsonify(out)
+
+    @app.delete("/api/docs/<doc_id>/searches/<sid>")
+    def forget_search(doc_id, sid):
+        store.mutate(doc_id, lambda d: d.update(searches=[x for x in d.get("searches") or [] if x.get("id") != sid]))
+        return send_doc(doc_id)
+
+    @app.post("/api/embed/download")
+    def embed_download():
+        problem = embedder.downloader.start()
+        if problem:
+            return jsonify(error=problem), 400
+        return jsonify(download=embedder.downloader.state())
+
+    @app.get("/api/embed/download")
+    def embed_download_state():
+        return jsonify(download=embedder.downloader.state())
+
+    @app.post("/api/update/check")
+    def update_check():
+        updates.check()
+        return jsonify(update=updates.state())
+
+    @app.post("/api/update/open")
+    def update_open():
+        """Open the new version's installer (or its page) in the browser. Only the address GitHub gave."""
+        url = updates.link((request.get_json(silent=True) or {}).get("what") or "asset")
+        if not url:
+            return jsonify(error="There is no newer version to open."), 400
+        webbrowser.open(url)
+        return jsonify(ok=True)
+
+    @app.post("/api/update/skip")
+    def update_skip():
+        f = updates.state()["found"]
+        settings.update({"update_skip": f["version"] if f else ""})
+        return jsonify(update=updates.state())
+
+    def dl_state():
+        """The download's state, and whether the default model is wanted: the app runs the model itself, none is
+        chosen, and no vision model is found on this computer (looked for at most every 20 seconds)."""
+        st = downloader.state()
+        b = settings.get()["backend"]
+        wanted = b.get("mode") == "managed" and not b.get("model_path") and not st["present"]
+        if wanted:
+            if time.time() - seen_models["t"] > 20:
+                try:
+                    seen_models["any"] = any(m.get("mmproj") for m in models.list_models(settings.get().get("model_dirs")))
+                except Exception:
+                    seen_models["any"] = False
+                seen_models["t"] = time.time()
+            wanted = not seen_models["any"]
+        return dict(st, wanted=bool(wanted))
+
+    @app.post("/api/model/download")
+    def model_download():
+        problem = downloader.start()
+        if problem:
+            return jsonify(error=problem), 400
+        return jsonify(download=dl_state())
+
+    @app.delete("/api/model/download")
+    def model_download_stop():
+        downloader.cancel()
+        return jsonify(download=dl_state())
+
+    def public_state():
+        s = settings.get()
+        return {"version": __version__, "backend": s["backend"], "caps": s["caps"], "advanced": s["advanced"],
+                "has_key": bool(keychain.get_key()) if s["backend"].get("mode") == "remote" else False,
+                "engine": engine.snapshot(), "bundled": engine_info(), "arch": machine_arch(),
+                "native": app.native["window"] is not None, "kinds": list(DOC_KINDS), "reasons": FIX_REASONS,
+                "formats": exporter.NAMES, "user_name": settings.who, "user_name_set": bool(s.get("user_name")),
+                "posix": os.name == "posix", "saved_notes": s.get("saved_notes") or [], "detector": detect.available(), "download": dl_state(), "embed_url": (s.get("embed") or {}).get("url") or "", "update": updates.state(), "windows": os.name == "nt"}
+
+    def spp():
+        sp = engine.speed()
+        return sp["sec_per_page"] if sp else None
+
+    @app.get("/api/state")
+    def state():
+        return jsonify(public_state())
+
+    @app.get("/api/thermal")
+    def thermal_now():
+        return jsonify(thermal.read(0))
+
+    @app.post("/api/settings")
+    def save_settings():
+        body = request.get_json(force=True) or {}
+        adv = {k: v for k, v in (body.get("advanced") or {}).items() if k in settings.get()["advanced"]}
+        try:
+            if "image_side" in adv:
+                adv["image_side"] = max(768, min(3000, int(adv["image_side"])))
+            if "ctx" in adv:
+                adv["ctx"] = max(4096, min(131072, int(adv["ctx"])))
+            for k in ("temp_limit_gpu", "temp_limit_cpu"):
+                if k in adv:
+                    v = float(adv[k] or 0)
+                    adv[k] = 0 if v <= 0 else max(40.0, min(110.0, v))
+            if "rest_seconds" in adv:
+                adv["rest_seconds"] = max(0.0, min(600.0, float(adv["rest_seconds"] or 0)))
+        except (TypeError, ValueError):
+            return jsonify(error="That value is not a number."), 400
+        if "mtp" in adv and adv["mtp"] not in ("auto", "off"):
+            adv.pop("mtp")
+        for k in ("short_keys", "auto_outline", "confirm_boxes"):
+            if k in adv:
+                adv[k] = bool(adv[k])
+        before = settings.get()["advanced"]
+        patch = {"advanced": adv}
+        if isinstance(body.get("user_name"), str):
+            patch["user_name"] = " ".join(body["user_name"].split())[:60]
+        if isinstance(body.get("saved_notes"), list):
+            notes = []
+            for x in body["saved_notes"][:40]:
+                x = " ".join(str(x or "").split())[:800]
+                if x and x not in notes:
+                    notes.append(x)
+            patch["saved_notes"] = notes
+        if "check_updates" in body:
+            patch["check_updates"] = bool(body["check_updates"])
+        if isinstance(body.get("embed_url"), str):
+            patch["embed"] = dict(settings.get().get("embed") or {}, url=body["embed_url"].strip()[:300])
+            embedder.works.clear()
+        settings.update(patch)
+        after = settings.get()["advanced"]
+        if before["short_keys"] != after["short_keys"]:
+            engine.client = None                       # short keys change the grammar: build it again
+        if (before["ctx"], before["mtp"]) != (after["ctx"], after["mtp"]):
+            engine.client = None
+            engine.managed.stop()                      # takes effect at the next start
+        engine.poke()
+        return jsonify(public_state())
+
+    @app.get("/api/backend/discover")
+    def discover():
+        # all the usual addresses at once: on Windows an address nobody listens on takes about two seconds to
+        # say so, and one after another that made this screen wait ten seconds or more
+        results = [None] * len(LOCAL_SERVERS)
+
+        def probe(k, name, url):
+            try:
+                ids = Client(url, timeout=2)._json("/v1/models", timeout=1.5)
+                results[k] = {"name": name, "url": url,
+                              "models": [x.get("id") for x in (ids or {}).get("data") or [] if x.get("id")][:60]}
+            except Exception:
+                pass
+        workers = [threading.Thread(target=probe, args=(k, name, url), daemon=True) for k, (name, url) in enumerate(LOCAL_SERVERS)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(3)
+        found = [r for r in results if r]
+        info = engine_info()
+        disk = models.list_models(settings.get().get("model_dirs")) if info["available"] else []
+        return jsonify(local=found, disk=disk, bundled=info)
+
+    @app.post("/api/backend/models")
+    def backend_models():
+        body = request.get_json(force=True) or {}
+        key = body.get("key") or (keychain.get_key() if body.get("mode") == "remote" else None)
+        try:
+            return jsonify(models=Client(body.get("url") or "", key, timeout=20).list_models())
+        except LLMError as e:
+            return jsonify(error=str(e)), 400
+
+    @app.post("/api/backend/test")
+    def backend_test():
+        body = request.get_json(force=True) or {}
+        be = {"mode": body.get("mode") or "", "url": normalize_url(body.get("url") or ""), "model": body.get("model") or "",
+              "model_path": body.get("model_path") or "", "mmproj_path": body.get("mmproj_path") or "",
+              "model_label": body.get("model_label") or ""}
+        if be["mode"] not in ("managed", "local", "remote"):
+            return jsonify(ok=False, message="Choose where the model runs.")
+        if be["mode"] == "managed":
+            if not be["model_path"]:
+                return jsonify(ok=False, message="Choose a model file.")
+            if not be["mmproj_path"]:
+                be["mmproj_path"] = models.projector_for(be["model_path"])
+            be["url"], be["model"] = "", ""
+            be["model_label"] = be["model_label"] or os.path.basename(be["model_path"])
+        elif not be["url"]:
+            return jsonify(ok=False, message="Enter the server address.")
+        out = engine.test(be, body.get("key"))
+        out["state"] = public_state()
+        return jsonify(out)
+
+    @app.delete("/api/backend/key")
+    def forget_key():
+        keychain.delete_key()
+        engine.client = None
+        return jsonify(ok=True)
+
+    @app.post("/api/pick-model")
+    def pick_model():
+        win = app.native["window"]
+        if win is None:
+            return jsonify(error="No file dialog here: type the path of the .gguf file."), 400
+        import webview
+        got = win.create_file_dialog(webview.OPEN_DIALOG, allow_multiple=False,
+                                     file_types=("GGUF models (*.gguf)", "All files (*.*)"))
+        path = got[0] if isinstance(got, (list, tuple)) and got else (got if isinstance(got, str) else "")
+        if not path:
+            return jsonify(path="")
+        return jsonify(path=path, name=os.path.basename(path), mmproj=models.projector_for(path))
+
+    # -- documents
+    def send_doc(doc_id, **extra):
+        doc = store.get(doc_id)
+        if doc is None:
+            raise KeyError(doc_id)
+        total = len(doc["history"])
+        doc["history"] = doc["history"][-HISTORY_SENT:]
+        summary = store.summary(doc, spp(), store.queue_ahead(doc_id))
+        ctx = engine.n_ctx()
+        pl = tags.plan(doc, doc["vocab"]["items"], ctx, True)
+        summary["tagging"] = {"per_call": pl["per_call"], "calls": len(pl["groups"]), "pages": sum(len(g) for g in pl["groups"]),
+                              "fits": pl["fits"], "ctx": ctx}
+        # asking the model to search: how much text it would read, in how many calls, and how long that took before
+        text = tags.read_pages(doc)
+        chars = sum(len(t) for _n, t in text)
+        rate = engine.text_speed()
+        summary["ask"] = {"chars": chars, "calls": len(tags.parts(text, ctx, len(tags.SEARCH_INSTRUCTION) + 500, 900)) if ctx and text else None,
+                          "seconds": round(rate * chars / 1000.0, 1) if rate and chars else None}
+        for j in doc["jobs"].values():                 # the working lists stay on the server
+            j.pop("todo", None)
+            j.pop("acc", None)
+        return jsonify(doc=doc, history_total=total, summary=summary, engine=engine.snapshot(), **extra)
+
+    @app.get("/api/docs")
+    def docs():
+        return jsonify(docs=store.list(spp()), engine=engine.snapshot(), download=dl_state(), update=updates.state())
+
+    def open_package(name, data):
+        """A .traslado file -> a message for the user and the local document it ended up in."""
+        manifest, incoming, images, thumbs = package.unpack(data)
+        sender = manifest.get("exported_by") or "someone"
+        local_id = store.by_uid(incoming["uid"])
+        if local_id is None:
+            incoming["history"].append(new_event(settings.who, "opened", data={"from": sender}))
+            doc_id = store.adopt(incoming, images, thumbs)
+            return doc_id, f"{incoming['name']}: opened, shared by {sender}."
+        if len(store.get(local_id)["pages"]) != len(incoming["pages"]):
+            raise package.PackageError(f"{name}: this is another version of a document you have, with a different number of pages. It was not merged.")
+        got = store.mutate(local_id, lambda d: package.merge(d, incoming, settings.who))
+        if not got["events"] and not got["pages"]:
+            return local_id, f"{incoming['name']}: nothing new in this file. Your copy already has everything in it."
+        bits = []
+        if got["events"]:
+            bits.append(f"{got['events']} change{'s' if got['events'] != 1 else ''}" + (f" by {', '.join(got['people'])}" if got["people"] else ""))
+        if got["pages"]:
+            bits.append(f"{got['pages']} page{'s' if got['pages'] != 1 else ''} transcribed on the other side")
+        return local_id, f"{incoming['name']}: merged {' and '.join(bits)} into your copy."
+
+    @app.post("/api/docs")
+    def new_doc():
+        files = request.files.getlist("files")
+        if not files:
+            return jsonify(error="No files were sent."), 400
+        packs = [f for f in files if (f.filename or "").lower().endswith(package.EXT)]
+        scans = [f for f in files if f not in packs]
+        problems, messages, last_id = [], [], None
+        for f in packs:
+            try:
+                last_id, msg = open_package(f.filename or "", f.read())
+                messages.append(msg)
+            except package.PackageError as e:
+                problems.append(str(e))
+            except Exception:
+                log.exception("opening a shared file failed")
+                problems.append(f"{f.filename}: could not be opened.")
+        if scans:
+            first = os.path.splitext(os.path.basename(scans[0].filename or "Untitled"))[0]
+            doc = store.create(request.form.get("name") or first, settings.get().get("doc_defaults") or {}, settings.who)
+            added = 0
+            for f in scans:
+                try:
+                    for img in ingest.pages_from_file(f.filename or "", f.read()):
+                        store.add_page(doc["id"], img, ingest.thumbnail(img))
+                        added += 1
+                        engine.poke()
+                except ValueError as e:
+                    problems.append(str(e))
+                except Exception:
+                    log.exception("import failed")
+                    problems.append(f"{f.filename}: could not be imported.")
+            if added:
+                last_id = doc["id"]
+            else:
+                store.delete(doc["id"])
+        if last_id is None:
+            return jsonify(error=" ".join(problems) or "Nothing could be imported."), 400
+        engine.poke()
+        got = store.get(last_id)
+        return jsonify(doc=store.summary(got, spp(), store.queue_ahead(last_id)), problems=problems, messages=messages,
+                       shared=bool(packs) and not scans)
+
+    @app.get("/api/docs/<doc_id>")
+    def one_doc(doc_id):
+        return send_doc(doc_id)
+
+    @app.get("/api/docs/<doc_id>/history")
+    def history(doc_id):
+        doc = store.get(doc_id)
+        if doc is None:
+            raise KeyError(doc_id)
+        page, line = request.args.get("page", type=int), request.args.get("line", type=int)
+        ev = [e for e in doc["history"] if (page is None or e.get("page") == page) and (line is None or e.get("line") == line)]
+        return jsonify(history=ev[-2000:], total=len(ev))
+
+    @app.patch("/api/docs/<doc_id>")
+    def patch_doc(doc_id):
+        body = request.get_json(force=True) or {}
+        who = settings.who
+        redo = []
+
+        def change(d):
+            remember = None
+            if isinstance(body.get("name"), str) and body["name"].strip() and body["name"].strip()[:120] != d["name"]:
+                old, d["name"] = d["name"], body["name"].strip()[:120]
+                d["history"].append(new_event(who, "rename", data={"name": d["name"], "from": old}))
+            if "paused" in body:
+                d["paused"] = bool(body["paused"])
+            if isinstance(body.get("options"), dict):
+                o = d.setdefault("options", dict(DEFAULT_OPTIONS))
+                before = dict(o)
+                for k in DEFAULT_OPTIONS:
+                    if k in body["options"]:
+                        o[k] = body["options"][k]
+                if o.get("kind") not in DOC_KINDS:
+                    o["kind"] = "other"
+                o["never_guess"], o["period"] = bool(o.get("never_guess")), bool(o.get("period"))
+                o["abbrev"] = o.get("abbrev") if o.get("abbrev") in ("expand", "keep") else "expand"
+                o["fold"] = o.get("fold") if o.get("fold") in ("auto", "on", "off") else "auto"
+                o["columns"] = o.get("columns") if o.get("columns") in ("auto", "off") else "auto"
+                o["language"], o["hints"] = str(o.get("language") or "")[:60], str(o.get("hints") or "")[:600]
+                changed = {k: o[k] for k in DEFAULT_OPTIONS if o[k] != before.get(k)}
+                if changed:
+                    d["history"].append(new_event(who, "options", data={"options": changed}))
+                    for p in d["pages"]:               # a page being read with the old settings starts again
+                        if p.get("state") in ("reading", "checking"):
+                            requeue(p)
+                            redo.append(p["n"])
+                remember = {k: o[k] for k in DEFAULT_OPTIONS if k != "hints"}       # hints belong to one document
+            return remember
+        remember = store.mutate(doc_id, change)
+        if remember:
+            settings.update({"doc_defaults": remember})
+        for n in redo:
+            engine.restart(doc_id, n)
+        engine.poke()
+        return send_doc(doc_id)
+
+    @app.delete("/api/docs/<doc_id>")
+    def delete_doc(doc_id):
+        store.delete(doc_id)
+        return jsonify(ok=True)
+
+    @app.get("/api/docs/<doc_id>/cover")
+    def cover(doc_id):
+        p = store.cover_path(doc_id)
+        if not p.is_file():
+            abort(404)
+        r = send_file(p, mimetype="image/jpeg")
+        r.headers["Cache-Control"] = "no-store"
+        return r
+
+    @app.put("/api/docs/<doc_id>/cover")
+    def set_cover(doc_id):
+        """Use one of the document's pages as its cover (page 1 is the default)."""
+        body = request.get_json(force=True) or {}
+
+        def change(d):
+            try:
+                n = max(1, min(len(d["pages"]) or 1, int(body.get("page") or 1)))
+            except (TypeError, ValueError):
+                n = 1
+            d["cover"] = {"page": n, "custom": False, "v": int((d.get("cover") or {}).get("v") or 0) + 1}
+        store.mutate(doc_id, change)
+        return send_doc(doc_id)
+
+    @app.post("/api/docs/<doc_id>/cover")
+    def upload_cover(doc_id):
+        """Use a picture of the user's own as the cover."""
+        from PIL import Image, ImageOps
+        f = request.files.get("file")
+        if f is None or store.get(doc_id) is None:
+            abort(404)
+        try:
+            with Image.open(f.stream) as im:
+                im = ImageOps.exif_transpose(im).convert("RGB")
+                im.thumbnail((640, 640), Image.LANCZOS)
+                im.save(store.dir(doc_id) / "cover.jpg", "JPEG", quality=88)
+        except Exception:
+            return jsonify(error="That file is not a picture the app can open."), 400
+
+        def change(d):
+            c = d.get("cover") or {}
+            d["cover"] = {"page": int(c.get("page") or 1), "custom": True, "v": int(c.get("v") or 0) + 1}
+        store.mutate(doc_id, change)
+        return send_doc(doc_id)
+
+    @app.get("/api/docs/<doc_id>/pages/<int:n>/image")
+    def page_image(doc_id, n):
+        p = store.page_path(doc_id, n, thumb=bool(request.args.get("thumb")))
+        if not p.is_file():
+            abort(404)
+        return send_file(p, mimetype="image/jpeg")
+
+    def requeue(p):
+        """Send a page back to be read from the start, ahead of the pages that are only waiting their turn."""
+        # marginal notes transcribed from a marked area stay: their area is masked, so the page's new transcription
+        # cannot bring them back
+        pins = [ln for ln in p.get("lines") or [] if ln.get("pin")]
+        p.update(state="waiting", lines=pins, error="", checked=False, stats={}, boxes=None, urgent=True, tags=[], tagged=0)
+
+    @app.post("/api/docs/<doc_id>/pages/<int:n>/reread")
+    def reread(doc_id, n):
+        who = settings.who
+
+        def change(d):
+            requeue(d["pages"][n - 1])
+            d["history"].append(new_event(who, "reread", page=n, rev=d["pages"][n - 1].get("rev")))
+        store.mutate(doc_id, change)
+        engine.restart(doc_id, n)
+        return send_doc(doc_id)
+
+    @app.put("/api/docs/<doc_id>/pages/<int:n>/masks")
+    def set_masks(doc_id, n):
+        """The masks of one page as the editor leaves them: areas painted over before the page is read, so
+        nothing in them is transcribed. An automatic mask can be removed or replaced like any other."""
+        from . import layout
+        body = request.get_json(force=True) or {}
+        who = settings.who
+
+        def change(d):
+            p = d["pages"][n - 1]
+            p["masks"] = layout.clean_masks(body.get("masks"))
+            p["mask_keep"] = True                      # the editor has decided: no automatic mask is added again
+            d["history"].append(new_event(who, "masks", page=n, rev=p.get("rev"), data={"count": len(p["masks"])}))
+        store.mutate(doc_id, change)
+        return send_doc(doc_id)
+
+    @app.post("/api/docs/<doc_id>/masks")
+    def doc_masks(doc_id):
+        """For the whole document: look for the fold on every page and mask the facing page ("find"), or take
+        the automatic masks off again ("clear"). Pages whose masks change are read again."""
+        from . import layout
+        body = request.get_json(force=True) or {}
+        action = body.get("action")
+        if action not in ("find", "clear"):
+            return jsonify(error="Unknown action."), 400
+        doc = store.get(doc_id)
+        if doc is None:
+            abort(404)
+        found, skipped = {}, []
+        if action == "find":
+            for p in doc["pages"]:
+                if any(m.get("by") == "user" for m in p.get("masks") or []):
+                    skipped.append(p["n"])                 # masked by hand: left as the person made it
+                else:
+                    found[p["n"]] = layout.fold_mask(store.page_path(doc_id, p["n"]))
+        changed = []
+
+        def change(d):
+            for p in d["pages"]:
+                was = p.get("masks") or []
+                if action == "clear":
+                    now = [m for m in was if m.get("by") != "auto"]
+                elif p["n"] in found:
+                    now = found[p["n"]]
+                else:
+                    continue
+                p["mask_keep"] = action == "clear"     # taken off by hand: they stay off; looked for: looked for again
+                if now != was:
+                    p["masks"] = now
+                    changed.append(p["n"])
+                    if p.get("state") in ("ready", "error", "checking", "reading"):
+                        requeue(p)
+                        p.pop("urgent", None)
+            if changed:
+                d["history"].append(new_event(settings.who, "masks", data={"count": len(changed), "action": action}))
+        store.mutate(doc_id, change)
+        engine.poke()
+        return send_doc(doc_id, masked=changed, looked=len(found), folds=sorted(n for n, m in found.items() if m), skipped=skipped)
+
+    @app.post("/api/docs/<doc_id>/pages/<int:n>/masks/find")
+    def page_fold(doc_id, n):
+        """Look for the fold on one page now. A fold that is found replaces the page's automatic mask; masks
+        drawn by hand stay. Nothing is transcribed again: the editor offers that."""
+        from . import layout
+        doc = store.get(doc_id)
+        if doc is None or not (1 <= n <= len(doc["pages"])):
+            abort(404)
+        fold = layout.find_fold(store.page_path(doc_id, n))
+        mask = layout.fold_mask(store.page_path(doc_id, n)) if fold else []
+        changed = []
+
+        def change(d):
+            p = d["pages"][n - 1]
+            p["mask_keep"] = False
+            if mask:
+                was = p.get("masks") or []
+                now = [m for m in was if m.get("by") != "auto"] + mask
+                if now != was:
+                    p["masks"] = layout.clean_masks(now)
+                    changed.append(n)
+                    d["history"].append(new_event(settings.who, "masks", page=n, rev=p.get("rev"), data={"count": len(p["masks"]), "action": "find"}))
+        store.mutate(doc_id, change)
+        return send_doc(doc_id, fold=fold, masked=changed)
+
+    @app.post("/api/docs/<doc_id>/rebox")
+    def rebox(doc_id):
+        """Find the line positions again on some pages (no model call)."""
+        body = request.get_json(force=True) or {}
+        doc = store.get(doc_id)
+        if doc is None:
+            abort(404)
+        pages = sorted({int(x) for x in (body.get("pages") or [])[:300] if isinstance(x, int) and 1 <= x <= len(doc["pages"])})
+        pages = [n for n in pages if doc["pages"][n - 1].get("state") == "ready" and doc["pages"][n - 1].get("lines")]
+        if not pages:
+            return jsonify(error="None of these pages has been transcribed yet."), 400
+        got = engine.rebox(doc_id, pages)
+        return send_doc(doc_id, reboxed={str(k): v for k, v in got.items()})
+
+    # -- keywords and entities
+    @app.put("/api/docs/<doc_id>/vocab")
+    def save_vocab(doc_id):
+        """The list as edited by hand: entries changed, added or removed, the types, the description."""
+        body = request.get_json(force=True) or {}
+        who = settings.who
+
+        def change(d):
+            v = d["vocab"]
+            if "types" in body:
+                v["types"] = tags.clean_types(body.get("types"))
+            if isinstance(body.get("prompt"), str):
+                v["prompt"] = body["prompt"].strip()[:1200]
+            if "items" in body:
+                before = [(x["id"], x["term"], x["type"]) for x in v["items"]]
+                v["items"] = tags.clean_items(body.get("items"), v["types"], v["items"])
+                live = {x["id"] for x in v["items"]}
+                for p in d["pages"]:
+                    if p.get("tags"):
+                        p["tags"] = [t for t in p["tags"] if t in live]
+                if [(x["id"], x["term"], x["type"]) for x in v["items"]] != before:
+                    d["history"].append(new_event(who, "vocab", data={"items": len(v["items"]), "source": "user"}))
+            else:
+                for x in v["items"]:
+                    if x["type"] not in v["types"]:
+                        x["type"] = v["types"][-1]
+            tags.count_terms(d, v["items"])
+        store.mutate(doc_id, change)
+        return send_doc(doc_id)
+
+    @app.post("/api/docs/<doc_id>/jobs")
+    def start_job(doc_id):
+        """Queue work for the model: build the list ("vocab"), tag pages ("tag"), or search by meaning ("search")."""
+        body = request.get_json(force=True) or {}
+        kind = body.get("kind")
+        who = settings.who
+        if kind not in ("vocab", "tag", "search", "title"):
+            return jsonify(error="Unknown kind of work."), 400
+        job = {"id": secrets.token_hex(4), "kind": kind, "state": "queued", "who": who, "error": "", "done": 0, "total": 0, "todo": None, "acc": []}
+        if kind == "vocab":
+            job.update(prompt=" ".join(str(body.get("prompt") or "").split())[:1200], types=tags.clean_types(body.get("types")), keep=bool(body.get("keep")))
+        elif kind == "search":
+            job["query"] = " ".join(str(body.get("query") or "").split())[:400]
+            if not job["query"]:
+                return jsonify(error="Type what to look for."), 400
+        elif kind == "tag":
+            job["batch"] = bool(body.get("batch"))
+            if isinstance(body.get("pages"), list):
+                job["pages"] = sorted({int(x) for x in body["pages"][:5000] if isinstance(x, int) and x > 0})
+                if not job["pages"]:
+                    return jsonify(error="No pages were chosen."), 400
+        problem = {"m": ""}
+
+        def change(d):
+            if not any(p.get("lines") for p in d["pages"]):
+                problem["m"] = "No page has been transcribed yet."
+            elif kind == "tag" and not d["vocab"]["items"]:
+                problem["m"] = "The list is empty: build or type the list first."
+            else:
+                d["jobs"][kind] = job
+        store.mutate(doc_id, change)
+        if problem["m"]:
+            return jsonify(error=problem["m"]), 400
+        engine.stop_job(doc_id)                        # a job of the same kind that was running is replaced
+        return send_doc(doc_id)
+
+    @app.delete("/api/docs/<doc_id>/jobs/<kind>")
+    def stop_job(doc_id, kind):
+        def change(d):
+            j = d["jobs"].get(kind)
+            if j is not None and j.get("state") in ("queued", "working"):
+                j.update(state="cancelled", todo=[], acc=[])
+            elif j is not None:
+                d["jobs"].pop(kind)                    # a finished search is cleared
+        store.mutate(doc_id, change)
+        engine.stop_job(doc_id)
+        return send_doc(doc_id)
+
+    @app.post("/api/docs/<doc_id>/reread")
+    def reread_many(doc_id):
+        """Send several pages back to be read again, ahead of the ones waiting their turn."""
+        body = request.get_json(force=True) or {}
+        who = settings.who
+        done = []
+
+        def change(d):
+            for n in sorted({int(x) for x in (body.get("pages") or [])[:5000] if isinstance(x, int) and 1 <= x <= len(d["pages"])}):
+                requeue(d["pages"][n - 1])
+                d["history"].append(new_event(who, "reread", page=n, rev=d["pages"][n - 1].get("rev")))
+                done.append(n)
+        store.mutate(doc_id, change)
+        if not done:
+            return jsonify(error="No pages were chosen."), 400
+        engine.restart(doc_id, done[0])
+        return send_doc(doc_id, reread=done)
+
+    @app.post("/api/docs/<doc_id>/recheck")
+    def recheck_many(doc_id):
+        """Run the review of some pages again: the check of the text against the scan, without transcribing
+        them again. Lines the person has decided or typed keep their text; the open flags and suggestions are
+        dropped and made afresh."""
+        body = request.get_json(force=True) or {}
+        who = settings.who
+        done = []
+
+        def change(d):
+            for n in sorted({int(x) for x in (body.get("pages") or [])[:5000] if isinstance(x, int) and 1 <= x <= len(d["pages"])}):
+                p = d["pages"][n - 1]
+                if p.get("state") != "ready" or not p.get("lines"):
+                    continue
+                for ln in p["lines"]:
+                    if ln.get("status") in ("ok", "flag"):
+                        ln["suggest"], ln["status"], ln["text"] = None, "ok", ln["draft"]
+                p.update(state="checking", checked=False, urgent=True, error="")
+                d["history"].append(new_event(who, "recheck", page=n, rev=p.get("rev")))
+                done.append(n)
+        store.mutate(doc_id, change)
+        if not done:
+            return jsonify(error="None of these pages has a transcription to review."), 400
+        engine.poke()
+        return send_doc(doc_id, rechecked=done)
+
+    @app.patch("/api/docs/<doc_id>/pages/<int:n>")
+    def patch_page(doc_id, n):
+        body = request.get_json(force=True) or {}
+        who = settings.who
+
+        again = {"yes": False}
+
+        def change(d):
+            p = d["pages"][n - 1]
+            if "checked" in body:
+                p["checked"] = bool(body.get("checked"))
+                d["history"].append(new_event(who, "checked", page=n, rev=p.get("rev"),
+                                              data={"checked": p["checked"], "rid": p.get("rid") or ""}))
+            if "note" in body:
+                note = " ".join(str(body.get("note") or "").split())[:800]
+                if note != (p.get("note") or ""):
+                    p["note"] = note
+                    d["history"].append(new_event(who, "note", page=n, rev=p.get("rev"), data={"note": note}))
+                    if p.get("state") in ("reading", "checking") or (p.get("state") == "waiting" and p.get("urgent")):
+                        requeue(p)                     # being read with the old note: start that reading again
+                        again["yes"] = True
+        store.mutate(doc_id, change)
+        if again["yes"]:
+            engine.restart(doc_id, n)
+        return send_doc(doc_id)
+
+    def region_box(body):
+        try:
+            b = {k: max(0, min(1000, int(round(float((body.get("box") or {}).get(k)))))) for k in ("x0", "y0", "x1", "y1")}
+        except (TypeError, ValueError):
+            return None
+        return b if b["x1"] - b["x0"] >= 15 and b["y1"] - b["y0"] >= 8 else None
+
+    @app.post("/api/docs/<doc_id>/pages/<int:n>/region")
+    def read_region(doc_id, n):
+        """Read the marked part of the page again. Nothing is saved: the answer is a proposal to look at."""
+        body = request.get_json(force=True) or {}
+        box = region_box(body)
+        doc = store.get(doc_id)
+        if doc is None or not 1 <= n <= len(doc["pages"]):
+            abort(404)
+        if box is None:
+            return jsonify(error="Drag a larger area over the writing."), 400
+        try:
+            lines = engine.read_region(doc_id, n, box, " ".join(str(body.get("note") or "").split())[:800])
+        except NoModel as e:
+            return jsonify(error=str(e)), 409
+        except (LLMError, RuntimeError) as e:
+            return jsonify(error=f"The area could not be transcribed: {e}"), 502
+        # the lines now on the page that the area covers: those the new reading would replace
+        covered = []
+        for ln in doc["pages"][n - 1].get("lines") or []:
+            if ln.get("top") is None:
+                continue
+            mid = (ln["top"] + ln["bottom"]) / 2.0
+            l, r = (ln.get("left"), ln.get("right")) if ln.get("left") is not None else (0, 1000)
+            across = min(r, box["x1"]) - max(l, box["x0"])
+            if box["y0"] <= mid <= box["y1"] and across >= 0.5 * min(r - l, box["x1"] - box["x0"]):
+                covered.append(ln["id"])
+        keep = ("top", "bottom", "left", "right", "role", "text", "box_ok")
+        return jsonify(box=box, lines=[{k: ln.get(k) for k in keep} for ln in lines], removed=covered)
+
+    @app.post("/api/docs/<doc_id>/pages/<int:n>/region/apply")
+    def apply_region(doc_id, n):
+        body = request.get_json(force=True) or {}
+        box = region_box(body)
+        who = settings.who
+        new = []
+        for raw in (body.get("lines") or [])[:120]:
+            text = " ".join(str((raw or {}).get("text") or "").split())[:1000]
+            if not text:
+                continue
+            ln = {"role": raw.get("role") if raw.get("role") in ROLES else "text", "draft": text, "text": text,
+                  "status": "flag" if "[unclear]" in text.lower() else "ok", "suggest": None, "box_ok": bool(raw.get("box_ok"))}
+            for k in ("top", "bottom", "left", "right"):
+                try:
+                    ln[k] = max(0, min(1000, int(raw.get(k))))
+                except (TypeError, ValueError):
+                    ln[k] = None
+            new.append(ln)
+        if box is None or not new:
+            return jsonify(error="There is nothing to put on the page."), 400
+        removed = [int(x) for x in (body.get("removed") or [])[:400] if isinstance(x, int)]
+        as_note = bool(body.get("clean")) and all(x["role"] == "margin" for x in new)
+        again = {}
+
+        def over(ln):
+            """Does this line of the transcription lie partly in the marked area?"""
+            if any(ln.get(k) is None for k in ("top", "bottom", "left", "right")):
+                return False
+            w, hgt = min(ln["right"], box["x1"]) - max(ln["left"], box["x0"]), min(ln["bottom"], box["y1"]) - max(ln["top"], box["y0"])
+            return w > 0 and hgt > 0 and w * hgt >= 0.04 * max(1, (ln["right"] - ln["left"]) * (ln["bottom"] - ln["top"]))
+
+        def change(d):
+            p = d["pages"][n - 1]
+            removed_here = [i for i in removed if any(x["id"] == i for x in p["lines"])]
+            was = [x["text"] for x in p["lines"] if x["id"] in removed_here]
+            mixed = as_note and any(over(x) for x in p["lines"] if x.get("role") != "margin" and x["id"] not in removed_here)
+            fresh = replace_region(p, removed_here, new)
+            if as_note:                                # one note, however many lines; it survives a new transcription
+                grp = uuid.uuid4().hex[:8]
+                for x in fresh:
+                    x.update(pin=True, grp=grp)
+            ev = new_event(who, "region", page=n, rev=p.get("rev"),
+                           data={"box": box, "lines": [dict(x) for x in fresh], "removed": removed_here,
+                                 "from": " / ".join(was)[:1000], "text": " / ".join(x["text"] for x in fresh)[:1000],
+                                 "rid": p.get("rid") or ""})
+            if mixed:
+                # the transcription had taken some of the note's words into the text: the note's area is masked and
+                # the page transcribed again without it
+                from . import layout
+                p["masks"] = layout.clean_masks((p.get("masks") or []) + [dict(box, by="user")])
+                p["mask_keep"] = True
+                again["yes"] = True
+            p.setdefault("regions", []).append(ev["id"])
+            d["history"].append(ev)
+            gone = set(removed_here)                                   # a section that started on a replaced line moves to the new one
+            for s in d["outline"]["sections"]:
+                if s["page"] == n and s["line"] in gone:
+                    s["line"] = fresh[0]["id"]
+            if again.get("yes"):
+                requeue(p)
+                d["history"].append(new_event(who, "reread", page=n, rev=p.get("rev")))
+        store.mutate(doc_id, change)
+        if again.get("yes"):
+            engine.restart(doc_id, n)
+        return send_doc(doc_id, again=bool(again.get("yes")))
+
+    @app.post("/api/docs/<doc_id>/pages/<int:n>/lines/remove")
+    def remove_lines(doc_id, n):
+        """Take lines off a page (text the model wrote that is not on the page, or not wanted). In the history it
+        is a replacement of those lines by nothing, so it travels in shared files like any other."""
+        body = request.get_json(force=True) or {}
+        who = settings.who
+        ids = [int(x) for x in (body.get("ids") or [])[:2000] if isinstance(x, int)]
+
+        def change(d):
+            p = d["pages"][n - 1]
+            here = [i for i in ids if any(x["id"] == i for x in p["lines"])]
+            if not here:
+                return "Those lines are no longer on the page."
+            order = [x["id"] for x in p["lines"]]
+            was = [x["text"] for x in p["lines"] if x["id"] in here]
+            p["lines"] = [x for x in p["lines"] if x["id"] not in here]
+            left = [x["id"] for x in p["lines"]]
+            ev = new_event(who, "region", page=n, rev=p.get("rev"),
+                           data={"box": None, "lines": [], "removed": here, "from": " / ".join(was)[:1000], "text": "", "rid": p.get("rid") or ""})
+            p.setdefault("regions", []).append(ev["id"])
+            d["history"].append(ev)
+            kept = []                                  # a section that began on a removed line moves to the next line left, or goes
+            for sec in d["outline"]["sections"]:
+                if sec["page"] == n and sec["line"] in here:
+                    after = [i for i in order[order.index(sec["line"]):] if i in left]
+                    if not after and not sec.get("locked"):
+                        continue
+                    sec["line"] = after[0] if after else (left[-1] if left else sec["line"])
+                kept.append(sec)
+            d["outline"]["sections"] = kept
+        problem = store.mutate(doc_id, change)
+        if problem:
+            return jsonify(error=problem), 409
+        return send_doc(doc_id)
+
+    @app.post("/api/docs/<doc_id>/pages/<int:n>/lines/insert")
+    def insert_lines(doc_id, n):
+        """Put removed lines back where they were (undo). Each item is {"at": position on the page, "line": the line}."""
+        body = request.get_json(force=True) or {}
+        who = settings.who
+        items = [x for x in (body.get("items") or [])[:2000] if isinstance(x, dict) and isinstance(x.get("line"), dict)]
+
+        def change(d):
+            p = d["pages"][n - 1]
+            if body.get("rid") is not None and (p.get("rid") or "") != body["rid"]:
+                return "This page has been transcribed again since, so that step no longer applies."
+            have = {x["id"] for x in p["lines"]}
+            back = []
+            for it in sorted(items, key=lambda x: int(x.get("at") or 0)):
+                ln = package._line(it["line"], 0)
+                if not ln["id"] or not ln["text"] or ln["id"] in have:
+                    continue
+                p["lines"].insert(max(0, min(len(p["lines"]), int(it.get("at") or 0))), ln)
+                have.add(ln["id"])
+                back.append(ln)
+            if back:
+                ev = new_event(who, "region", page=n, rev=p.get("rev"),
+                               data={"box": None, "lines": [dict(x) for x in back], "removed": [], "from": "",
+                                     "text": " / ".join(x["text"] for x in back)[:1000], "rid": p.get("rid") or ""})
+                p.setdefault("regions", []).append(ev["id"])
+                d["history"].append(ev)
+        problem = store.mutate(doc_id, change)
+        if problem:
+            return jsonify(error=problem), 409
+        return send_doc(doc_id)
+
+    LINE_STATES = ("ok", "flag", "fixed", "kept", "edited")
+
+    def fmt_indent(v):
+        try:
+            return max(0, min(4, int(v)))
+        except (TypeError, ValueError):
+            return 0
+
+    @app.post("/api/docs/<doc_id>/pages/<int:n>/lines/<int:lid>/split")
+    def split_line(doc_id, n, lid):
+        """A line break typed inside a line: the words before it stay, the words after it become a line of their own
+        that starts a new paragraph. The new line shares the old one's place on the scan (its own is not known)."""
+        body = request.get_json(force=True) or {}
+        who = settings.who
+        left, right = (" ".join(str(body.get(k) or "").split())[:1000] for k in ("left", "right"))
+        made = {}
+
+        def change(d):
+            p = d["pages"][n - 1]
+            ln = next((x for x in p["lines"] if x["id"] == lid), None)
+            if ln is None or not left or not right:
+                return "That line cannot be split there."
+            was = ln["text"]
+            new = dict(ln, id=max(x["id"] for x in p["lines"]) + 1, draft=right, text=right, status="edited", suggest=None,
+                       role="para", indent=0, box_ok=False)
+            ln.update(text=left, status="edited")
+            p["lines"].insert(p["lines"].index(ln) + 1, new)
+            ev = new_event(who, "region", page=n, rev=p.get("rev"),
+                           data={"box": None, "lines": [dict(ln), dict(new)], "removed": [lid], "from": was[:1000],
+                                 "text": f"{left} / {right}"[:1000], "rid": p.get("rid") or ""})
+            p.setdefault("regions", []).append(ev["id"])
+            d["history"].append(ev)
+            made["id"] = new["id"]
+        problem = store.mutate(doc_id, change)
+        if problem:
+            return jsonify(error=problem), 409
+        return send_doc(doc_id, made=made["id"])
+
+    def change_line(d, n, lid, body, who):
+        """One decision on one line. "set" puts a text and status back exactly: it is how undo and redo are done."""
+        p = d["pages"][n - 1]
+        action = body.get("action")
+        ln = next((x for x in p["lines"] if x["id"] == lid), None)
+        if ln is None:
+            raise KeyError(lid)
+        before = (ln["text"], ln["status"], ln.get("role"), ln.get("indent") or 0)
+        if action == "accept" and ln.get("suggest"):
+            ln["text"], ln["status"] = ln["suggest"]["text"], "fixed"
+        elif action == "keep":
+            ln["text"], ln["status"] = ln["draft"], "kept"
+        elif action in ("edit", "restore"):
+            text = " ".join(str(body.get("text") or "").split())
+            if text:
+                ln["text"], ln["status"] = text[:1000], "edited"
+        elif action == "set":
+            text = " ".join(str(body.get("text") or "").split())
+            if text and body.get("status") in LINE_STATES:
+                ln["text"], ln["status"] = text[:1000], body["status"]
+                if body.get("role") in ROLES:
+                    ln["role"], ln["indent"] = body["role"], fmt_indent(body.get("indent"))
+        elif action == "format":                       # where the line stands in the layout: a new paragraph, an indentation
+            if body.get("role") in ROLES:
+                ln["role"] = body["role"]
+                ln["grp"] = str(body.get("grp") or "")[:24] if body["role"] == "margin" else ""
+                if body["role"] != "margin":
+                    ln.pop("pin", None)
+            if body.get("indent") is not None:
+                ln["indent"] = fmt_indent(body.get("indent"))
+        elif action == "reopen":
+            ln["text"] = ln["draft"]
+            ln["status"] = "flag" if (ln.get("suggest") or "[unclear]" in ln["draft"].lower()) else "ok"
+        if (ln["text"], ln["status"], ln.get("role"), ln.get("indent") or 0) != before:
+            d["history"].append(new_event(who, "line", page=n, line=lid, rev=p.get("rev"),
+                                          data={"action": action, "text": ln["text"], "status": ln["status"], "role": ln.get("role"),
+                                                "indent": ln.get("indent") or 0, "from": before[0], "rid": p.get("rid") or ""}))
+
+    @app.post("/api/docs/<doc_id>/pages/<int:n>/lines/<int:lid>")
+    def line_action(doc_id, n, lid):
+        body = request.get_json(force=True) or {}
+        who = settings.who
+        store.mutate(doc_id, lambda d: change_line(d, n, lid, body, who))
+        return send_doc(doc_id)
+
+    @app.post("/api/docs/<doc_id>/pages/<int:n>/lines")
+    def lines_action(doc_id, n):
+        """Several lines of a page at once: every suggestion accepted, or a step undone. All of it or none."""
+        body = request.get_json(force=True) or {}
+        who = settings.who
+        changes = [c for c in (body.get("changes") or []) if isinstance(c, dict)][:2000]
+
+        def change(d):
+            p = d["pages"][n - 1]
+            if body.get("rid") is not None and (p.get("rid") or "") != body["rid"]:
+                return "This page has been transcribed again since, so that step no longer applies."
+            have = {x["id"] for x in p["lines"]}
+            if any(c.get("id") not in have for c in changes):
+                return "This page has changed since, so that step no longer applies."
+            for c in changes:
+                change_line(d, n, c["id"], c, who)
+        problem = store.mutate(doc_id, change)
+        if problem:
+            return jsonify(error=problem), 409
+        return send_doc(doc_id)
+
+    # -- structure
+    @app.put("/api/docs/<doc_id>/outline")
+    def save_outline(doc_id):
+        body = request.get_json(force=True) or {}
+        who = settings.who
+
+        def change(d):
+            secs = outline.clean_user_sections(body.get("sections"), d)
+            if secs == d["outline"].get("sections"):
+                return
+            d["outline"]["sections"] = secs
+            if d["outline"].get("state") in ("none", "error"):
+                d["outline"].update(state="ready", error="")
+            d["outline"]["at"] = new_event(who, "x")["t"]
+            d["history"].append(new_event(who, "outline", data={"sections": secs, "source": "user"}))
+        store.mutate(doc_id, change)
+        return send_doc(doc_id)
+
+    @app.post("/api/docs/<doc_id>/outline/build")
+    def build_outline(doc_id):
+        body = request.get_json(silent=True) or {}
+
+        def change(d):
+            if isinstance(body.get("prompt"), str):
+                d["outline"]["prompt"] = " ".join(body["prompt"].split())[:600]
+            if not any(p.get("lines") for p in d["pages"]):
+                return "No page has been transcribed yet, so there is nothing to work a structure out from."
+            if d["outline"].get("state") != "working":
+                d["outline"].update(state="queued", error="")
+        problem = store.mutate(doc_id, change)
+        if problem:
+            return jsonify(error=problem), 400
+        engine.poke()
+        return send_doc(doc_id)
+
+    # -- export
+    @app.get("/api/docs/<doc_id>/preview")
+    def preview(doc_id):
+        doc = store.get(doc_id)
+        if doc is None:
+            raise KeyError(doc_id)
+        n = max(1, min(len(doc["pages"]) or 1, request.args.get("page", 1, type=int)))
+        page = doc["pages"][n - 1] if doc["pages"] else {"lines": []}
+        plain = request.args.get("plain") == "1"
+        secs = exporter.sections_by_place(doc).get(n)
+        people = sorted({e["who"] for e in doc["history"] if e.get("who")})
+        earlier = sum(exporter.note_count(q) for q in doc["pages"][:n - 1])
+        sheets = None
+        if request.args.get("all") == "1":           # the whole document, page by page, for the scrolling preview
+            sheets = [dict(sh, w=p.get("w") or 0, h=p.get("h") or 0) for sh, p in
+                      zip(exporter.document_blocks(doc, request.args.get("layout") or "reflow", plain), doc["pages"])]
+        return jsonify(blocks=exporter.page_blocks(page, request.args.get("layout") or "reflow", plain, secs, earlier), page=n, sheets=sheets,
+                       pages=len(doc["pages"]), unreviewed=exporter.unreviewed_count(doc), name=doc["name"],
+                       period=bool((doc.get("options") or {}).get("period")),
+                       ready=sum(1 for p in doc["pages"] if p.get("state") == "ready"),
+                       changes=sum(1 for e in doc["history"] if e.get("kind") in ("line", "checked", "outline", "rename")),
+                       people=people)
+
+    @app.post("/api/docs/<doc_id>/export")
+    def do_export(doc_id):
+        doc = store.get(doc_id)
+        if doc is None:
+            raise KeyError(doc_id)
+        body = request.get_json(force=True) or {}
+        fmt = body.get("format") or "md"
+        try:
+            source = bool(body.get("source")) or fmt == "traslado"
+            if source:                      # the share itself is part of the history that travels
+                ev = new_event(settings.who, "shared", data={"pages_ready": sum(1 for p in doc["pages"] if p.get("state") == "ready")})
+                store.mutate(doc_id, lambda d: d["history"].append(ev))
+                doc = store.get(doc_id)
+            data, name, mime = exporter.export(doc, store, fmt, body.get("layout") or "reflow",
+                                               bool(body.get("mark", True)), bool(body.get("images")),
+                                               bool(body.get("plain")), settings.who, source=source)
+        except Exception:
+            log.exception("export failed")
+            return jsonify(error="The export could not be written."), 500
+        win = app.native["window"]
+        if win is None:
+            return send_file(io.BytesIO(data), mimetype=mime, as_attachment=True, download_name=name)
+        import webview
+        got = win.create_file_dialog(webview.SAVE_DIALOG, directory=str(Path.home() / "Documents"), save_filename=name)
+        path = got[0] if isinstance(got, (list, tuple)) and got else (got if isinstance(got, str) else "")
+        if not path:
+            return jsonify(cancelled=True)
+        try:
+            with open(path, "wb") as f:
+                f.write(data)
+        except OSError as e:
+            return jsonify(error=f"Could not save there ({e.strerror or 'error'})."), 500
+        saved_paths.add(path)
+        return jsonify(saved=path)
+
+    @app.post("/api/licenses/open")
+    def licenses_open():
+        """Show the folder with the licences of the bundled software in the file manager."""
+        from .paths import licenses_dir
+        d = str(licenses_dir())
+        try:
+            if IS_MAC:
+                subprocess.Popen(["open", d])
+            elif os.name == "nt":
+                os.startfile(d)                                # noqa: S606 (a folder inside the app, not user input)
+            else:
+                subprocess.Popen(["xdg-open", d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return jsonify(ok=True, path=d)
+        except Exception:
+            return jsonify(ok=False, path=d)
+
+    @app.post("/api/reveal")
+    def reveal():
+        path = (request.get_json(force=True) or {}).get("path")
+        if path in saved_paths and IS_MAC and os.path.exists(path):
+            subprocess.Popen(["open", "-R", path])
+            return jsonify(ok=True)
+        return jsonify(ok=False)
+
+    return app
+
+
+class ServerThread(threading.Thread):
+    """Flask on 127.0.0.1 in a background thread, so the window can own the main thread."""
+
+    def __init__(self, app, port=0):
+        super().__init__(name="traslado-http", daemon=True)
+        from werkzeug.serving import make_server
+        self.srv = make_server("127.0.0.1", port, app, threaded=True)
+        self.port = self.srv.server_port
+        self.url = f"http://127.0.0.1:{self.port}/"
+
+    def run(self):
+        self.srv.serve_forever()
+
+    def stop(self):
+        self.srv.shutdown()
+
+    def wait_ready(self, timeout=10):
+        import time
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                urllib.request.urlopen(self.url + "static/app.css", timeout=1).close()
+                return True
+            except Exception:
+                time.sleep(0.1)
+        return False
