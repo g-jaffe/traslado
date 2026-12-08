@@ -64,6 +64,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - name: The app has to know where to look for updates
+        run: |
+          R="$(sed -n 's/^REPO = "\(.*\)"$/\1/p' app/repo_address.py 2>/dev/null || true)"
+          if [ "$R" = "$GITHUB_REPOSITORY" ]; then
+            echo "Update check: $R"
+          else
+            echo "::warning::app/repo_address.py says '$R', not $GITHUB_REPOSITORY. These installers will not see new versions here. Run ./packaging/release.sh from the project folder to set it."
+          fi
       - name: The tag has to be the app's version
         run: |
           V="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' app/__init__.py)"

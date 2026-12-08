@@ -5,7 +5,7 @@
 #     ./packaging/setup_repo.sh
 #
 # It asks for the repository's owner and name and whether it is public, then:
-#   1. writes "owner/name" into app/repo.py (the address the app looks at for updates);
+#   1. writes "owner/name" into app/repo_address.py (the address the app looks at for updates);
 #   2. makes the folder a git repository and commits everything in it;
 #   3. creates the repository on GitHub and pushes;
 #   4. offers to publish this version (packaging/release.sh).
@@ -31,9 +31,13 @@ for a in "$@"; do
   esac
 done
 
-REPO_FILE=app/repo.py
+REPO_FILE=app/repo_address.py
 VERSION="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' app/__init__.py)"
-current() { sed -n 's/^REPO = "\(.*\)"$/\1/p' "$REPO_FILE"; }
+current() { [[ -f "$REPO_FILE" ]] && sed -n 's/^REPO = "\(.*\)"$/\1/p' "$REPO_FILE" || true; }
+write_repo() {                            # write_repo "owner/name"   (empty: this copy does not look for updates)
+  printf '%s\n' '"""The GitHub repository this copy of Traslado is published in. Written by packaging/setup_repo.sh.' \
+    'See app/repo.py. Not a secret."""' "REPO = \"$1\"" > "$REPO_FILE"
+}
 ask() {                                   # ask "Question" "default"  ->  $REPLY
   local a
   if [[ -n "${2:-}" ]]; then printf "%s [%s]: " "$1" "$2"; else printf "%s: " "$1"; fi
@@ -138,10 +142,10 @@ if [[ -z "$(git config user.email || true)" ]]; then
 fi
 
 if [[ "$VIS" == "public" ]]; then
-  sed -i.bak "s|^REPO = \".*\"\$|REPO = \"$SLUG\"|" "$REPO_FILE" && rm -f "$REPO_FILE.bak"
+  write_repo "$SLUG"
   [[ "$(current)" == "$SLUG" ]] || { echo "Could not write $REPO_FILE" >&2; exit 1; }
 else
-  sed -i.bak "s|^REPO = \".*\"\$|REPO = \"\"|" "$REPO_FILE" && rm -f "$REPO_FILE.bak"      # nothing to look at
+  write_repo ""                             # private: there is nothing the app could look at
 fi
 
 BIG="$(git ls-files -co --exclude-standard -z | xargs -0 -I{} find {} -maxdepth 0 -type f -size +95M 2>/dev/null || true)"

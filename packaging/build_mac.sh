@@ -27,7 +27,7 @@ fi
 # The first build offers to put the project in a GitHub repository of yours (packaging/setup_repo.sh), so that
 # the app it builds knows where to look for updates. Asked once; never on GitHub's machines or without a terminal.
 if [[ -t 0 && -z "${CI:-}" && -z "${TRASLADO_SKIP_REPO:-}" && ! -f packaging/build/.repo-asked ]] \
-   && ! grep -q '^REPO = "..*"' app/repo.py; then
+   && ! grep -q '^REPO = "..*"' app/repo_address.py 2>/dev/null; then
   ./packaging/setup_repo.sh --first-run \
     || echo "(The repository setup did not finish. The build carries on; ./packaging/setup_repo.sh tries again.)"
   mkdir -p packaging/build && touch packaging/build/.repo-asked

@@ -15,7 +15,23 @@ if ! git remote get-url origin >/dev/null 2>&1; then
   echo "This folder has no GitHub repository yet. Run ./packaging/setup_repo.sh first." >&2
   exit 1
 fi
-SLUG="$(sed -n 's/^REPO = "\(.*\)"$/\1/p' app/repo.py)"
+# The address the app looks at for updates. If the file is missing (a project set up before 0.31.3, where
+# unpacking an update emptied the address), put it back from the git remote. Without it the installers GitHub
+# builds never look for updates.
+ADDR=app/repo_address.py
+if [[ ! -f "$ADDR" ]]; then
+  FROM="$(git remote get-url origin | sed -n 's#^.*github\.com[:/]\([A-Za-z0-9-]*/[A-Za-z0-9._-]*\)$#\1#p' | sed 's#\.git$##')"
+  if [[ -n "$FROM" ]]; then
+    printf '%s\n' '"""The GitHub repository this copy of Traslado is published in. Written by packaging/release.sh' \
+      'from the git remote. See app/repo.py. Not a secret."""' "REPO = \"$FROM\"" > "$ADDR"
+    echo "The update address was missing; set to $FROM (from the git remote)."
+    echo "  (If this repository is private, the check finds nothing: that is harmless.)"
+  fi
+fi
+SLUG="$( [[ -f "$ADDR" ]] && sed -n 's/^REPO = "\(.*\)"$/\1/p' "$ADDR" || true )"
+if [[ -z "$SLUG" ]]; then
+  echo "Note: this copy has no update address, so the installers will not look for newer versions."
+fi
 if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || [[ -n "$(git ls-remote --tags origin "refs/tags/$TAG" 2>/dev/null)" ]]; then
   echo "Version $VERSION is already published (tag $TAG). For a new one, raise __version__ in app/__init__.py." >&2
   exit 1

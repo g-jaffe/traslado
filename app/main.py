@@ -60,7 +60,9 @@ def selfcheck():
     except Exception as e:
         window = f"MISSING ({type(e).__name__})"
     exe, where = find_llama_server()
-    print(json.dumps({"traslado": __version__, "interface": "ok", "exports": "ok", "squeezer": squeezer.__version__,
+    from . import repo
+    print(json.dumps({"traslado": __version__, "updates_from": repo.REPO or "nowhere (no address in this copy)",
+                      "interface": "ok", "exports": "ok", "squeezer": squeezer.__version__,
                       "window": window, "line_detector": detector, "llama_server": exe or "MISSING", "llama_from": where}))
     return 0 if exe and window == "ok" else 1
 

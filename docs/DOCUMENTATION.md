@@ -39,8 +39,16 @@ the Mac app on this Mac as before. Say no and it only builds; `./packaging/setup
 - Signing in is done by GitHub's own tool, `gh` (the script offers to install it with Homebrew): it opens your
   browser and keeps the login in the Keychain. The scripts never ask for, see or store a password or token.
   Without `gh`, the script asks you to create an empty repository on github.com and pushes to that.
-- The repository's address ("owner/name") is written into `app/repo.py`. That is where the app looks for
-  newer versions. It is an address, not a secret.
+- The repository's address ("owner/name") is written into `app/repo_address.py`, which is committed to your
+  repository. That is where the app looks for newer versions. It is an address, not a secret.
+- **Until 0.31.2 the address was kept in `app/repo.py`, a file that comes with every copy of the source.**
+  Unpacking an update over the project folder replaced it with an empty address, so every installer built
+  after the first update never looked for new versions. `app/repo_address.py` is not part of the source that
+  is passed around, so nothing overwrites it, and `release.sh` puts it back from the git remote if it is
+  missing. Copies installed from those earlier builds cannot find out about updates: install 0.31.3 or later
+  over them once, by hand.
+- The release job on GitHub says "Update check: owner/name" in its log, or warns when the address is not this
+  repository's.
 - A private repository works for building, but nobody else can download from it and the app's update check
   finds nothing there, so the script leaves the address empty for a private one.
 
@@ -680,7 +688,8 @@ Not checked, because it needs a Mac, a real model or real manuscripts. Expect to
     docs/DOCUMENTATION.md    this file
     docs/images/             the README's screenshots (made with scratch walk-throughs on the stand-in model)
     THIRD_PARTY_NOTICES.md   the software the app is built on, and its licences
-    app/repo.py              the GitHub repository this copy is published in (for the update check)
+    app/repo.py              reads the address of the repository this copy is published in
+    app/repo_address.py      that address, written by setup_repo.sh (in your repository, not in the shared source)
     app/update.py            the update check
     tests/                   checks and the stand-in model server
 
