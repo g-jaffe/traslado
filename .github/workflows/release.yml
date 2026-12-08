@@ -81,4 +81,10 @@ jobs:
         run: |
           ls -l out
           ls out/* >/dev/null            # stops here if nothing was built
-          gh release create "$GITHUB_REF_NAME" out/* --title "Traslado ${GITHUB_REF_NAME#v}" --generate-notes
+          # A build that failed for a passing reason (no machine free, say) can be run again from the Actions
+          # page. By then the Release exists, with the installers that did build: add the missing ones to it.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" out/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" out/* --title "Traslado ${GITHUB_REF_NAME#v}" --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi
