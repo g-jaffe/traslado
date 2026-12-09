@@ -20,11 +20,13 @@ DEFAULTS = {
         "short_keys": False,   # the Squeezer's lossy step: off until the user turns it on
         "image_side": 1600,    # longest side, in pixels, of the page image sent to the model
         "ctx": 16384,          # context size for the server the app starts itself
+        "gpu": "auto",         # auto | cpu : where the app's own engine puts the model ("cpu": never on the graphics card)
         "mtp": "auto",         # auto | off : the model's own multi-token-prediction drafts
         "temp_limit_gpu": 0,   # degrees C; the model is paused while this computer's GPU is at or above it (0 = off)
         "temp_limit_cpu": 0,   # the same for the CPU
         "rest_seconds": 0,     # a pause after every page, for a model on a computer that cannot be measured
         "auto_outline": True,  # work out a document's structure when its last page is read
+        "auto_transcribe": False,  # start transcribing a document as soon as it is imported (off: when it is asked for)
         "confirm_boxes": True, # when lines and located boxes do not clearly match, ask the model which box holds each line
     },
     "mtp_known": {},           # model file -> does it start with drafts on? (found by trying once)

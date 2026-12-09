@@ -132,6 +132,47 @@ function mount(...nodes) {
   next.append(...list);
   morphKids(root, next);
 }
+/* The queue: what is in line for the model, as the requests that were made ("Transcribe 12 pages" is one entry).
+   The newest request is worked on first; each entry can be done first, done last, or called off. It opens from
+   the progress bar of a document, or from the Queue button, and is asked for again every second and a half while open. */
+const Q = { open: false, items: null, timer: null, redraw: null };
+function queueWord(it) {
+  if (it.kind === "transcribe") return it.left >= it.of && it.of > 1 ? `Transcribe all ${it.of} pages` : (it.left === 1 ? `Transcribe page ${it.first}` : `Transcribe ${it.left} pages`);
+  if (it.kind === "check") return it.left === 1 ? `Check page ${it.first} again` : `Check ${it.left} pages again`;
+  return { vocab: "Build the keyword list", tag: "Tag the pages with keywords", search: `Ask the model: “${it.query || ""}”`, title: "Suggest a title", outline: "Work out the structure" }[it.kind] || it.kind;
+}
+async function queueLoad() {
+  try { const r = await api("GET", "/api/queue"); Q.items = r.items; } catch (e) { /* the next try may do better */ }
+  clearTimeout(Q.timer);
+  if (Q.open) { if (Q.redraw) Q.redraw(); Q.timer = setTimeout(queueLoad, 1500); }
+}
+function queueToggle(redraw, on) {
+  Q.open = on == null ? !Q.open : on; Q.redraw = redraw; clearTimeout(Q.timer);
+  if (Q.open) queueLoad();
+  redraw();
+}
+async function queueDo(it, action) {
+  try { const r = await api("POST", "/api/queue", { doc: it.doc, q: it.q, action }); Q.items = r.items; } catch (e) { toast(e.message); await queueLoad(); }
+  if (Q.redraw) Q.redraw();
+}
+function queueBox(here) {
+  if (!Q.open) return null;
+  const items = Q.items;
+  return h("div", { class: "qpop", role: "dialog", "aria-label": "What is in line for the model", onpointerdown: e => e.stopPropagation() },
+    h("div", { class: "qhd" }, h("b", {}, "In line for the model"), h("span", { class: "hint grow" }, items && items.length > 1 ? "The newest request is done first." : ""),
+      h("button", { class: "btn link small", onclick: () => queueToggle(Q.redraw, false) }, "Close")),
+    !items ? h("div", { class: "hint", style: "padding:14px" }, "Looking…")
+      : !items.length ? h("div", { class: "hint", style: "padding:14px" }, "Nothing is in line.")
+      : h("div", { class: "qlist" }, items.map((it, i) => h("div", { class: "qrow" + (it.now ? " now" : "") + (it.paused ? " held" : ""), "data-q": it.doc + ":" + it.q },
+          h("span", { class: "qn" }, it.now ? h("span", { class: "spinner" }) : String(i + 1)),
+          h("div", { class: "grow" }, h("b", {}, queueWord(it)),
+            h("div", { class: "hint" }, it.doc === here ? "This document" : h("a", { href: `#/review/${it.doc}/${it.first || 1}`, onclick: () => queueToggle(Q.redraw, false) }, it.name),
+              it.now ? " · the model is on it now" : (it.paused ? " · paused" : ""))),
+          i > 0 && !it.paused ? h("button", { class: "btn small", title: "Do this next, before the others", onclick: () => queueDo(it, "first") }, "Do first") : null,
+          i < items.filter(x => !x.paused).length - 1 && !it.paused ? h("button", { class: "btn small", title: "Do this after everything else", onclick: () => queueDo(it, "last") }, "Do last") : null,
+          h("button", { class: "btn small danger", title: it.kind === "transcribe" ? "Take these pages out of line. Pages not yet transcribed stay untranscribed." : "Call this off", onclick: () => queueDo(it, "cancel") }, "Cancel")))));
+}
+
 function guard() {
   /* Each screen asks for one of these when it opens. alive() turns false the moment another screen is opened,
      so an answer that arrives late (a slow search for model servers, a temperature reading) cannot draw the
@@ -170,6 +211,7 @@ function engineChip(engine) {
 // ---------------------------------------------------------------------------------------------- routing
 async function go() {
   if (S.cleanup) { try { S.cleanup(); } catch (e) { /* ignore */ } S.cleanup = null; }
+  Q.open = false; clearTimeout(Q.timer);                   // the queue pop-over belongs to the screen it was opened on
   S.gen = (S.gen || 0) + 1;
   const where = location.hash.replace(/^#\/?/, "").split("/").slice(0, 2).join("/");
   if (where !== S.where) S.fresh = true;                   // another screen or document: draw it whole
@@ -206,6 +248,120 @@ async function viewSettings() {
                localUrl: be.mode === "local" ? be.url : "", models: null, modelsError: "", testing: false, result: null, temps: null };
   if (S.app.caps && S.app.caps.mode) st.result = { ok: true, message: "Connected when last tested.", caps: S.app.caps, saved: true };
   async function readTemps() { try { st.temps = await api("GET", "/api/thermal"); } catch (e) { st.temps = null; } }
+  /* The models Traslado can fetch, how each would run on this computer, and the model in use. Asked again while a
+     download runs, so its progress shows. */
+  let cat = null, catTimer = null;
+  async function readCat() {
+    try { cat = await api("GET", "/api/models/catalog"); } catch (e) { cat = null; }
+    if (!alive()) return;
+    clearTimeout(catTimer);
+    if (cat && cat.download && cat.download.state === "working") catTimer = setTimeout(async () => { await readCat(); if (alive()) draw(); }, 1500);
+  }
+  async function fetchModel(mid) {
+    try { const r = await api("POST", "/api/model/download", { id: mid }); if (r.state) { S.app = r.state; const b = S.app.backend || {}; st.mode = b.mode || st.mode; st.modelPath = b.model_path || ""; st.mmproj = b.mmproj_path || ""; st.modelLabel = b.model_label || ""; } }
+    catch (e) { toast(e.message); }
+    await readCat(); draw();
+  }
+  async function stopFetch() { try { await api("DELETE", "/api/model/download"); } catch (e) { toast(e.message); } await readCat(); draw(); }
+  /* Compare models on your checked pages: each chosen model transcribes a few pages you have already corrected,
+     and is scored against your text. */
+  const cmp = { docs: null, doc: "", picked: new Set(), count: 3, job: null, result: null, timer: null, busy: false };
+  async function cmpDocs() { try { const r = await api("GET", "/api/docs"); cmp.docs = r.docs.filter(d => d.checked > 0); if (!cmp.doc && cmp.docs.length) cmp.doc = cmp.docs[0].id; } catch (e) { cmp.docs = []; } if (cmp.doc) await cmpPoll(true); }
+  async function cmpPoll(once) {
+    clearTimeout(cmp.timer);
+    if (!cmp.doc) return;
+    try { const r = await api("GET", `/api/docs/${cmp.doc}`); cmp.job = (r.doc.jobs || {}).compare || null; cmp.result = r.doc.compare || null; } catch (e) { cmp.job = null; }
+    if (!alive()) return;
+    const going = cmp.job && ["queued", "working"].includes(cmp.job.state);
+    if (going) cmp.timer = setTimeout(() => cmpPoll().then(() => { if (alive()) draw(); }), 1500);
+    if (!once) draw();
+  }
+  async function cmpStart() {
+    cmp.busy = true; draw();
+    try { await api("POST", `/api/docs/${cmp.doc}/jobs`, { kind: "compare", models: [...cmp.picked], count: cmp.count }); } catch (e) { toast(e.message); }
+    cmp.busy = false; await cmpPoll();
+  }
+  function compareCard() {
+    if (st.mode !== "managed" || !st.found) return null;
+    const disk = (st.found.disk || []).filter(m => m.mmproj), going = cmp.job && ["queued", "working"].includes(cmp.job.state), res = cmp.result;
+    const best = res ? res.rows.filter(r => r.cer != null).sort((a, b) => a.cer - b.cer)[0] : null;
+    return h("div", { class: "card mcmp" },
+      h("div", {}, h("b", {}, "Compare models on your checked pages"),
+        h("div", { class: "hint" }, "Each model transcribes a few pages you have already checked, from the scan alone, and is scored against your text. It shows which model reads your documents best on this computer, and how long each takes.")),
+      !cmp.docs ? h("div", { class: "hint" }, "Looking for checked pages…")
+        : !cmp.docs.length ? h("div", { class: "hint" }, "No document has a page marked as checked yet. Review a few pages and press Mark page checked: those pages become the measure.")
+        : disk.length < 1 ? h("div", { class: "hint" }, "No model with an image projector was found on this computer yet. Download one from the list above.")
+        : [h("div", { class: "field" }, h("label", { for: "cmpdoc" }, "Document"),
+             h("select", { id: "cmpdoc", disabled: going, onchange: e => { cmp.doc = e.target.value; cmpPoll(); } },
+               cmp.docs.map(d => h("option", { value: d.id, selected: d.id === cmp.doc }, `${d.name} (${plural(d.checked, "checked page")})`)))),
+           h("div", { class: "field" }, h("div", { class: "label" }, "Models"),
+             disk.map(m => h("label", { class: "check" }, h("input", { type: "checkbox", disabled: going, checked: cmp.picked.has(m.path), onchange: e => { if (e.target.checked) cmp.picked.add(m.path); else cmp.picked.delete(m.path); draw(); } }),
+               h("span", {}, h("b", {}, m.name), h("span", { class: "hint" }, ` ${m.size_gb} GB`))))),
+           h("div", { class: "row" },
+             h("label", { for: "cmpn", style: "font-size:13px;color:var(--ink2)" }, "Pages"),
+             h("select", { id: "cmpn", disabled: going, style: "width:auto", onchange: e => { cmp.count = +e.target.value; } }, [1, 3, 5, 10].map(v => h("option", { value: v, selected: v === cmp.count }, String(v)))),
+             h("button", { class: "btn primary", disabled: going || cmp.busy || !cmp.picked.size, onclick: cmpStart }, going ? "Comparing…" : "Compare"),
+             going ? h("span", { class: "hint" }, cmp.job.total ? `${cmp.job.done} of ${cmp.job.total} transcriptions done. Each model is loaded in turn; this takes a while.` : "In line.") : null),
+           cmp.job && cmp.job.state === "error" ? h("div", { class: "hint", style: "color:var(--red-ink)" }, cmp.job.error) : null],
+      res && !going ? h("div", { class: "cmpres" },
+        h("table", { class: "cmpt" }, h("thead", {}, h("tr", {}, h("th", {}, "Model"), h("th", {}, "Characters right"), h("th", {}, "Seconds a page"), h("th", {}, "Ran"))),
+          h("tbody", {}, res.rows.map(r => h("tr", { class: r === best ? "best" : "" }, h("td", {}, h("b", {}, r.label)),
+            r.error ? h("td", { colspan: 3, style: "color:var(--red-ink)" }, r.error)
+              : [h("td", {}, r.accuracy == null ? "" : `${r.accuracy}%`), h("td", {}, r.seconds == null ? "" : String(r.seconds)), h("td", {}, r.how || "")])))),
+        h("div", { class: "hint" }, `Measured on ${plural(res.pages.length, "checked page")} (${res.pages.join(", ")}), first transcription only, without the checking pass. `
+          + "The pages were corrected from one model's transcription, so that model has a small advantage: its mistakes that nobody noticed count as right. A few pages are a rough measure.")) : null);
+  }
+  const MODE_WORD = { gpu: "On the graphics card", shared: "Shared with memory", cpu: "Processor only", no: "Probably too big" };
+  function modelsCard() {
+    if (!cat || st.mode !== "managed") return null;
+    const m = cat.machine, dl = cat.download || {}, busy = dl.state === "working";
+    const has = m.kind === "mac" ? `${m.ram} GB of memory, shared with the graphics` : m.kind === "gpu" ? `${m.ram} GB of memory, and a graphics card with ${m.gpu} GB${m.gpu_name ? " (" + m.gpu_name + ")" : ""}` : `${m.ram} GB of memory, and no graphics card that the engine can use`;
+    return h("div", { class: "card mcat" },
+      h("div", {}, h("b", {}, "Models Traslado can download"), h("div", { class: "hint" }, `This computer has ${has}. From Hugging Face; a download carries on where it stopped.`)),
+      cat.items.map(it => {
+        const mine = busy && dl.id === it.id, pct = mine && dl.total ? Math.min(100, 100 * dl.got / dl.total) : 0, word = MODE_WORD[it.plan.mode] || "";
+        return h("div", { class: "mrow" + (it.recommended ? " rec" : "") + (it.in_use ? " on" : ""), "data-id": it.id },
+          h("div", { class: "grow" },
+            h("div", { class: "mname" }, h("b", {}, it.label), h("span", { class: "msize" }, `${it.gb} GB`),
+              it.recommended ? h("span", { class: "tagx rec" }, "Suits this computer") : null, it.in_use ? h("span", { class: "tagx" }, "In use") : null),
+            h("div", { class: "hint" }, it.about),
+            h("div", { class: "fit " + (it.plan.fits ? it.plan.mode : "no") }, it.plan.fits ? h("b", {}, word + ". ") : null, it.plan.text),
+            mine ? [h("div", { class: "bar", role: "img", "aria-label": `${Math.round(pct)}% downloaded` }, h("span", { style: `width:${pct.toFixed(1)}%` })),
+                    h("div", { class: "hint" }, `${(dl.got / 1e9).toFixed(1)} of ${(dl.total / 1e9).toFixed(1)} GB · ${dl.file}`)] : null,
+            dl.id === it.id && dl.state === "error" ? h("div", { class: "hint", style: "color:var(--red-ink)" }, dl.error) : null),
+          mine ? h("button", { class: "btn", onclick: stopFetch }, "Stop")
+            : it.in_use ? null
+            : h("button", { class: "btn" + (it.recommended ? " primary" : ""), disabled: busy, onclick: () => fetchModel(it.id) },
+                it.present ? "Use this model" : (dl.id === it.id && ["stopped", "error"].includes(dl.state) ? "Carry on" : "Download")));
+      }));
+  }
+  function fitCard() {
+    /* how the model in use fits here, the context it is given (with a floor, the suggested size marked, and the most
+       this computer can hold), and whether the graphics card is used */
+    if (!cat || st.mode !== "managed") return null;
+    const now = cat.now, steps = cat.steps, top = now && now.max_ctx >= cat.min_ctx ? now.max_ctx : steps[steps.length - 1];
+    const usable = steps.filter(v => v <= Math.max(top, cat.ctx)), at = Math.max(0, usable.indexOf(usable.reduce((b, v) => Math.abs(v - cat.ctx) < Math.abs(b - cat.ctx) ? v : b, usable[0])));
+    const good = now ? now.good_ctx : 16384, gi = usable.indexOf(good), k = v => (v / 1024) + "k";
+    const pos = i => usable.length > 1 ? (i / (usable.length - 1)) * 100 : 0;
+    const said = cat.placed && cat.placed.text ? cat.placed.text : now ? now.text : "";
+    return h("div", { class: "card mfit" },
+      h("div", {}, h("b", {}, now ? `How ${now.label} runs here` : "Memory"), said ? h("div", { class: "fit " + (now && !now.fits ? "no" : now ? now.mode : "") }, said) : h("div", { class: "hint" }, "Choose or download a model to see how it fits.")),
+      h("div", { class: "field" }, h("label", { for: "ctx" }, `Context size: ${cat.ctx.toLocaleString()} tokens`),
+        h("div", { class: "ctxs" },
+          h("input", { id: "ctx", type: "range", min: 0, max: Math.max(1, usable.length - 1), step: 1, value: at, disabled: usable.length < 2, "aria-valuetext": `${usable[at]} tokens`,
+                       oninput: e => { const lb = e.target.closest(".field").querySelector("label"); if (lb) lb.textContent = `Context size: ${usable[+e.target.value].toLocaleString()} tokens`; },
+                       onchange: async e => { await saveAdv({ ctx: usable[+e.target.value] }); await readCat(); draw(); } }),
+          h("div", { class: "ticks", "aria-hidden": "true" }, usable.map((v, i) => h("span", { class: "tk" + (v === good ? " good" : ""), style: `left:${pos(i)}%` }, k(v))),
+            gi >= 0 ? h("span", { class: "ghost", style: `left:${pos(gi)}%` }, "suggested") : null)),
+        h("div", { class: "hint" }, `A page needs about 6,000 tokens and a dense one up to 10,000, so ${cat.min_ctx.toLocaleString()} is the least Traslado allows and 16,384 is comfortable. More context takes more memory`
+          + (now && now.max_ctx >= cat.min_ctx && now.max_ctx < steps[steps.length - 1] ? `; with this model this computer has room for about ${now.max_ctx.toLocaleString()}.` : ".")
+          + (now && now.good_ctx !== cat.ctx && gi >= 0 ? ` Suggested here: ${good.toLocaleString()}.` : ""))),
+      cat.machine.kind === "gpu" ? h("div", { class: "field" }, h("label", { for: "gpuuse" }, "Graphics card"),
+        h("select", { id: "gpuuse", onchange: async e => { await saveAdv({ gpu: e.target.value }); await readCat(); draw(); } },
+          h("option", { value: "auto", selected: cat.gpu !== "cpu" }, "Use it as far as the model fits (default)"),
+          h("option", { value: "cpu", selected: cat.gpu === "cpu" }, "Do not use it: processor only")),
+        h("div", { class: "hint" }, "A model bigger than the card is shared between the card and ordinary memory: it runs, more slowly.")) : null);
+  }
 
   async function discover() {
     st.found = null; draw();
@@ -283,7 +439,7 @@ async function viewSettings() {
           f.disk.length || st.modelPath ? h("select", { id: "disk", onchange: e => { const m = f.disk.find(x => x.path === e.target.value); if (m) pickDisk(m); st.result = null; draw(); } },
             !known && st.modelPath ? h("option", { value: st.modelPath, selected: true }, st.modelLabel || st.modelPath) : null,
             f.disk.map(m => h("option", { value: m.path, selected: m.path === st.modelPath }, `${m.name}  ·  ${m.size_gb} GB  ·  ${m.source === "Ollama" ? "from Ollama" : "file"}`)))
-            : h("div", { class: "hint" }, "No model files (.gguf) were found on this computer. Models pulled with Ollama are found automatically; you can also choose a file, or download the default model (Qwen3.8 27B, 4-bit) from the library screen."),
+            : h("div", { class: "hint" }, "No model files (.gguf) were found on this computer. Models pulled with Ollama are found automatically; you can also choose a file, or download one from the list below."),
           h("div", { class: "hint" }, st.modelPath ? (st.mmproj ? "Its image projector was found, so it can read page images." : "No separate image projector file was found. The test shows whether this model can read images on its own.") : "")),
         S.app.native ? h("div", {}, h("button", { class: "btn", onclick: chooseFile }, "Choose a file…"))
           : h("div", { class: "field" }, h("label", { for: "mpath" }, "Or the path of a .gguf file"),
@@ -386,9 +542,14 @@ async function viewSettings() {
             h("div", {}, st.result.message, st.result.ok ? facts(st.result.caps) : null)) : null,
           S.app.engine && S.app.engine.speed ? h("div", { class: "hint", style: "font-size:13px" },
             `Measured speed with ${S.app.engine.speed.model}: ${S.app.engine.speed.sec_per_page} s a page, over ${plural(S.app.engine.speed.pages, "page")}.`) : null),
+        modelsCard(),
+        fitCard(),
+        compareCard(),
         tempCard(),
         h("details", { class: "adv", open: open }, h("summary", {}, "Advanced"),
           h("div", { class: "in" },
+            h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!adv.auto_transcribe, onchange: e => saveAdv({ auto_transcribe: e.target.checked }) }),
+              h("span", {}, h("b", {}, "Start transcribing a document as soon as it is imported"), h("div", { class: "hint" }, "Off: an imported document waits until you press Transcribe, so you can set it up first and choose which pages to start with."))),
             h("label", { class: "check" }, h("input", { type: "checkbox", checked: adv.auto_outline, onchange: e => saveAdv({ auto_outline: e.target.checked }) }),
               h("span", {}, h("b", {}, "Work out each document's structure when its last page is transcribed"), h("div", { class: "hint" }, "Off: the structure is only worked out when you ask for it."))),
             h("label", { class: "check" }, h("input", { type: "checkbox", checked: adv.confirm_boxes, onchange: e => saveAdv({ confirm_boxes: e.target.checked }) }),
@@ -403,9 +564,7 @@ async function viewSettings() {
               h("select", { id: "mtp", onchange: e => saveAdv({ mtp: e.target.value }) },
                 h("option", { value: "auto", selected: adv.mtp === "auto" }, "Use them when the model has them (default)"),
                 h("option", { value: "off", selected: adv.mtp === "off" }, "Off"))),
-            h("div", { class: "field" }, h("label", { for: "ctx" }, "Context size, when Traslado runs the model"),
-              h("select", { id: "ctx", onchange: e => saveAdv({ ctx: +e.target.value }) },
-                [8192, 16384, 32768].map(v => h("option", { value: v, selected: v === adv.ctx }, `${v} tokens${v === 16384 ? " (default)" : ""}`)))))),
+            null)),
         h("div", { class: "hint", style: "margin-top:18px" }, `Traslado ${S.app.version || ""} is built with open-source software. `,
           h("button", { class: "btn link small", onclick: async () => { try { const r = await api("POST", "/api/licenses/open"); if (!r.ok) toast("The licences are in " + r.path); } catch (e) { toast(e.message); } } }, "Open-source licences"))
       )));
@@ -413,6 +572,8 @@ async function viewSettings() {
   }
   draw();
   discover();
+  readCat().then(() => { if (alive()) draw(); });
+  cmpDocs().then(() => { if (alive()) draw(); });
   readTemps().then(draw);
   const timer = setInterval(async () => { const typing = document.activeElement && ["INPUT", "SELECT"].includes(document.activeElement.tagName);
     await readTemps(); if (!typing && !st.testing) draw(); }, 5000);
@@ -426,6 +587,8 @@ function docStatus(d) {
     if (d.paused) return { pill: h("span", { class: "pill grey" }, `Paused at ${d.ready} of ${d.pages}`), go: "Open", href: `#/doc/${d.id}`, group: "active" };
     return { pill: h("span", { class: "pill blue" }, d.current ? `Transcribing page ${d.current} of ${d.pages}` : `Waiting · ${d.ready} of ${d.pages} transcribed`), go: "Open", href: `#/doc/${d.id}`, group: "active" };
   }
+  if (d.fresh > 0 && d.fresh === d.pages) return { pill: h("span", { class: "pill grey" }, "Not transcribed yet"), go: "Open", href: `#/review/${d.id}/1`, group: "active" };
+  if (d.fresh > 0 && !d.flags) return { pill: h("span", { class: "pill grey" }, `${plural(d.fresh, "page")} not started`), go: "Open", href: `#/review/${d.id}/1`, group: "active" };
   if (d.errors > 0 && d.ready === 0) return { pill: h("span", { class: "pill red" }, "Could not be transcribed"), go: "Open", href: `#/doc/${d.id}`, group: "review" };
   if (d.flags > 0) return { pill: h("span", { class: "pill amber" }, plural(d.flags, "line") + " to review"), go: "Review", href: `#/review/${d.id}/1`, group: "review" };
   if (d.errors > 0) return { pill: h("span", { class: "pill red" }, plural(d.errors, "page") + " not transcribed"), go: "Open", href: `#/doc/${d.id}`, group: "review" };
@@ -439,8 +602,8 @@ async function viewLibrary() {
     accept: ".pdf,.jpg,.jpeg,.png,.tif,.tiff,.bmp,.gif,.webp,.heic,.heif,.traslado,application/pdf,image/*", onchange: e => { upload(e.target.files); e.target.value = ""; } });
   picker.__persist = true;
 
-  let dl = null, up = S.app.update || null;
-  async function load() { const r = await api("GET", "/api/docs"); docs = r.docs; engine = r.engine; dl = r.download || dl; up = r.update || up; }
+  let dl = null, up = S.app.update || null, fitNote = null, queueN = 0;
+  async function load() { const r = await api("GET", "/api/docs"); docs = r.docs; engine = r.engine; dl = r.download || dl; up = r.update || up; fitNote = r.model_fit || null; queueN = r.queue || 0; }
   async function upDo(path, body) { try { const r = await api("POST", path, body); if (r.update) { up = r.update; S.app.update = up; } } catch (e) { toast(e.message); } draw(); }
   function updateCard() {
     /* a newer version is published: say so once per version, with the installer for this computer */
@@ -498,14 +661,19 @@ async function viewLibrary() {
         h("label", { class: "sr", for: "search" }, "Search documents"),
         h("input", { id: "search", type: "search", value: S.search, placeholder: "Search documents", style: "flex:0 1 260px;min-height:34px",
                      oninput: e => { S.search = e.target.value; draw(); } }),
+        queueN ? h("button", { class: "btn" + (Q.open ? " on" : ""), "aria-expanded": String(Q.open), title: "What is in line for the model: change the order, or call something off", onclick: () => queueToggle(draw) }, `Queue · ${queueN}`) : null,
         engineChip(engine),
         h("a", { class: "btn", href: "#/settings" }, "Settings"),
         h("button", { class: "btn primary", onclick: () => picker.click() }, "Import"), picker),
+      queueBox(""),
       h("div", { class: "body wrap" },
         h("div", { class: "main" }, h("div", { class: "inner" },
           h("h2", { class: "big" }, "Documents"),
           updateCard(),
           modelCard(),
+          fitNote ? h("div", { class: "getmodel", style: "border-color:var(--amber-line);background:var(--amber-bg2)" },
+            h("div", { class: "grow" }, h("b", {}, `${fitNote.label} may not run well on this computer`), h("div", { class: "hint" }, fitNote.text + (fitNote.pick ? ` ${fitNote.pick} suits this computer better.` : ""))),
+            h("a", { class: "btn", href: "#/settings" }, "Choose a model")) : null,
           h("div", { class: "drop" + (over ? " over" : "") },
             importing ? [h("span", { class: "spinner" }), h("div", { class: "t" }, importing), h("div", { class: "hint" }, "Long PDFs take a little while to turn into pages.")]
               : [svg(ICON.up, 34), h("div", { class: "t" }, "Drop scans, photos or PDFs here"),
@@ -545,7 +713,7 @@ async function viewLibrary() {
 }
 
 // ---------------------------------------------------------------------------------------------- processing
-const KINDS = [["waiting", "waiting"], ["reading", "transcribing"], ["checking", "checking"], ["flag", "to review"], ["ready", "transcribed"], ["checked", "checked"], ["err", "not transcribed"]];
+const KINDS = [["new", "not started"], ["waiting", "waiting"], ["reading", "transcribing"], ["checking", "checking"], ["flag", "to review"], ["ready", "transcribed"], ["checked", "checked"], ["err", "not transcribed"]];
 function pageLegend(pages) {
   /* how many pages are in each state, in the colours the cards use */
   const count = {};
@@ -560,6 +728,7 @@ function pageLabel(p) {
   if (p.state === "reading") return { cls: "now", kind: "reading", text: "Transcribing" };
   if (p.state === "checking") return { cls: "now", kind: "checking", text: "Checking" };
   if (p.state === "error") return { cls: "err", kind: "err", text: "Not transcribed" };
+  if (p.state === "new") return { cls: "new", kind: "new", text: "Not started" };
   return { cls: "", kind: "waiting", text: "Waiting" };
 }
 
@@ -1547,7 +1716,7 @@ async function viewReview(id, pageArg, tabArg) {
     g.pages.forEach(k => { if (marks[k] === "done") done++; });
     if ((done >= g.pages.length || g.stop) && !g.over) { g.over = true; g.timer = setTimeout(() => { if (groupRun === g) { groupRun = null; if (alive()) draw(); } }, error ? 5000 : 1500); }
     const left = g.kind === "reread" || g.kind === "recheck" ? expect(g.kind, g.pages.length - done) : null;
-    return { label: { reread: "Transcribing again", recheck: "Reviewing again", tag: "Tagging", rebox: "Locating the lines on" }[g.kind] + " " + plural(g.pages.length, "page"), done, total: g.pages.length, marks, error, left,
+    return { label: { reread: "Transcribing", recheck: "Reviewing again", tag: "Tagging", rebox: "Locating the lines on" }[g.kind] + " " + plural(g.pages.length, "page"), done, total: g.pages.length, marks, error, left,
              now: g.pages.find(k => marks[k] === "now") };
   }
   async function rereadPages(pages) {
@@ -2048,6 +2217,11 @@ async function viewReview(id, pageArg, tabArg) {
       h("div", { class: "row", style: "gap:8px" }, h("span", { class: "spinner" }), h("b", {}, p.state === "checking" ? "Checking this page against the scan…" : "Transcribing this page…"),
         h("span", { class: "grow hint", style: "font-size:12px;text-align:right" }, "As the model writes it. You can review it when both passes are done.")),
       h("div", { class: "flow livetext" + (p.state === "checking" ? " checking" : "") }, h("p", {}, liveNow.map((t, i) => [h("span", { class: "ll", "data-k": i }, t), " "]), p.state === "reading" ? h("span", { class: "caret" }) : null)));
+    const fresh = doc.pages.filter(q => q.state === "new").map(q => q.n);
+    if (p.state === "new") return h("div", { class: "note plain" }, h("b", {}, "This page has not been transcribed."),
+      h("div", {}, "Nothing is sent to the model until you ask. Set up the document first if you like (Transcription settings), then start."),
+      h("div", { class: "row" }, fresh.length > 1 ? h("button", { class: "btn primary", onclick: () => rereadPages(fresh) }, fresh.length === doc.pages.length ? `Transcribe all ${fresh.length} pages` : `Transcribe the ${fresh.length} pages not started`) : null,
+        h("button", { class: "btn" + (fresh.length > 1 ? "" : " primary"), onclick: reread }, fresh.length > 1 ? `Only page ${n}` : "Transcribe this page")));
     if (!ready && !(p.state === "checking" && p.lines.length)) return p.state === "error"
       ? h("div", { class: "note" }, h("b", {}, "This page could not be transcribed."), h("div", {}, p.error), h("button", { class: "btn primary", onclick: reread }, "Transcribe it again"))
       : h("div", { class: "lines livepage blank", "aria-label": "The transcription appears here as it is written" });      // blank until the text comes
@@ -2236,6 +2410,7 @@ async function viewReview(id, pageArg, tabArg) {
             h("span", { class: "chev" }, keysOpen ? "▾" : "▸"), h("b", {}, "Keyboard shortcuts")),
           keysOpen ? h("div", { class: "keylist" }, SHORTCUTS.map(([title, rows]) => [h("div", { class: "caps" }, title), rows.map(([k, what]) => h("div", { class: "krow" }, h("kbd", {}, k), h("span", {}, what)))])) : null))
       : (shownTab === "keywords" ? keywordsRow() : (shownTab === "ask" ? askPanel() : side));
+    const fresh = doc.pages.filter(q => q.state === "new").map(q => q.n);
     const working = mine() && engine.state === "working";
     const nowText = sum.active === 0 ? "" : (doc.paused ? `Paused at ${sum.ready} of ${sum.pages}`
       : (working && engine.page ? `${engine.step === "check" ? "Checking" : "Transcribing"} page ${engine.page} of ${sum.pages}`
@@ -2257,7 +2432,14 @@ async function viewReview(id, pageArg, tabArg) {
               running("title") ? "Finding a title…" : "Suggest a title") : null)),
         h("span", { class: "tgrow" }),
         h("div", { class: "ctls" },
-          h("button", { class: "btn tbtn" + (busyPage && !many.length ? " busy" : ""), title: many.length > 1 ? `Transcribe the ${many.length} selected pages again, from the start, ahead of the pages waiting their turn` : "Transcribe and check this page now, from the start, ahead of the pages waiting their turn",
+          /* A document not yet transcribed (or with pages added to it): one button for all of those pages, and a
+             small one for the open page alone. Otherwise: the selected pages, or the open page. */
+          !many.length && fresh.length > 1 && page().state === "new"
+            ? [h("button", { class: "btn tbtn go", title: "Transcribe and check every page that has not been started. It becomes one entry in the queue.", onclick: () => rereadPages(fresh) },
+                 h("span", { class: "tico" }, svg("M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3M5.5 8h5M5.5 10.5h5M5.5 13h3", 20)),
+                 h("b", {}, fresh.length === doc.pages.length ? `Transcribe all ${fresh.length} pages` : `Transcribe the ${fresh.length} pages not started`), h("span", { class: "eta" }, about("reread", fresh.length))),
+               h("button", { class: "btn small", title: "Transcribe only the page that is open, to see how it comes out", onclick: reread }, `Only page ${n}`)]
+            : h("button", { class: "btn tbtn" + (busyPage && !many.length ? " busy" : ""), title: many.length > 1 ? `Transcribe the ${many.length} selected pages again, from the start, ahead of the pages waiting their turn` : "Transcribe and check this page now, from the start, ahead of the pages waiting their turn",
                           onclick: () => many.length ? rereadPages(many) : reread() },
               h("span", { class: "tico" }, svg("M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3M5.5 8h5M5.5 10.5h5M5.5 13h3", 20)),
               h("b", {}, many.length > 1 ? `Transcribe ${many.length} pages` : `Transcribe page ${many.length ? many[0] : n}`), h("span", { class: "eta" }, about("reread", many.length || 1))),
@@ -2265,15 +2447,19 @@ async function viewReview(id, pageArg, tabArg) {
           ctlBtn("keywords", "Keyword and entity extraction", "M2.5 8.6V3h5.6l5.4 5.4-5.6 5.6zM5.6 6.1h.01", "Build a list of keywords and entities from the text, and tag the pages with it"),
           ctlBtn("ask", "Ask the model", "M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z", "Have the language model read the transcription to answer a question: slow, and every search is kept")),
         h("span", { class: "tgrow" }),
-        sum.active > 0 ? h("div", { class: "tprog" },
+        sum.active > 0 ? h("div", { class: "tprog" + (Q.open ? " open" : ""), role: "button", tabindex: 0, "aria-expanded": String(Q.open), title: "What is in line for the model: change the order, or call something off",
+                                  onclick: e => { if (!e.target.closest("button")) queueToggle(draw); }, onkeydown: e => { if (e.key === "Enter" && e.target === e.currentTarget) queueToggle(draw); } },
             h("div", { class: "row", style: "gap:8px;font-size:12px" }, h("b", { class: "grow" }, nowText), h("span", { class: "hint" }, !doc.paused && sum.eta != null ? fmtDur(sum.eta) + " left" : ""),
               h("button", { class: "folchip", "aria-pressed": String(follow), title: follow ? "Following the model: each page opens as the model starts on it. Click, or press F, to stay where you are." : "Not following. Click, or press F, to go to the page being transcribed and keep up with the model.",
                             onclick: () => setFollow(!follow, true) }, h("i", {}), follow ? "Following" : "Follow")),
             h("div", { class: "bar tbar", role: "img", "aria-label": `${sum.ready} of ${sum.pages} pages finished` }, h("span", { style: `width:${mainPct().toFixed(2)}%` })))
-          : h("span", { class: "pill " + (sum.flags ? "amber" : "green") }, sum.errors && !sum.ready ? "Could not be transcribed" : (sum.flags ? `${plural(sum.flags, "line")} to review` : "All transcribed")),
+          : [sum.queue ? h("button", { class: "btn small" + (Q.open ? " on" : ""), "aria-expanded": String(Q.open), title: "What is in line for the model, in other documents too", onclick: () => queueToggle(draw) }, `Queue · ${sum.queue}`) : null,
+             h("span", { class: "pill " + (fresh.length ? "" : (sum.flags ? "amber" : "green")) }, fresh.length ? (fresh.length === sum.pages ? "Not transcribed yet" : `${plural(fresh.length, "page")} not started`)
+               : (sum.errors && !sum.ready ? "Could not be transcribed" : (sum.flags ? `${plural(sum.flags, "line")} to review` : "All transcribed")))],
         sum.active > 0 ? h("button", { class: "btn small", onclick: async () => { await patch({ paused: !doc.paused }); draw(); } }, doc.paused ? "Resume" : "Pause") : null,
         engineChip(engine),
         h("a", { class: "btn primary", href: `#/export/${id}` }, "Export")),
+      queueBox(id),
       h("div", { class: "body" + (hideScan ? " noscan" : "") + (hideText ? " notext" : "") + (marks ? "" : " nomarks") },
         navColumn(),
         h("div", { class: "pane scan" },

@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.request
 
+from . import hardware
 from .paths import LLAMA_EXE, bundled_llama_dir, data_dir, log_dir
 from .vendor import squeezer as sqz
 
@@ -57,6 +58,7 @@ class ManagedServer:
         self.url = None
         self.model = None
         self.mmproj = None
+        self._fit_known, self.placed = {}, None
         self.mtp = False
         self.state = "stopped"          # stopped | starting | running | failed
         self.error = ""
@@ -90,11 +92,50 @@ class ManagedServer:
         except Exception:
             return False
 
+    def _has_fit(self, exe):
+        """Does this llama-server place the layers itself to fit the free memory (--fit)? Asked once per program."""
+        if exe not in self._fit_known:
+            try:
+                extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+                r = subprocess.run([exe, "--help"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL,
+                                   cwd=os.path.dirname(exe) or None, **extra)
+                self._fit_known[exe] = "--fit-target" in ((r.stdout or "") + (r.stderr or ""))
+            except Exception:
+                self._fit_known[exe] = False
+        return self._fit_known[exe]
+
+    def _placement(self, exe, model, mmproj, ctx):
+        """Where the model's layers go: the options for llama-server, and self.placed for the interface.
+
+        Until 0.32.0 the app always said "everything on the graphics card" (-ngl 99). A model bigger than the card
+        then failed to start, where it could have run with part of it in ordinary memory. Now:
+          - "cpu" in the settings: nothing on the card;
+          - a llama-server that fits layers itself (--fit, 2026 builds): it is left to do so, measuring the real
+            free memory as it starts, with a margin left free on the card;
+          - an older llama-server: the app works the share out from its own estimate."""
+        use = (self.settings.get().get("advanced") or {}).get("gpu") or "auto"
+        mach = hardware.machine(exe, fresh=True)
+        need = hardware.model_needs(model, mmproj, ctx)
+        pl = hardware.plan(need, mach, use)
+        self.placed = {"mode": pl["mode"], "on_gpu": pl["on_gpu"], "text": pl["text"], "fits": pl["fits"], "by": "estimate"}
+        if use == "cpu" or (pl["mode"] == "cpu" and not mach["unified"]):
+            return ["-ngl", "0"]
+        if self._has_fit(exe):
+            self.placed["by"] = "llama.cpp"
+            # the margin left free on the card: llama.cpp's usual 1 GB, plus room for the image projector, which
+            # is loaded after the layers are placed
+            margin = int((hardware.GPU_MARGIN + need["mmproj"] * 1.3) // (1 << 20))
+            return ["--fit", "on", "--fit-target", str(margin)]
+        if pl["mode"] == "shared" and need["layers"]:
+            return ["-ngl", str(max(0, int(need["layers"] * pl["on_gpu"])))]
+        return ["-ngl", "99"]
+
     def _spawn(self, exe, model, mmproj, ctx, with_mtp):
         with socket.socket() as so:
             so.bind(("127.0.0.1", 0))
             port = so.getsockname()[1]
-        cmd = [exe, "-m", model, "--host", "127.0.0.1", "--port", str(port), "-c", str(ctx), "-ngl", "99", "-np", "1"]
+        cmd = [exe, "-m", model, "--host", "127.0.0.1", "--port", str(port), "-c", str(ctx), "-np", "1"]
+        cmd += self._placement(exe, model, mmproj, ctx)
         if mmproj:
             cmd += ["--mmproj", mmproj]
         if with_mtp:
@@ -209,6 +250,13 @@ class ManagedServer:
             if not model or not os.path.isfile(model):
                 self.state, self.error = "failed", "The model file is no longer where it was. Choose it again in the model settings."
                 raise RuntimeError(self.error)
+            hard = hardware.plan(hardware.model_needs(model, mmproj, ctx), hardware.machine(exe, fresh=True),
+                                 (self.settings.get().get("advanced") or {}).get("gpu") or "auto")
+            if hard["hard"]:                              # the files alone are more than all the memory there is
+                self.state = "failed"
+                self.error = ("This model is too big for this computer: its files alone are more than all of its memory. "
+                              "Choose a smaller model in Settings.")
+                raise RuntimeError(self.error)
             self._kill_stale()
             self.state, self.error = "starting", ""
             key = os.path.realpath(model)
@@ -233,7 +281,8 @@ class ManagedServer:
                         self.state = "stopped"
                         raise RuntimeError("stopped")
                     self.state = "failed"
-                    self.error = "The model did not start. " + (self._log_tail() or "See llama-server.log.")
+                    why = "" if (self.placed or {}).get("fits", True) else (self.placed["text"] + " ")
+                    self.error = "The model did not start. " + why + (self._log_tail() or "See llama-server.log.")
                     raise RuntimeError(self.error)
                 mtp_on = False
             else:
@@ -276,4 +325,5 @@ class ManagedServer:
         proc = self.proc
         if self.state == "running" and not (proc is not None and proc.poll() is None):
             self.state, self.error = "failed", "The model stopped unexpectedly. " + self._log_tail()
-        return {"state": self.state, "error": self.error, "mtp": self.mtp, "model": self.model}
+        return {"state": self.state, "error": self.error, "mtp": self.mtp, "model": self.model,
+                "placed": self.placed if self.state in ("running", "starting") else None}

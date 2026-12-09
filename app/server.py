@@ -12,11 +12,13 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from flask import Flask, Response, abort, jsonify, request, send_file
+from flask import Flask, Response, abort, jsonify, request, send_file, g
 
 from . import APP_NAME, __version__, detect, tags, export as exporter, ingest, keychain, models, outline, package, thermal
 from . import download
 from . import embed
+from . import hardware
+from .llama_runtime import find_llama_server
 from . import update
 import webbrowser
 from .llm import Client, LLMError, normalize_url
@@ -78,11 +80,15 @@ def create_app(settings=None, store=None, engine=None):
         return send_file(p)
 
     # -- state and settings
-    def model_ready(paths, label):
-        """The default model has arrived: use it, unless a model was chosen meanwhile."""
+    def model_ready(paths, label, use=False):
+        """A model has arrived. One the person picked from the list is used from now on; the one offered because
+        there was none is used unless a model was chosen meanwhile."""
         b = settings.get()["backend"]
-        if b.get("mode") == "managed" and not b.get("model_path"):
-            settings.update({"backend": dict(b, model_path=paths["model"], mmproj_path=paths.get("mmproj", ""), model_label=label)})
+        if use or (b.get("mode") == "managed" and not b.get("model_path")):
+            settings.update({"backend": dict(b, mode="managed", model_path=paths["model"], mmproj_path=paths.get("mmproj", ""), model_label=label)})
+            if use:
+                engine.client = None
+                engine.managed.stop()                  # the model in use is let go: the new one starts at the next page
         engine.poke()
     downloader = download.Downloader(on_done=model_ready)
     app.downloader = downloader
@@ -92,6 +98,7 @@ def create_app(settings=None, store=None, engine=None):
     app.embedder = embedder
     updates = update.Updates(settings)
     app.updates = updates
+    app.settings, app.store = settings, store
 
     @app.post("/api/docs/<doc_id>/find")
     def find(doc_id):
@@ -145,25 +152,91 @@ def create_app(settings=None, store=None, engine=None):
         settings.update({"update_skip": f["version"] if f else ""})
         return jsonify(update=updates.state())
 
+    def this_machine(fresh=False):
+        return hardware.machine(find_llama_server()[0], fresh)
+
     def dl_state():
-        """The download's state, and whether the default model is wanted: the app runs the model itself, none is
-        chosen, and no vision model is found on this computer (looked for at most every 20 seconds)."""
-        st = downloader.state()
+        """The download's state, and whether a model is wanted: the app runs the model itself, none is chosen, and no
+        vision model is found on this computer (looked for at most every 20 seconds). The model offered then is the
+        one that suits this computer's memory."""
         b = settings.get()["backend"]
-        wanted = b.get("mode") == "managed" and not b.get("model_path") and not st["present"]
-        if wanted:
+        wanted = b.get("mode") == "managed" and not b.get("model_path")
+        if wanted and not downloader.busy():
             if time.time() - seen_models["t"] > 20:
                 try:
                     seen_models["any"] = any(m.get("mmproj") for m in models.list_models(settings.get().get("model_dirs")))
+                    seen_models["pick"] = download.recommend(this_machine())[0]
                 except Exception:
                     seen_models["any"] = False
                 seen_models["t"] = time.time()
             wanted = not seen_models["any"]
-        return dict(st, wanted=bool(wanted))
+            if wanted and seen_models.get("pick"):
+                downloader.offer(download.by_id(seen_models["pick"]))
+        st = downloader.state()
+        return dict(st, wanted=bool(wanted and not st["present"]))
+
+    def catalog_state():
+        """Settings > the models on offer: how each would run on this computer, which suits it, and the model in use."""
+        mach = this_machine()
+        adv, b = settings.get()["advanced"], settings.get()["backend"]
+        pick, plans = download.recommend(mach, None, adv.get("gpu") or "auto")
+        ctx = max(hardware.MIN_CTX, int(adv.get("ctx") or hardware.GOOD_CTX))
+        d = download.models_dir()
+        items = []
+        for m in download.CATALOG:
+            files = {f["role"]: str(d / f["name"]) for f in m["files"]}
+            items.append({"id": m["id"], "label": m["label"], "gb": round(sum(f["gb"] for f in m["files"]), 1), "about": m["about"],
+                          "needs": m["needs"], "repo": m["repo"], "present": downloader.present(m), "recommended": m["id"] == pick,
+                          "in_use": b.get("mode") == "managed" and os.path.normcase(b.get("model_path") or "") == os.path.normcase(files["model"]),
+                          "plan": {k: plans[m["id"]][k] for k in ("mode", "fits", "on_gpu", "text")}})
+        now = None
+        if b.get("mode") == "managed" and b.get("model_path") and os.path.isfile(b["model_path"]):
+            pl = hardware.plan(hardware.model_needs(b["model_path"], b.get("mmproj_path") or "", ctx), mach, adv.get("gpu") or "auto")
+            now = {"label": b.get("model_label") or os.path.basename(b["model_path"]),
+                   **{k: pl[k] for k in ("mode", "fits", "hard", "on_gpu", "text", "max_ctx", "good_ctx")}}
+        gb = lambda v: round(v / 1e9, 1)
+        return {"items": items, "pick": pick, "now": now, "ctx": ctx, "min_ctx": hardware.MIN_CTX, "steps": list(hardware.CTX_STEPS),
+                "gpu": adv.get("gpu") or "auto", "placed": engine.managed.status().get("placed"),
+                "machine": {"kind": mach["kind"], "ram": gb(mach["ram"]), "gpu": gb(mach["gpu"]), "gpu_free": gb(mach["gpu_free"]),
+                            "gpu_name": mach.get("gpu_name") or "", "unified": mach["unified"]},
+                "download": dl_state()}
+
+    fit_seen = {"t": 0.0, "key": None, "note": None}
+
+    def model_fit():
+        """For the library: the model in use, when it probably does not fit this computer (the one found on the disk
+        and taken because it was the largest, say), and which of the models on offer would. None when all is well."""
+        b, adv = settings.get()["backend"], settings.get()["advanced"]
+        if b.get("mode") != "managed" or not b.get("model_path"):
+            return None
+        key = (b.get("model_path"), b.get("mmproj_path"), adv.get("ctx"), adv.get("gpu"))
+        if fit_seen["key"] != key or time.time() - fit_seen["t"] > 60:
+            note = None
+            try:
+                now = catalog_state()
+                if now["now"] and not now["now"]["fits"]:
+                    pick = download.by_id(now["pick"])
+                    note = {"label": now["now"]["label"], "text": now["now"]["text"], "pick": pick["label"] if pick else ""}
+            except Exception:
+                note = None
+            fit_seen.update(t=time.time(), key=key, note=note)
+        return fit_seen["note"]
+
+    @app.get("/api/models/catalog")
+    def models_catalog():
+        return jsonify(catalog_state())
 
     @app.post("/api/model/download")
     def model_download():
-        problem = downloader.start()
+        body = request.get_json(silent=True) or {}
+        want = download.by_id(body.get("id")) if body.get("id") else None
+        if body.get("id") and want is None:
+            return jsonify(error="That model is not in the list."), 400
+        if want is not None and downloader.present(want):          # already here: just use it
+            d = download.models_dir()
+            model_ready({f["role"]: str(d / f["name"]) for f in want["files"]}, want["label"], True)
+            return jsonify(download=dl_state(), catalog=catalog_state(), state=public_state())
+        problem = downloader.start(want, use=want is not None)
         if problem:
             return jsonify(error=problem), 400
         return jsonify(download=dl_state())
@@ -202,7 +275,7 @@ def create_app(settings=None, store=None, engine=None):
             if "image_side" in adv:
                 adv["image_side"] = max(768, min(3000, int(adv["image_side"])))
             if "ctx" in adv:
-                adv["ctx"] = max(4096, min(131072, int(adv["ctx"])))
+                adv["ctx"] = max(hardware.MIN_CTX, min(131072, int(adv["ctx"])))      # below the minimum a full page may not fit
             for k in ("temp_limit_gpu", "temp_limit_cpu"):
                 if k in adv:
                     v = float(adv[k] or 0)
@@ -213,7 +286,9 @@ def create_app(settings=None, store=None, engine=None):
             return jsonify(error="That value is not a number."), 400
         if "mtp" in adv and adv["mtp"] not in ("auto", "off"):
             adv.pop("mtp")
-        for k in ("short_keys", "auto_outline", "confirm_boxes"):
+        if "gpu" in adv and adv["gpu"] not in ("auto", "cpu"):
+            adv.pop("gpu")
+        for k in ("short_keys", "auto_outline", "confirm_boxes", "auto_transcribe"):
             if k in adv:
                 adv[k] = bool(adv[k])
         before = settings.get()["advanced"]
@@ -236,7 +311,7 @@ def create_app(settings=None, store=None, engine=None):
         after = settings.get()["advanced"]
         if before["short_keys"] != after["short_keys"]:
             engine.client = None                       # short keys change the grammar: build it again
-        if (before["ctx"], before["mtp"]) != (after["ctx"], after["mtp"]):
+        if (before["ctx"], before["mtp"], before.get("gpu")) != (after["ctx"], after["mtp"], after.get("gpu")):
             engine.client = None
             engine.managed.stop()                      # takes effect at the next start
         engine.poke()
@@ -322,6 +397,7 @@ def create_app(settings=None, store=None, engine=None):
         total = len(doc["history"])
         doc["history"] = doc["history"][-HISTORY_SENT:]
         summary = store.summary(doc, spp(), store.queue_ahead(doc_id))
+        summary["queue"] = len(store.queue())
         ctx = engine.n_ctx()
         pl = tags.plan(doc, doc["vocab"]["items"], ctx, True)
         summary["tagging"] = {"per_call": pl["per_call"], "calls": len(pl["groups"]), "pages": sum(len(g) for g in pl["groups"]),
@@ -339,7 +415,8 @@ def create_app(settings=None, store=None, engine=None):
 
     @app.get("/api/docs")
     def docs():
-        return jsonify(docs=store.list(spp()), engine=engine.snapshot(), download=dl_state(), update=updates.state())
+        return jsonify(docs=store.list(spp()), engine=engine.snapshot(), download=dl_state(), update=updates.state(), model_fit=model_fit(),
+                       queue=len(store.queue()))
 
     def open_package(name, data):
         """A .traslado file -> a message for the user and the local document it ended up in."""
@@ -386,7 +463,11 @@ def create_app(settings=None, store=None, engine=None):
             for f in scans:
                 try:
                     for img in ingest.pages_from_file(f.filename or "", f.read()):
-                        store.add_page(doc["id"], img, ingest.thumbnail(img))
+                        # left alone until someone asks for it, unless the settings say to start at once
+                        if settings.get()["advanced"].get("auto_transcribe"):
+                            store.add_page(doc["id"], img, ingest.thumbnail(img), "waiting", **{k: v for k, v in asking().items() if k != "qk"})
+                        else:
+                            store.add_page(doc["id"], img, ingest.thumbnail(img), "new")
                         added += 1
                         engine.poke()
                 except ValueError as e:
@@ -517,12 +598,22 @@ def create_app(settings=None, store=None, engine=None):
             abort(404)
         return send_file(p, mimetype="image/jpeg")
 
-    def requeue(p):
-        """Send a page back to be read from the start, ahead of the pages that are only waiting their turn."""
+    def asking(kind="transcribe"):
+        """One request by the person: its id and time, the same for every page it covers (they show as one entry in
+        the queue, and the newest request is worked on first)."""
+        if not getattr(g, "ask", None):
+            g.ask = (secrets.token_hex(4), time.time())
+        return {"q": g.ask[0], "qat": g.ask[1], "qk": kind}
+
+    def requeue(p, front=True):
+        """Send a page back to be transcribed from the start. front: as a request made now, which goes before the
+        ones made earlier; otherwise it keeps its place in line."""
         # marginal notes transcribed from a marked area stay: their area is masked, so the page's new transcription
         # cannot bring them back
         pins = [ln for ln in p.get("lines") or [] if ln.get("pin")]
         p.update(state="waiting", lines=pins, error="", checked=False, stats={}, boxes=None, urgent=True, tags=[], tagged=0)
+        if front or not p.get("q"):
+            p.update(asking("transcribe"))
 
     @app.post("/api/docs/<doc_id>/pages/<int:n>/reread")
     def reread(doc_id, n):
@@ -607,7 +698,7 @@ def create_app(settings=None, store=None, engine=None):
                     p["masks"] = now
                     changed.append(p["n"])
                     if p.get("state") in ("ready", "error", "checking", "reading"):
-                        requeue(p)
+                        requeue(p, front=False)
                         p.pop("urgent", None)
             if changed:
                 d["history"].append(new_event(settings.who, "masks", data={"count": len(changed), "action": action}))
@@ -690,15 +781,29 @@ def create_app(settings=None, store=None, engine=None):
         body = request.get_json(force=True) or {}
         kind = body.get("kind")
         who = settings.who
-        if kind not in ("vocab", "tag", "search", "title"):
+        if kind not in ("vocab", "tag", "search", "title", "compare"):
             return jsonify(error="Unknown kind of work."), 400
-        job = {"id": secrets.token_hex(4), "kind": kind, "state": "queued", "who": who, "error": "", "done": 0, "total": 0, "todo": None, "acc": []}
+        job = {"id": secrets.token_hex(4), "kind": kind, "state": "queued", "who": who, "error": "", "done": 0, "total": 0, "todo": None, "acc": [],
+               "qat": time.time()}
         if kind == "vocab":
             job.update(prompt=" ".join(str(body.get("prompt") or "").split())[:1200], types=tags.clean_types(body.get("types")), keep=bool(body.get("keep")))
         elif kind == "search":
             job["query"] = " ".join(str(body.get("query") or "").split())[:400]
             if not job["query"]:
                 return jsonify(error="Type what to look for."), 400
+        elif kind == "compare":
+            # models on this computer, each transcribing a few checked pages: only with the engine the app runs itself
+            if settings.get()["backend"].get("mode") != "managed" or not find_llama_server()[0]:
+                return jsonify(error="Comparing models needs Traslado to run the model itself (Settings > Run it for me on this computer)."), 400
+            known = {os.path.normcase(m["path"]): m for m in models.list_models(settings.get().get("model_dirs")) if m.get("mmproj")}
+            chosen = []
+            for path in (body.get("models") or [])[:6]:
+                m = known.get(os.path.normcase(str(path)))
+                if m and m["path"] not in [c["path"] for c in chosen]:
+                    chosen.append({"path": m["path"], "mmproj": m["mmproj"], "label": m["name"]})
+            if len(chosen) < 1:
+                return jsonify(error="Choose at least one model that is on this computer."), 400
+            job.update(models=chosen, count=max(1, min(10, int(body.get("count") or 3))))
         elif kind == "tag":
             job["batch"] = bool(body.get("batch"))
             if isinstance(body.get("pages"), list):
@@ -708,7 +813,9 @@ def create_app(settings=None, store=None, engine=None):
         problem = {"m": ""}
 
         def change(d):
-            if not any(p.get("lines") for p in d["pages"]):
+            if kind == "compare" and not any(p.get("checked") and p.get("lines") for p in d["pages"]):
+                problem["m"] = "No page of this document is marked as checked yet. Check a few pages first: they are what the models are measured against."
+            elif not any(p.get("lines") for p in d["pages"]):
                 problem["m"] = "No page has been transcribed yet."
             elif kind == "tag" and not d["vocab"]["items"]:
                 problem["m"] = "The list is empty: build or type the list first."
@@ -731,6 +838,71 @@ def create_app(settings=None, store=None, engine=None):
         store.mutate(doc_id, change)
         engine.stop_job(doc_id)
         return send_doc(doc_id)
+
+    # -- the queue: what is in line for the model, as the requests that were made
+    def queue_state():
+        st = engine.status
+        items = store.queue()
+        for it in items:
+            it["now"] = (st.get("state") in ("working", "cooling") and st.get("doc") == it["doc"]
+                         and ((st.get("page") in it.get("pages", [])) if it["kind"] in ("transcribe", "check") else st.get("step") == ("outline" if it["kind"] == "outline" else "job")))
+            it.pop("made", None)
+        return {"items": items, "engine": engine.snapshot()}
+
+    @app.get("/api/queue")
+    def queue_get():
+        return jsonify(queue_state())
+
+    @app.post("/api/queue")
+    def queue_change():
+        """Change the order of the work, or call a request off. {doc, q, action}: "first" (do it next), "last" (after
+        everything else), "cancel" (take it out of line: pages not yet transcribed go back to not transcribed, a
+        page that was only waiting for its check keeps its transcription)."""
+        body = request.get_json(force=True) or {}
+        doc_id, q, action = str(body.get("doc") or ""), str(body.get("q") or ""), body.get("action")
+        if action not in ("first", "last", "cancel") or store.get(doc_id) is None:
+            return jsonify(error="That request is no longer in line."), 400
+        others = [it["at"] for it in store.queue() if not (it["doc"] == doc_id and it["q"] == q)]
+        at = time.time() if action == "first" else (min(others) - 1 if others else time.time())
+        hit, dropped = [], []
+
+        def change(d):
+            if q == "outline":
+                if d["outline"].get("state") in ("queued", "working"):
+                    hit.append(0)
+                    if action == "cancel":
+                        d["outline"].update(state="none" if not d["outline"].get("sections") else "ready", error="")
+                    else:
+                        d["outline"]["qat"] = at
+            elif q.startswith("job:"):
+                j = (d.get("jobs") or {}).get(q[4:])
+                if j is not None and j.get("state") in ("queued", "working"):
+                    hit.append(0)
+                    if action == "cancel":
+                        j.update(state="stopped", acc=[])
+                    else:
+                        j["qat"] = at
+            else:
+                for p in d["pages"]:
+                    if (p.get("q") or "") == q and p.get("state") in ("waiting", "reading", "checking"):
+                        hit.append(p["n"])
+                        if action == "cancel":
+                            dropped.append(p["n"])
+                            keep = p["state"] == "checking" and p.get("lines")
+                            p.update(state="ready" if keep else "new", error="")
+                            p.pop("urgent", None)
+                        else:
+                            p["qat"] = at
+        store.mutate(doc_id, change)
+        if not hit:
+            return jsonify(error="That request is no longer in line."), 400
+        if action == "cancel":
+            if q.startswith("job:") or q == "outline":
+                engine.stop_job(doc_id) if q.startswith("job:") else engine.drop(doc_id, [0])
+            else:
+                engine.drop(doc_id, dropped)
+        engine.poke()
+        return jsonify(queue_state())
 
     @app.post("/api/docs/<doc_id>/reread")
     def reread_many(doc_id):
@@ -767,7 +939,7 @@ def create_app(settings=None, store=None, engine=None):
                 for ln in p["lines"]:
                     if ln.get("status") in ("ok", "flag"):
                         ln["suggest"], ln["status"], ln["text"] = None, "ok", ln["draft"]
-                p.update(state="checking", checked=False, urgent=True, error="")
+                p.update(state="checking", checked=False, urgent=True, error="", **asking("check"))
                 d["history"].append(new_event(who, "recheck", page=n, rev=p.get("rev")))
                 done.append(n)
         store.mutate(doc_id, change)
@@ -1102,7 +1274,7 @@ def create_app(settings=None, store=None, engine=None):
             if not any(p.get("lines") for p in d["pages"]):
                 return "No page has been transcribed yet, so there is nothing to work a structure out from."
             if d["outline"].get("state") != "working":
-                d["outline"].update(state="queued", error="")
+                d["outline"].update(state="queued", error="", qat=time.time())
         problem = store.mutate(doc_id, change)
         if problem:
             return jsonify(error=problem), 400

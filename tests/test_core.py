@@ -36,7 +36,16 @@ from app import export as exporter, ingest, schemas        # noqa: E402
 from app.llm import Client, LLMError                       # noqa: E402
 from app.pipeline import apply_fixes, normalize_lines, place_lines      # noqa: E402
 from hard_page import hard_page                                           # noqa: E402
-from app.server import create_app                          # noqa: E402
+from app.server import create_app as _create_app          # noqa: E402
+
+
+def create_app(*a, manual=False, **k):
+    """The app as the checks use it. Most of them were written when a document was transcribed as soon as it was
+    imported, and still want that: they turn the setting on. manual=True leaves it as it ships (off)."""
+    app = _create_app(*a, **k)
+    if not manual:
+        app.settings.update({"advanced": dict(app.settings.get()["advanced"], auto_transcribe=True)})
+    return app
 from app.vendor import squeezer as sqz                     # noqa: E402
 
 PASSED = []
@@ -1270,8 +1279,13 @@ def test_default_model_download():
         sset = Settings(os.path.join(tmp, "settings.json"))
         app = create_app(sset, Store(os.path.join(tmp, "docs")))
         cl, H2 = app.test_client(), {"X-Traslado-Token": app.token}
+        from app import hardware
+        G = 1e9
+        real_machine = hardware.machine
+        hardware.machine = lambda exe=None, fresh=False: {"ram": 64 * G, "ram_free": 50 * G, "gpus": [], "gpu": 24 * G, "gpu_free": 23 * G, "gpu_name": "A 24 GB card", "unified": False, "kind": "gpu"}
         r = cl.get("/api/docs", headers=H2).get_json()["download"]
-        assert r["label"].startswith("Qwen3.8 27B") and r["gb"] > 17 and r["state"] == "idle", r
+        hardware.machine = real_machine
+        assert r["label"].startswith("Qwen3.8 27B") and r["gb"] > 17 and r["state"] == "idle" and r["wanted"], r
         app.downloader.on_done({"model": "/x/model.gguf", "mmproj": "/x/mmproj.gguf"}, "Qwen3.8 27B (4-bit)")
         assert sset.get()["backend"]["model_path"] == "/x/model.gguf" and sset.get()["backend"]["mmproj_path"] == "/x/mmproj.gguf"
         app.downloader.on_done({"model": "/y/other.gguf"}, "Other")
@@ -1564,14 +1578,267 @@ def test_call_given_up():
     ok("a call in progress is given up at once, by shutting the connection down and by closing it (Windows)")
 
 
+def test_fitting_and_models():
+    """A model is started in a way that fits the computer: all on the graphics card, shared with ordinary memory, or on
+    the processor; only the impossible is refused. The context has a floor. Of the models on offer, the one that suits
+    the computer's memory is the one offered, and any of them can be fetched from the list."""
+    import struct, http.server, json as _json, threading as _th
+    from app import hardware as hw, download, llama_runtime
+    from app.settings import Settings
+    from app.store import Store
+    G = 1e9
+    # what llama.cpp says about the graphics devices
+    devs = hw.parse_devices("Available devices:\n  Vulkan0: NVIDIA GeForce RTX 3070 (8192 MiB, 7300 MiB free)\n  MTL0: Apple M2 (10922 MiB, 10922 MiB free)\nnoise\n")
+    assert [d["id"] for d in devs] == ["Vulkan0", "MTL0"] and devs[0]["free"] == 7300 << 20 and devs[0]["name"] == "NVIDIA GeForce RTX 3070"
+    assert hw.parse_devices("") == [] and hw.ram()[0] > 0
+    # the header of a model file: read without the weights, long lists stepped over
+    def s8(t): b = t.encode(); return struct.pack("<Q", len(b)) + b
+    kv = [("general.architecture", 8, s8("qwen")), ("tokenizer.tokens", 9, struct.pack("<IQ", 8, 3) + s8("a") + s8("bc") + s8("d")),
+          ("tokenizer.scores", 9, struct.pack("<IQ", 6, 3) + struct.pack("<3f", 1, 2, 3)),
+          ("qwen.block_count", 4, struct.pack("<I", 32)), ("qwen.embedding_length", 4, struct.pack("<I", 4096)),
+          ("qwen.attention.head_count", 4, struct.pack("<I", 32)), ("qwen.attention.head_count_kv", 4, struct.pack("<I", 8))]
+    path = os.path.join(tempfile.mkdtemp(prefix="traslado-gguf-"), "m.gguf")
+    with open(path, "wb") as f:
+        f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv)) + b"".join(s8(k) + struct.pack("<I", t) + v for k, t, v in kv) + b"\0" * 64)
+    info = hw.gguf_info(path)
+    assert info["block_count"] == 32 and info["attention.head_count_kv"] == 8 and info["general.architecture"] == "qwen", info
+    assert hw.kv_per_token(info, 40 * G) == 32 * 8 * 256 * 2, "32 layers x 8 heads x (128 + 128) x 2 bytes"
+    assert hw.kv_per_token(info, 6 * G) == 50_000, "capped in proportion to the model's size"
+    assert hw.gguf_info(__file__) == {} and hw.kv_per_token({}, 12 * G) == 100_000
+    # the three ways to run, and the one refusal
+    card8 = {"ram": 32 * G, "ram_free": 24 * G, "gpus": [], "gpu": 8.6 * G, "gpu_free": 7.6 * G, "unified": False, "kind": "gpu"}
+    card24 = dict(card8, gpu=24 * G, gpu_free=23 * G)
+    nocard = {"ram": 16 * G, "ram_free": 11 * G, "gpus": [], "gpu": 0, "gpu_free": 0, "unified": False, "kind": "cpu"}
+    mac32 = {"ram": 32 * G, "ram_free": 24 * G, "gpus": [], "gpu": 32 * G * hw.MAC_SHARE, "gpu_free": 23 * G, "unified": True, "kind": "mac"}
+    tiny = {"ram": 8 * G, "ram_free": 5 * G, "gpus": [], "gpu": 0, "gpu_free": 0, "unified": False, "kind": "cpu"}
+    big = hw.needs(17.4 * G, 0.9 * G, 145_000, 16384, 64)
+    small = hw.needs(3.0 * G, 0.7 * G, 25_000, 16384, 32)
+    p = hw.plan(big, card24);  assert p["mode"] == "gpu" and p["fits"] and p["on_gpu"] == 1.0 and "graphics card" in p["text"], p
+    p = hw.plan(big, card8);   assert p["mode"] == "shared" and p["fits"] and 0.1 < p["on_gpu"] < 0.5 and "slower" in p["text"], p
+    p = hw.plan(small, card8); assert p["mode"] == "gpu" and p["max_ctx"] >= 32768 and p["good_ctx"] == 16384, p
+    p = hw.plan(small, card8, "cpu"); assert p["mode"] == "cpu" and "kept off" in p["text"], p
+    p = hw.plan(small, nocard); assert p["mode"] == "cpu" and p["fits"] and "slow" in p["text"], p
+    p = hw.plan(big, nocard);  assert p["mode"] == "no" and not p["fits"] and p["hard"] and p["max_ctx"] == 0 and p["good_ctx"] == hw.MIN_CTX, p
+    p = hw.plan(big, mac32);   assert p["mode"] == "gpu" and p["fits"] and not p["hard"], p
+    p = hw.plan(hw.needs(17.4 * G, 0.9 * G, 145_000, 65536, 64), mac32)
+    assert not p["fits"] and not p["hard"] and "smaller context" in p["text"] and hw.MIN_CTX <= p["good_ctx"] <= 16384 and p["max_ctx"] < 65536, p
+    # which of the three models suits which computer
+    pick = lambda m: download.recommend(m)[0]
+    assert (pick(card24), pick(mac32), pick(card8), pick(nocard), pick(tiny)) == ("qwen3.8-27b", "qwen3.8-27b", "qwen3.5-4b", "qwen3.5-4b", "qwen3.5-4b"), \
+        (pick(card24), pick(mac32), pick(card8), pick(nocard), pick(tiny))
+    assert [m["id"] for m in download.CATALOG] == ["qwen3.8-27b", "qwen3.5-9b", "qwen3.5-4b"] and all(len(m["files"]) == 2 for m in download.CATALOG)
+    # how the engine is told to place the model
+    tmp = tempfile.mkdtemp(prefix="traslado-fit-")
+    sset = Settings(os.path.join(tmp, "settings.json"))
+    mg = llama_runtime.ManagedServer(sset)
+    real = hw.machine
+    try:
+        hw.machine = lambda exe=None, fresh=False: card8
+        mg._fit_known["new"] = True
+        mg._fit_known["old"] = False
+        a = mg._placement("new", path, "", 16384)
+        assert a[:2] == ["--fit", "on"] and a[2] == "--fit-target" and int(a[3]) >= 900 and "-ngl" not in a and mg.placed["by"] == "llama.cpp", a
+        assert mg._placement("old", path, "", 16384) == ["-ngl", "99"], "an older llama-server and a model that fits: all on the card"
+        hw.machine = lambda exe=None, fresh=False: nocard
+        assert mg._placement("new", path, "", 16384) == ["-ngl", "0"] and mg.placed["mode"] == "cpu"
+        hw.machine = lambda exe=None, fresh=False: card8
+        sset.update({"advanced": dict(sset.get()["advanced"], gpu="cpu")})
+        assert mg._placement("new", path, "", 16384) == ["-ngl", "0"], "kept off the card when the settings say so"
+        # the app: the context floor, the list with its advice, and a download from the list
+        app = create_app(Settings(os.path.join(tmp, "s2.json")), Store(os.path.join(tmp, "docs")))
+        cl, H = app.test_client(), {"X-Traslado-Token": app.token}
+        assert cl.post("/api/settings", headers=H, json={"advanced": {"ctx": 2048, "gpu": "nonsense"}}).get_json()["advanced"]["ctx"] == hw.MIN_CTX
+        assert cl.post("/api/settings", headers=H, json={"advanced": {"gpu": "cpu"}}).get_json()["advanced"]["gpu"] == "cpu"
+        cl.post("/api/settings", headers=H, json={"advanced": {"gpu": "auto"}})
+        cat = cl.get("/api/models/catalog", headers=H).get_json()
+        assert cat["pick"] == "qwen3.5-4b" and [i["recommended"] for i in cat["items"]] == [False, False, True] and cat["min_ctx"] == 8192, cat["pick"]
+        assert cat["items"][0]["plan"]["mode"] == "shared" and cat["machine"]["gpu"] == 8.6 and cat["now"] is None and not any(i["present"] for i in cat["items"])
+        assert cl.get("/api/docs", headers=H).get_json()["download"]["id"] == "qwen3.5-4b", "with no model, the one offered is the one that suits this computer"
+        assert cl.post("/api/model/download", headers=H, json={"id": "nope"}).status_code == 400
+    finally:
+        hw.machine = real
+    # a file that is not under the name the list gives: found in the repository's listing, by what it is
+    blobs = {"real-Q4_K_M.gguf": os.urandom(4000), "mmproj-F16.gguf": os.urandom(900)}
+    class Hd(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            name = self.path.rsplit("/", 1)[-1].split("?")[0]
+            if self.path.startswith("/api/"):
+                repo = self.path.split("/api/", 1)[1]
+                names = ["README.md", "real-Q8_0.gguf", "real-Q4_K_M.gguf"] + (["mmproj-Q8_0.gguf", "mmproj-F16.gguf"] if repo == "other/repo" else [])
+                data = _json.dumps({"siblings": [{"rfilename": n} for n in names]}).encode()
+            elif name in blobs and ("/other/repo/" in self.path or "mmproj" not in name):
+                data = blobs[name]
+            else:
+                self.send_response(404); self.end_headers(); return
+            self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hd)
+    _th.Thread(target=srv.serve_forever, daemon=True).start()
+    old = os.environ.get("TRASLADO_HOME")
+    os.environ["TRASLADO_HOME"] = tempfile.mkdtemp(prefix="traslado-dl3-")
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        model = {"id": "t", "label": "Test", "repo": "main/repo", "also": ["other/repo"], "needs": "little", "kv": 1, "about": "",
+                 "files": [{"name": "listed-name.gguf", "role": "model", "gb": 0.000004}, {"name": "mmproj-listed.gguf", "role": "mmproj", "gb": 0.0000009}]}
+        got = {}
+        d = download.Downloader(on_done=lambda paths, label, use: got.update(paths=paths, use=use), base=base + "/{repo}/{name}", model=model, listing=base + "/api/{repo}")
+        assert d.start(model, use=True) == ""
+        wait_for(lambda: d.state()["state"] in ("done", "error"), "the download to finish", 20)
+        assert d.state()["state"] == "done" and got["use"] is True, d.state()
+        assert open(got["paths"]["model"], "rb").read() == blobs["real-Q4_K_M.gguf"] and open(got["paths"]["mmproj"], "rb").read() == blobs["mmproj-F16.gguf"]
+        assert got["paths"]["model"].endswith("listed-name.gguf"), "kept under the name the list gives, wherever it came from"
+    finally:
+        srv.shutdown()
+        if old is None: os.environ.pop("TRASLADO_HOME", None)
+        else: os.environ["TRASLADO_HOME"] = old
+    ok("fitting: card, shared or processor by the computer's memory; a context floor; the model offered suits the computer")
+
+
+def test_manual_start_and_queue():
+    """An imported document is left alone until it is asked for. What is asked for shows in the queue as the request
+    that was made (one entry for "these pages", however many), the newest request is worked on first, and a request
+    can be moved or called off."""
+    from app.settings import Settings
+    from app.store import Store
+    srv, st, url = mock_llm.start(delay=0.0)
+    tmp = tempfile.mkdtemp(prefix="traslado-queue-")
+    app = create_app(Settings(os.path.join(tmp, "settings.json")), Store(os.path.join(tmp, "docs")), manual=True)
+    app.engine.start()
+    cl = app.test_client()
+    H = {"X-Traslado-Token": app.token}
+    try:
+        assert cl.get("/api/state", headers=H).get_json()["advanced"]["auto_transcribe"] is False, "off as it ships"
+        assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
+        files = lambda k: [(io.BytesIO(as_bytes(page_image(), "PNG")), f"p{i:02d}.png") for i in range(1, k + 1)]
+        a = cl.post("/api/docs", headers=H, data={"files": files(6), "name": "A"}, content_type="multipart/form-data").get_json()["doc"]["id"]
+        b = cl.post("/api/docs", headers=H, data={"files": files(3), "name": "B"}, content_type="multipart/form-data").get_json()["doc"]["id"]
+        get = lambda d: cl.get(f"/api/docs/{d}", headers=H).get_json()
+        calls = len(st.bodies)
+        time.sleep(2.5)
+        da = get(a)
+        assert [p["state"] for p in da["doc"]["pages"]] == ["new"] * 6 and da["summary"]["fresh"] == 6 and da["summary"]["active"] == 0, da["summary"]
+        assert len(st.bodies) == calls and cl.get("/api/queue", headers=H).get_json()["items"] == [], "nothing was sent to the model"
+        # two requests, the model slow enough to look at the line
+        st.delay = 1.2
+        assert cl.post(f"/api/docs/{a}/reread", headers=H, json={"pages": [1, 2, 3, 4, 5, 6]}).status_code == 200
+        time.sleep(0.4)
+        assert cl.post(f"/api/docs/{b}/reread", headers=H, json={"pages": [1, 2]}).status_code == 200
+        q = cl.get("/api/queue", headers=H).get_json()["items"]
+        assert [(i["name"], i["kind"], i["left"]) for i in q] == [("B", "transcribe", 2), ("A", "transcribe", 6)], q
+        assert get(b)["doc"]["pages"][2]["state"] == "new", "the page of B that was not asked for stays as it was"
+        wait_for(lambda: get(b)["doc"]["pages"][0]["state"] in ("reading", "checking", "ready"), "the newest request to be started", 30)
+        assert get(a)["summary"]["ready"] <= 1, "A, asked for first, waits behind the request made after it"
+        # "do it first" for A; then B is called off
+        ia = next(i for i in cl.get("/api/queue", headers=H).get_json()["items"] if i["name"] == "A")
+        q = cl.post("/api/queue", headers=H, json={"doc": a, "q": ia["q"], "action": "first"}).get_json()["items"]
+        assert [i["name"] for i in q] == ["A", "B"], q
+        q = cl.post("/api/queue", headers=H, json={"doc": a, "q": ia["q"], "action": "last"}).get_json()["items"]
+        assert [i["name"] for i in q] == ["B", "A"], q
+        ib = next(i for i in q if i["name"] == "B")
+        q = cl.post("/api/queue", headers=H, json={"doc": b, "q": ib["q"], "action": "cancel"}).get_json()["items"]
+        assert [i["name"] for i in q] == ["A"], q
+        assert all(p["state"] in ("new", "ready") for p in get(b)["doc"]["pages"]), [p["state"] for p in get(b)["doc"]["pages"]]
+        assert cl.post("/api/queue", headers=H, json={"doc": b, "q": ib["q"], "action": "cancel"}).status_code == 400
+        st.delay = 0.0
+        wait_for(lambda: get(a)["summary"]["ready"] == 6, "A to be transcribed", 90)
+        assert all(i["kind"] == "outline" for i in cl.get("/api/queue", headers=H).get_json()["items"]), "nothing but the structure is left in line"
+        # a keyword list asked for while pages are in line is the newest request, so it goes first
+        st.delay = 1.0
+        cl.post(f"/api/docs/{b}/reread", headers=H, json={"pages": [1, 2, 3]})
+        time.sleep(0.3)
+        cl.post(f"/api/docs/{a}/jobs", headers=H, json={"kind": "vocab"})
+        q = cl.get("/api/queue", headers=H).get_json()["items"]
+        assert [(i["name"], i["kind"]) for i in q if i["kind"] != "outline"][:2] == [("A", "vocab"), ("B", "transcribe")], q
+        st.delay = 0.0
+        wait_for(lambda: get(b)["summary"]["ready"] == 3 and (get(a)["doc"]["jobs"].get("vocab") or {}).get("state") == "done", "the rest to finish", 90)
+        # with the setting on, a document is transcribed as it arrives, as before
+        cl.post("/api/settings", headers=H, json={"advanced": {"auto_transcribe": True}})
+        c = cl.post("/api/docs", headers=H, data={"files": files(2), "name": "C"}, content_type="multipart/form-data").get_json()["doc"]["id"]
+        wait_for(lambda: get(c)["summary"]["ready"] == 2, "C to be transcribed without being asked", 60)
+    finally:
+        app.engine.shutdown()
+        srv.shutdown()
+    ok("queue: imports wait to be asked for; the newest request goes first; requests can be moved and called off")
+
+
+def test_compare_models():
+    """Compare models on checked pages: each model on this computer transcribes a few pages the person has checked and
+    is scored against their text; afterwards the chosen model is the one in use again."""
+    from app.settings import Settings
+    from app.store import Store
+    from app import pipeline
+    assert pipeline.edit_distance("kitten", "sitting") == 3 and pipeline.edit_distance("", "abc") == 3 and pipeline.edit_distance("igual", "igual") == 0
+    assert pipeline.page_reference({"lines": [{"text": " uno  dos "}, {"text": "nota", "role": "margin"}, {"text": "tres"}]}) == "uno dos tres"
+    tmp = tempfile.mkdtemp(prefix="traslado-cmp-")
+    exe = os.path.join(tmp, "llama-server")
+    with open(exe, "w") as f:
+        f.write(FAKE_SERVER.format(python=sys.executable, tests=os.path.dirname(os.path.abspath(__file__))))
+    os.chmod(exe, 0o755)
+    found = {}
+    for name in ("alfa", "beta"):
+        d = os.path.join(tmp, "models", name)
+        os.makedirs(d)
+        found[name] = os.path.join(d, f"{name}-q4_k_m.gguf")
+        with open(found[name], "wb") as f:                     # files under 20 MB are not taken for models: these are
+            f.write(b"GGUF" + b"\0" * 64)                      # sparse, so they take no room on the disk
+            f.truncate(30 * 2 ** 20)
+        open(os.path.join(d, f"mmproj-{name}-f16.gguf"), "wb").write(b"GGUF" + b"\0" * 64)
+    os.environ["TRASLADO_LLAMA_SERVER"] = exe
+    os.environ.pop("FAKE_NO_MTP", None)
+    sset = Settings(os.path.join(tmp, "settings.json"))
+    sset.update({"model_dirs": [os.path.join(tmp, "models")]})
+    app = create_app(sset, Store(os.path.join(tmp, "docs")))
+    app.engine.start()
+    cl, H = app.test_client(), {"X-Traslado-Token": app.token}
+    try:
+        from app import models
+        disk = [m for m in models.list_models(sset.get().get("model_dirs")) if m["mmproj"]]
+        assert {os.path.basename(m["path"]) for m in disk} == {"alfa-q4_k_m.gguf", "beta-q4_k_m.gguf"}, disk
+        sset.update({"backend": dict(sset.get()["backend"], mode="managed", model_path=found["alfa"], mmproj_path=os.path.join(tmp, "models", "alfa", "mmproj-alfa-f16.gguf"), model_label="alfa")})
+        files = [(io.BytesIO(as_bytes(page_image(), "PNG")), f"p{i}.png") for i in range(1, 4)]
+        doc_id = cl.post("/api/docs", headers=H, data={"files": files}, content_type="multipart/form-data").get_json()["doc"]["id"]
+        get = lambda: cl.get(f"/api/docs/{doc_id}", headers=H).get_json()
+        wait_for(lambda: get()["summary"]["ready"] == 3 and get()["doc"]["outline"].get("state") in ("ready", "error"), "three pages to be transcribed", 120)
+        # nothing checked yet: there is nothing to measure against
+        r = cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "compare", "models": [found["alfa"], found["beta"]]})
+        assert r.status_code == 400 and "checked" in r.get_json()["error"], r.get_json()
+        # the person corrects a word on page 1 and marks pages 1 and 3 checked
+        first = get()["doc"]["pages"][0]["lines"][0]
+        cl.post(f"/api/docs/{doc_id}/pages/1/lines/{first['id']}", headers=H, json={"action": "edit", "text": first["text"] + " corregido"})
+        for n in (1, 3):
+            assert cl.patch(f"/api/docs/{doc_id}/pages/{n}", headers=H, json={"checked": True}).status_code == 200
+        assert cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "compare", "models": ["/not/a/model.gguf"]}).status_code == 400
+        assert cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "compare", "models": [found["alfa"], found["beta"]], "count": 5}).status_code == 200
+        q = cl.get("/api/queue", headers=H).get_json()["items"]
+        assert any(i["kind"] == "compare" for i in q), q
+        job = wait_for(lambda: (lambda j: j if j.get("state") in ("done", "error") else None)(get()["doc"]["jobs"].get("compare") or {}), "the comparison", 120)
+        assert job["state"] == "done" and job["total"] == 4, job
+        res = get()["doc"]["compare"]
+        assert res["pages"] == [1, 3] and [r["label"] for r in res["rows"]] == [m["name"] for m in disk if m["path"] in (found["alfa"], found["beta"])][:2] or len(res["rows"]) == 2, res
+        for r in res["rows"]:
+            assert r["pages"] == 2 and not r["error"] and 80 <= r["accuracy"] < 100 and r["cer"] > 0 and r["seconds"] is not None, r
+        pages = get()["doc"]["pages"]
+        assert pages[0]["checked"] and pages[0]["lines"][0]["text"].endswith("corregido"), "the comparison saves nothing on the pages"
+        # the last model compared is not the chosen one: asking for a page brings the chosen one back
+        assert app.engine.foreign is True
+        cl.post(f"/api/docs/{doc_id}/pages/2/reread", headers=H)
+        wait_for(lambda: get()["doc"]["pages"][1]["state"] == "ready", "page 2 to be transcribed again", 120)
+        assert app.engine.foreign is False and os.path.basename(app.engine.managed.model) == "alfa-q4_k_m.gguf", app.engine.managed.model
+    finally:
+        app.engine.shutdown()
+        os.environ.pop("TRASLADO_LLAMA_SERVER", None)
+    ok("compare: models are scored against checked pages, nothing is saved, and the chosen model comes back")
+
+
 if __name__ == "__main__":
     # Checks that cannot run on Windows as written. The code they cover is the same on every system and is
     # checked by the Mac builds; what is NOT checked on Windows is starting and stopping the real llama-server there.
-    POSIX_ONLY = {test_managed_server: "its stand-in llama-server is a script started through '#!', which Windows cannot run"}
+    POSIX_ONLY = {test_managed_server: "its stand-in llama-server is a script started through '#!', which Windows cannot run",
+                  test_compare_models: "it starts the same stand-in llama-server"}
     skipped = []
     for fn in (test_squeezer, test_client_modes, test_free_mode_parse, test_line_logic, test_line_boxes, test_reflow_rules,
                test_structure_in_parts, test_temperature_limit, test_no_model_yet, test_runaway_recovery, test_app_flow,
-               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit):
+               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models):
         if os.name == "nt" and fn in POSIX_ONLY:
             # said out loud, never silently: this check is not run on Windows, and the reason
             skipped.append(fn.__name__)

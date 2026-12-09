@@ -15,14 +15,19 @@ kept, abbreviations expanded in brackets). It reads other handwriting too. The n
 
 ## What you need
 
-| | Mac | Windows |
-|---|---|---|
-| System | macOS 12 or later; Apple Silicon recommended | Windows 10 or 11, 64-bit |
-| For the default model | 32 GB of memory | A graphics card with 24 GB of memory. Without one the model runs on the processor, slowly |
-| Disk | About 20 GB for the app and the default model | the same |
+A Mac (macOS 12 or later; Apple Silicon recommended) or a PC with Windows 10 or 11, 64-bit.
 
-No powerful computer? Traslado can also use a model running on another computer on your network, or a smaller
-model you choose yourself. See [Choosing a model](#choosing-a-model).
+Traslado offers three models and suggests the one that suits your computer's memory:
+
+| Model | Download | Runs well on |
+|---|---|---|
+| Qwen3.8 27B | 18 GB | A graphics card with 24 GB, or a Mac with 32 GB. The most accurate |
+| Qwen3.5 9B | 7 GB | A graphics card with 10 to 12 GB, or a Mac with 16 GB |
+| Qwen3.5 4B | 4 GB | A graphics card with 6 to 8 GB, or no graphics card at all |
+
+A model that is bigger than the graphics card still runs, shared between the card and ordinary memory, more
+slowly. Without a powerful computer, Traslado can also use a model running on another computer on your network.
+See [Choosing a model](#choosing-a-model).
 
 ## Install
 
@@ -46,20 +51,22 @@ model you choose yourself. See [Choosing a model](#choosing-a-model).
 
 ## First run
 
-Traslado opens on your library. If it finds no model on the computer, it offers to download one:
+Traslado opens on your library. If it finds no model on the computer, it offers to download the one that suits
+this computer's memory:
 
-![The library on first launch, offering to download the default model](docs/images/first-launch.png)
+![The library on first launch, offering to download a model](docs/images/first-launch.png)
 
-Press **Download** to get the default model (18 GB, from Hugging Face). The download can be interrupted and
-carries on where it stopped. Nothing is downloaded until you press the button.
+Press **Download**. The download can be interrupted and carries on where it stopped. Nothing is downloaded until
+you press the button. Settings lists all three models, with how each would run on your computer.
 
 If you already have vision models on the computer (for example from Ollama or LM Studio), Traslado finds them
-and uses the largest.
+and uses the largest. If that one is too big for the computer, the library says so and suggests another.
 
 ## Using it
 
 **1. Add a document.** Drop scans, photos or a PDF on the library, or press Import. Each drop becomes one
-document, and transcription starts straight away, one page at a time.
+document. Nothing is sent to the model yet: open the document and press **Transcribe all pages**, or **Only page
+1** to try one page first.
 
 ![The library with one document](docs/images/library.png)
 
@@ -75,6 +82,8 @@ Things that help with difficult pages:
 - **Marginal notes** are kept apart from the main text and exported as notes.
 - **Transcription settings** hold the instructions for the model, for one page or the whole document.
 - **Bookmarks** (press B) mark pages to come back to. Type `#` in the search to find them, and keywords, by name.
+- **The queue** (click the progress bar) shows what is in line for the model. The newest request goes first, and
+  you can change the order or cancel.
 - **Search** finds words, or pages by meaning. **Keyword and entity extraction** builds a list of names,
   places and terms.
 
@@ -98,6 +107,11 @@ Settings (in the library's toolbar) has three ways to run the model:
   `llama-server` on a more powerful machine. The page images are sent to that server and nowhere else.
 
 A larger model reads difficult hands better and is slower. Transcription quality depends heavily on the model.
+Settings can **compare models on your checked pages**: each model transcribes a few pages you have already
+corrected and is scored against your text, so you can see which reads your documents best on your computer.
+
+The context size (how much the model can hold at once) has a slider in Settings. Its left end is the least a
+page needs, the suggested size is marked, and it stops where your computer's memory does.
 
 ## Privacy
 

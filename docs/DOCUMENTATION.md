@@ -110,6 +110,79 @@ without Inno Setup it makes a .zip of the program folder.
   `%USERPROFILE%\.local\share\Traslado` (running from source before 0.26.0) goes on using that folder.
 - The window needs Microsoft's WebView2, which Windows 11 and current Windows 10 already have.
 
+## Fitting a model to the computer (0.32.0)
+
+Until 0.32.0 the app always told llama.cpp to put the whole model on the graphics card, and it used the largest
+vision model it found on the disk. On a computer with an 8 GB card that meant a model that failed to start.
+
+**How a model is started now** (`app/hardware.py`, `ManagedServer._placement`):
+
+- *All on the graphics card* when the weights, the image projector and the context memory fit in the card's free
+  memory with a margin. Fastest.
+- *Shared*: as many layers as fit go on the card and the rest stays in ordinary memory. Slower, but it runs.
+- *Processor only* when there is no card llama.cpp can use, or Settings says not to use it. Slow.
+- On a Mac the graphics memory is the ordinary memory, so there is only "fits" or "does not".
+- The split itself is left to llama.cpp where it can do it (`--fit`, 2026 builds): it measures the real free
+  memory as it starts. The app no longer passes a layer count; it passes a margin to leave free on the card
+  (1 GB, plus room for the image projector). With an older llama-server the app works the share out itself.
+- Starting is refused only when the model's files alone are more than all the memory the computer has. Anything
+  short of that is the app's estimate, so it is said as a warning ("probably too big") and the model is tried.
+- The app reads the card's memory from `llama-server --list-devices`, and ordinary memory from the system.
+
+**The numbers are estimates.** The memory a context takes is worked out from the model file's header for a plain
+model and capped in proportion to the file's size, because the Qwen3.5 family (and Qwen3.8, built on it) keeps
+less than the header suggests and the header does not say how much less. Nothing here has run on a real graphics
+card: the device list's format, the margins and the estimates are all untested outside the checks.
+
+**Context size.** One page call holds the page image (about 2,300 tokens at 1600 pixels, up to about 3,300),
+the instructions (about 1,500; up to 2,800 on the checking pass, which carries the first transcription), and the
+answer (about 2,000; capped at 4,096). That is about 5,800 tokens for an ordinary page and about 10,200 for the
+worst case. So the least the app allows is 8,192, and 16,384 is the default. The image figures assume Qwen's
+way of counting image tokens and have not been measured. The text passes (structure, keywords, search) divide
+their text to fit any context. Settings shows the context as a slider: its left end is the minimum, the
+suggested size is marked, and it stops at the most this computer has room for with the model in use.
+
+**The models on offer** (`app/download.py`, `CATALOG`): Qwen3.8 27B, Qwen3.5 9B and Qwen3.5 4B, all 4-bit, all
+Apache 2.0. The one offered on first run, and marked "Suits this computer" in Settings, is the largest that
+runs entirely on the card (or within a Mac's memory); failing that the largest that runs mostly on the card;
+on a computer without a card, the smallest. Settings lists all three with how each would run here, and
+downloads any of them. The projector's file name differs between uploaders, so if a file is not under the name
+in the list the app looks it up in the repository's own listing. **None of the three downloads has been run
+against Hugging Face, and the 9B and 4B have never been run with Traslado: their transcription quality, and
+whether they keep to the structured output, is unknown.**
+
+When the model in use probably does not fit (one found on the disk and taken because it was the largest, say),
+the library says so and names the model that would.
+
+## Starting by hand, and the queue (0.32.0)
+
+- **An imported document is not transcribed until it is asked for.** Its pages show as "Not started". The
+  Transcribe button offers all of them ("Transcribe all 60 pages"), with "Only page N" beside it for a trial.
+  Settings > Advanced > "Start transcribing a document as soon as it is imported" brings the old behaviour back.
+- **The queue.** Every request (transcribe these pages, check them again, a keyword list, tagging, a search, the
+  structure, a comparison) is one entry, however many pages it covers. The progress bar of a document opens
+  the queue; when the work is in other documents, a "Queue" button does. Each entry can be done first, done last,
+  or cancelled. Cancelling a transcription leaves its untouched pages as "Not started"; a page that was only
+  waiting for its check keeps its transcription.
+- **The newest request is worked on first.** Asking for something puts it ahead of what was asked before. The
+  page the model is on is finished first, except when a page is asked for again, which gives up the call in
+  progress as before.
+
+## Comparing models on your checked pages (0.32.0)
+
+Settings > "Compare models on your checked pages". Choose a document with checked pages, the models on this
+computer to compare, and how many pages (1 to 10, spread over the document). Each model is loaded in turn and
+transcribes those pages from the scan alone (the first pass only; nothing is saved to the pages). The result is
+a table: characters right (100 minus the character error rate against your checked text), seconds a page, and
+how the model ran (on the card, shared, processor only).
+
+- It needs Traslado to run the model itself, and models that are on this computer.
+- The checked text came from correcting one model's transcription, so that model has an advantage: its mistakes
+  that nobody noticed count as right. A few pages are a rough measure.
+- When the comparison ends (or is cancelled from the queue), the chosen model is loaded again before any other
+  work.
+- Checked with a stand-in for llama-server only: loading real models in turn has not been tried.
+
 ## Following the model
 
 While pages are being transcribed, the progress bar in the toolbar carries a small **Following** control. It is

@@ -170,15 +170,17 @@ class Store:
         with self.lock:
             return next((d["id"] for d in self.docs.values() if d.get("uid") == uid), None)
 
-    def add_page(self, doc_id, image, thumb):
-        """image, thumb: PIL images (RGB). The page starts in the 'waiting' state."""
+    def add_page(self, doc_id, image, thumb, state="waiting", q=None, qat=0.0):
+        """image, thumb: PIL images (RGB). state: "waiting" (in line for the model) or "new" (imported, and left
+        alone until someone asks for it to be transcribed). q, qat: the request it belongs to, and when it was made."""
         with self.lock:
             doc = self.docs[doc_id]
             n = len(doc["pages"]) + 1
             image.save(self.page_path(doc_id, n), "JPEG", quality=90)
             thumb.save(self.page_path(doc_id, n, thumb=True), "JPEG", quality=80)
-            doc["pages"].append({"n": n, "w": image.width, "h": image.height, "state": "waiting", "error": "",
-                                 "checked": False, "rev": 0, "boxes": None, "lines": [], "stats": {}})
+            doc["pages"].append({"n": n, "w": image.width, "h": image.height, "state": state if state in ("waiting", "new") else "waiting",
+                                 "error": "", "checked": False, "rev": 0, "boxes": None, "lines": [], "stats": {},
+                                 **({"q": q, "qat": qat} if q else {})})
             self._save(doc)
             return n
 
@@ -222,9 +224,39 @@ class Store:
                 "cover": {"page": int(cover.get("page") or 1), "custom": bool(cover.get("custom")), "v": int(cover.get("v") or 0)},
                 "paused": bool(doc.get("paused")), "pages": len(pages), "ready": states.count("ready"),
                 "errors": states.count("error"), "active": sum(1 for s in states if s in ACTIVE), "flags": flags,
+                "fresh": states.count("new"),
                 "current": current, "checked": sum(1 for p in pages if p.get("checked")), "eta": eta,
                 "outline": (doc.get("outline") or {}).get("state", "none"),
                 "sections": len((doc.get("outline") or {}).get("sections") or [])}
+
+    def queue(self):
+        """What is in line for the model, as the requests that were made: one entry for "transcribe these pages",
+        however many pages, one for a keyword list, and so on, in the order they will be worked on (the newest
+        first). -> [{doc, name, q, kind, at, left, total, pages, paused}]."""
+        with self.lock:
+            out = []
+            for doc in self.docs.values():
+                made, groups = doc.get("created") or 0, {}
+                for p in doc["pages"]:
+                    if p.get("state") in ACTIVE:
+                        g = groups.setdefault(p.get("q") or "", {"at": 0.0, "pages": [], "kinds": set(), "now": None})
+                        g["at"] = max(g["at"], float(p.get("qat") or 0))
+                        g["pages"].append(p["n"])
+                        g["kinds"].add(p.get("qk") or ("check" if p["state"] == "checking" and p.get("lines") else "transcribe"))
+                for q, g in groups.items():
+                    out.append({"doc": doc["id"], "name": doc["name"], "q": q, "kind": "check" if g["kinds"] == {"check"} else "transcribe",
+                                "at": g["at"], "left": len(g["pages"]), "of": len(doc["pages"]), "first": min(g["pages"]),
+                                "pages": g["pages"][:400], "paused": bool(doc.get("paused")), "made": made})
+                for kind, j in (doc.get("jobs") or {}).items():
+                    if j.get("state") in ("queued", "working"):
+                        out.append({"doc": doc["id"], "name": doc["name"], "q": "job:" + kind, "kind": kind, "at": float(j.get("qat") or 0),
+                                    "left": max(0, int(j.get("total") or 0) - int(j.get("done") or 0)), "of": int(j.get("total") or 0),
+                                    "query": str(j.get("query") or "")[:80], "paused": False, "made": made})
+                if doc["outline"].get("state") in ("queued", "working"):
+                    out.append({"doc": doc["id"], "name": doc["name"], "q": "outline", "kind": "outline", "at": float(doc["outline"].get("qat") or time.time()),
+                                "left": 0, "of": 0, "paused": False, "made": made})
+            out.sort(key=lambda it: (it["paused"], -it["at"], it["made"]))
+            return out
 
     def queue_ahead(self, doc_id):
         """Pages' worth of work in documents that will be read before this one (older, not paused)."""
@@ -246,32 +278,36 @@ class Store:
 
     def next_work(self, auto_outline=True):
         """The next job for the model -> (doc_id, page n, state), with n = 0 and state 'outline' for a structure
-        pass, or None. A structure the user asked for comes first; then pages, oldest document first, a page
-        waiting for its check before one not yet read; then the automatic structure of finished documents."""
+        pass or 'job' for a keyword list, tagging or search; or None.
+
+        What was asked for most recently is done first. Every request (transcribe these pages, check them again,
+        build the keyword list, work out the structure) carries the time it was made; the newest request with work
+        left is the one worked on, a page waiting for its check before one not yet transcribed, then in page order.
+        Pages of a paused document, and pages that were imported but never asked for ("new"), are left alone.
+        Last of all comes the automatic structure of a document whose pages are all done."""
         with self.lock:
             docs = sorted(self.docs.values(), key=lambda d: d.get("created") or 0)
+            best = None                                    # (sort key, answer)
+
+            def offer(at, created, rank, n, answer):
+                nonlocal best
+                key = (-float(at or 0), created or 0, rank, n)
+                if best is None or key < best[0]:
+                    best = (key, answer)
             for doc in docs:
+                made = doc.get("created") or 0
                 if doc["outline"].get("state") == "queued":
-                    return doc["id"], 0, "outline"
-            for doc in docs:                           # a page someone asked to have read again goes first
+                    offer(doc["outline"].get("qat") or time.time(), made, 0, 0, (doc["id"], 0, "outline"))
+                for j in (doc.get("jobs") or {}).values():
+                    if j.get("state") in ("queued", "working"):
+                        offer(j.get("qat") or 0, made, 0, 0, (doc["id"], 0, "job"))
                 if doc.get("paused"):
                     continue
                 for p in doc["pages"]:
-                    if p.get("urgent") and p.get("state") in ("checking", "waiting"):
-                        return doc["id"], p["n"], p["state"]
-            regular = None
-            for doc in docs:
-                if doc.get("paused") or regular is not None:
-                    continue
-                for want in ("checking", "waiting"):
-                    for p in doc["pages"]:
-                        if p.get("state") == want and regular is None:
-                            regular = (doc["id"], p["n"], want)
-            for doc in docs:                           # keyword lists, tagging and searches the user asked for
-                if any(j.get("state") in ("queued", "working") for j in (doc.get("jobs") or {}).values()):
-                    return doc["id"], 0, "job"
-            if regular is not None:
-                return regular
+                    if p.get("state") in ("checking", "waiting"):
+                        offer(p.get("qat") or 0, made, 1 if p["state"] == "checking" else 2, p["n"], (doc["id"], p["n"], p["state"]))
+            if best is not None:
+                return best[1]
             if auto_outline:
                 for doc in docs:
                     if doc.get("paused") or doc["outline"].get("state") != "none":

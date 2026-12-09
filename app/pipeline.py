@@ -13,6 +13,7 @@ import uuid
 
 from . import detect, ingest, keychain, layout, models, outline, schemas, tags, thermal
 from .llama_runtime import ManagedServer, find_llama_server
+from . import hardware
 from . import llm as llm_fit
 from .llm import Client, LLMError
 from .store import new_event
@@ -20,6 +21,25 @@ from .store import new_event
 log = logging.getLogger("traslado.pipeline")
 COOL_MARGIN = 5.0                 # once paused for heat, continue this many degrees below the limit
 BOX_VERSION = 2                   # how line boxes are found; pages boxed by an older way are done again at start
+
+
+def edit_distance(a, b):
+    """The number of single-character changes (insert, delete, replace) that turn a into b."""
+    if len(a) < len(b):
+        a, b = b, a
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def page_reference(page):
+    """A page's text as it stands, in reading order, on one line: what a model's transcription is scored against.
+    Marginal notes are left out (a first transcription of the whole page does not separate them the same way)."""
+    return " ".join(" ".join(str(ln.get("text") or "") for ln in page.get("lines") or [] if ln.get("role") != "margin").split())
 
 
 class NoModel(RuntimeError):
@@ -273,6 +293,7 @@ class Engine:
         self.wake = threading.Event()
         self.busy = threading.Lock()            # held for one step, or for a connection test
         self.client, self.client_sig = None, None
+        self.foreign = False             # a model other than the chosen one is loaded (a comparison is under way)
         self.status = {"state": "idle", "message": "", "doc": None, "page": None, "step": None, "last": None}
         self.thermal_note = ""
         self.in_call = False
@@ -302,7 +323,7 @@ class Engine:
                 if pick is None:
                     raise NoModel("No vision model was found on this computer. Download the default one from the library, or choose one in Settings.")
                 be = dict(be, model_path=pick["path"], mmproj_path=pick["mmproj"])
-            url = self.managed.ensure(be.get("model_path"), be.get("mmproj_path") or "", int(adv.get("ctx") or 16384),
+            url = self.managed.ensure(be.get("model_path"), be.get("mmproj_path") or "", max(hardware.MIN_CTX, int(adv.get("ctx") or 16384)),
                                       adv.get("mtp") or "auto", stop)
             c = Client(url)
         else:
@@ -394,6 +415,14 @@ class Engine:
         """A job on this document was called off: give up its call if one is running."""
         st = self.status
         if st.get("state") == "working" and st.get("step") == "job" and st.get("doc") == doc_id:
+            self.cancel.set()
+        self.wake.set()
+
+    def drop(self, doc_id, pages):
+        """Work on these pages of this document was called off (0: its structure pass): if the model is on one of
+        them now, give that call up."""
+        st = self.status
+        if st.get("state") == "working" and st.get("doc") == doc_id and ((st.get("page") or 0) in pages):
             self.cancel.set()
         self.wake.set()
 
@@ -542,6 +571,10 @@ class Engine:
                     self._cool(doc_id, n or None, state)
                     if self.stop.is_set():
                         break
+                    if self.foreign and not (state == "job" and self._comparing(doc_id)):
+                        # a comparison left another model loaded: the chosen one comes back before anything else is done
+                        self.foreign, self.client = False, None
+                        client = self.get_client()
                     if state == "job":
                         self._job(client, doc_id)
                     elif state == "outline":
@@ -829,6 +862,73 @@ class Engine:
         return ((client.caps.get("n_ctx") if client is not None else None)
                 or (s["advanced"].get("ctx") if s["backend"].get("mode") == "managed" else None) or 8192)
 
+    def _comparing(self, doc_id):
+        doc = self.store.get(doc_id)
+        return bool(doc) and any(k == "compare" and j.get("state") in ("queued", "working") for k, j in (doc.get("jobs") or {}).items()) \
+            and not any(k != "compare" and j.get("state") in ("queued", "working") for k, j in doc["jobs"].items())
+
+    def _compare(self, doc_id, doc, job, update, adv):
+        """One step of "compare models on your checked pages": one page transcribed by one of the models, from the
+        scan alone (the first pass, nothing saved), and scored against the page's text as the person left it.
+
+        The score is the character error rate: the single-character changes needed to turn the model's text into
+        the checked text, per hundred characters of the checked text. Lower is better. The checked text came from
+        correcting some model's transcription, so that model starts with an advantage: its mistakes that nobody
+        noticed count as right."""
+        if job.get("todo") is None:
+            pages = [p["n"] for p in doc["pages"] if p.get("checked") and page_reference(p)]
+            want = max(1, min(10, int(job.get("count") or 3)))
+            if len(pages) > want:                                       # spread over the document
+                pages = [pages[int(round(i * (len(pages) - 1) / (want - 1)))] for i in range(want)] if want > 1 else pages[:1]
+            pages = sorted(set(pages))
+            if not pages:
+                raise LLMError("No page of this document is marked as checked yet. Check a few pages first: they are what the models are measured against.")
+            todo = [[mi, n] for mi in range(len(job["models"])) for n in pages]
+            rows = [{"label": m["label"], "pages": 0, "chars": 0, "errors": 0, "seconds": 0.0, "error": "", "how": ""} for m in job["models"]]
+            update(lambda d, j: j.update(state="working", todo=todo, total=len(todo), done=0, rows=rows, pages=pages))
+            return
+        mi, n = job["todo"][0]
+        m = job["models"][mi]
+        rows = [dict(r) for r in job["rows"]]
+        if not rows[mi]["error"]:
+            try:
+                self._set("working", f"Comparing models: {m['label']}, page {n}", doc_id, n, "job")
+                url = self.managed.ensure(m["path"], m.get("mmproj") or "", max(hardware.MIN_CTX, int(adv.get("ctx") or 16384)),
+                                          adv.get("mtp") or "auto", self.stop)
+                self.foreign = True
+                c = Client(url)
+                c.probe()
+                placed = self.managed.status().get("placed") or {}
+                t0 = time.time()
+                lines, _info = self._read_cut(c, doc, doc_id, n, {"x0": 0, "y0": 0, "x1": 1000, "y1": 1000}, adv, "", 4096)
+                took = time.time() - t0
+                got = " ".join(" ".join(str(ln.get("text") or "") for ln in lines).split())
+                ref = page_reference(doc["pages"][n - 1])
+                rows[mi].update(pages=rows[mi]["pages"] + 1, chars=rows[mi]["chars"] + len(ref), errors=rows[mi]["errors"] + edit_distance(got, ref),
+                                seconds=round(rows[mi]["seconds"] + took, 2),
+                                how={"gpu": "on the graphics card", "shared": "shared with memory", "cpu": "processor only"}.get(placed.get("mode"), ""))
+            except LLMError as e:
+                if str(e) == "stopped" or getattr(e, "retryable", False):
+                    raise
+                rows[mi]["error"] = str(e)[:300]
+            except RuntimeError as e:                                   # the model did not start
+                if str(e) == "stopped":
+                    raise
+                rows[mi]["error"] = str(e)[:300]
+        last = len(job["todo"]) == 1
+
+        def step(d, j):
+            j.update(todo=j["todo"][1:], done=j["done"] + 1, rows=rows)
+            if last:
+                out = []
+                for r in rows:
+                    cer = round(100.0 * r["errors"] / r["chars"], 2) if r["chars"] else None
+                    out.append({"label": r["label"], "pages": r["pages"], "cer": cer, "accuracy": None if cer is None else round(max(0.0, 100.0 - cer), 1),
+                                "seconds": round(r["seconds"] / r["pages"], 1) if r["pages"] else None, "error": r["error"], "how": r["how"]})
+                d["compare"] = {"at": time.time(), "pages": j.get("pages") or [], "rows": out}
+                j.update(state="done", todo=[])
+        update(step)
+
     def _job(self, client, doc_id):
         """One step of the work the user asked for on a document's keywords: one part of the text for the list
         or a search, one group of pages for tagging. The engine comes back for the next step, so pages asked
@@ -855,6 +955,9 @@ class Engine:
             self.status["last"] = {"step": "job", "tokens": int(info.get("out_tokens") or 0), "seconds": round(float(info.get("total_s") or 0), 1),
                                    "write_seconds": round(float(info.get("total_s") or 0), 1), "mode": client.mode, "mtp": None}
         try:
+            if kind == "compare":
+                self._compare(doc_id, doc, job, update, adv)
+                return
             if job.get("todo") is None:                # first step: divide the work
                 if hasattr(client, "measure"):          # how long this text really is for this model
                     client.measure("\n".join(t for _n, t in tags.read_pages(doc)[:6]))
