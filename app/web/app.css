@@ -990,3 +990,8 @@ body.sizing { cursor: col-resize; user-select: none; -webkit-user-select: none; 
 .nomarks .band.flag { border-bottom-color: transparent; }
 .nomarks .band.sel.flag { background: rgba(31,95,209,.15); outline-color: var(--accent); }
 .nomarks .sheet.ov .band.sel.flag { background: transparent; }
+/* The same rule in the Line by line list (0.34.1): the selected row is orange when it is a line to review. */
+.lr.sel.st-flag { background: var(--review-bg); } .lr.sel.st-flag .no { background: var(--review-d); color: #fff; box-shadow: none; }
+.lr.st-flag:focus-within { box-shadow: inset 0 0 0 2px var(--review-d); }
+.nomarks .lr.sel.st-flag { background: var(--accent-bg); } .nomarks .lr.sel.st-flag .no { background: var(--accent); }
+.nomarks .lr.st-flag:focus-within { box-shadow: inset 0 0 0 2px var(--accent); }

@@ -120,6 +120,7 @@ Orange means "to review" everywhere: the buttons, the suggested text, and the li
 - On the scan: the selected line's box is orange when the line is one to review, and blue otherwise.
 - "To review" covers every flagged line: one with a suggestion, and one flagged with nothing suggested (a word
   that could not be made out).
+- The Line by line list follows the same rule: its selected row is orange when the line is one to review (0.34.1).
 - With the status colours switched off, a selected line is blue whatever it is.
 
 ## When the checking pass goes wrong (0.33.0)
