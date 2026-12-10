@@ -778,7 +778,9 @@ class Engine:
             # marginal notes transcribed from a marked area are kept across a new transcription (their area is masked)
             for k, pin in enumerate(ln for ln in p.get("lines") or [] if ln.get("pin")):
                 lines.append(dict(pin, id=len(lines) + 1))
-            p.update(lines=lines, boxes=boxes, boxv=BOX_VERSION, columns=[list(c) for c in cols], state="checking" if lines else "ready", checked=False,
+            # with the document's checking pass turned off, the page is done as it was transcribed
+            check = (d.get("options") or {}).get("check", "on") != "off"
+            p.update(lines=lines, boxes=boxes, boxv=BOX_VERSION, columns=[list(c) for c in cols], state="checking" if lines and check else "ready", checked=False,
                      rev=int(p.get("rev") or 0) + 1, rid=rid)
             p.setdefault("stats", {})["read"] = stat
             d["history"].append(new_event("", "read", page=n, rev=p["rev"], data={"rid": rid, "lines": len(lines), "model": label[:80]}))

@@ -503,7 +503,7 @@ def create_app(settings=None, store=None, engine=None):
     def patch_doc(doc_id):
         body = request.get_json(force=True) or {}
         who = settings.who
-        redo = []
+        redo, unchecked = [], []
 
         def change(d):
             remember = None
@@ -524,11 +524,21 @@ def create_app(settings=None, store=None, engine=None):
                 o["abbrev"] = o.get("abbrev") if o.get("abbrev") in ("expand", "keep") else "expand"
                 o["fold"] = o.get("fold") if o.get("fold") in ("auto", "on", "off") else "auto"
                 o["columns"] = o.get("columns") if o.get("columns") in ("auto", "off") else "auto"
+                o["check"] = o.get("check") if o.get("check") in ("on", "off") else "on"
+                if o["check"] == "off" and before.get("check", "on") != "off":
+                    # the checking pass was just turned off: pages still waiting for theirs are done as they stand
+                    for p in d["pages"]:
+                        if p.get("state") == "checking":
+                            p.update(state="ready", error="")
+                            p.pop("urgent", None)
+                            unchecked.append(p["n"])
                 o["language"], o["hints"] = str(o.get("language") or "")[:60], str(o.get("hints") or "")[:600]
                 changed = {k: o[k] for k in DEFAULT_OPTIONS if o[k] != before.get(k)}
                 if changed:
                     d["history"].append(new_event(who, "options", data={"options": changed}))
                     for p in d["pages"]:               # a page being read with the old settings starts again
+                        if set(changed) == {"check"}:      # (whether pages are checked afterwards changes nothing in how they are transcribed)
+                            break
                         if p.get("state") in ("reading", "checking"):
                             requeue(p)
                             redo.append(p["n"])
@@ -537,6 +547,8 @@ def create_app(settings=None, store=None, engine=None):
         remember = store.mutate(doc_id, change)
         if remember:
             settings.update({"doc_defaults": remember})
+        if unchecked:
+            engine.drop(doc_id, unchecked)
         for n in redo:
             engine.restart(doc_id, n)
         engine.poke()

@@ -30,6 +30,7 @@ from .paths import data_dir
 DEFAULT_OPTIONS = {"kind": "other", "language": "", "hints": "", "never_guess": True,
                    "period": True,         # early modern Spanish hand: period spelling kept, abbreviations handled
                    "abbrev": "expand",     # with period on: "expand" -> q[ue], or "keep" as written
+                   "check": "on",          # "on": each page is checked against its scan after it is transcribed; "off": never by itself
                    "fold": "auto",
                    "columns": "auto"}      # two pages in one picture, or text in columns: "auto" each is transcribed on its own, "off" never         # masking the facing page: "auto" when the model says it is a book, "on" always look, "off" never
 ACTIVE = ("waiting", "reading", "checking")

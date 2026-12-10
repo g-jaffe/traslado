@@ -968,3 +968,25 @@ body.sizing { cursor: col-resize; user-select: none; -webkit-user-select: none; 
 .cmpt th { text-align: left; font-weight: 600; color: var(--ink2); font-size: 12px; padding: 4px 8px; border-bottom: 1px solid var(--line); }
 .cmpt td { padding: 7px 8px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
 .cmpt tr.best td { background: var(--green-bg2); }
+
+/* Lines to review, in one colour language (0.34.0). Orange is "to review" everywhere: the buttons, the suggested
+   text, and now the line itself.
+     in the page text:  a line to review, not selected   orange underline, no shading
+                        the selected line, nothing to review   blue underline and blue shading
+                        the selected line, to review     orange underline and orange shading
+     on the scan:       the selected line's box is orange when the line is one to review, blue otherwise
+   With the status colours switched off (.nomarks), a selected line is blue whatever it is. */
+:root { --review: #F0A91E; --review-d: #D98A0B; --review-bg: #FFE4AE; }
+.flow .w.st-flag { background: none; box-shadow: inset 0 -2px 0 var(--review); }
+.flow .w.sel, .flow[contenteditable] .w.sel { outline: 0; background: var(--accent-bg); box-shadow: inset 0 -2px 0 var(--accent); }
+.flow .w.st-flag.sel, .flow[contenteditable] .w.st-flag.sel { background: var(--review-bg); box-shadow: inset 0 -2px 0 var(--review-d); }
+.flow .w.st-flag:hover:not(.sel) { background: rgba(240,169,30,.14); }
+.nomarks .flow .w.st-flag.sel, .nomarks .flow[contenteditable] .w.st-flag.sel { background: var(--accent-bg); box-shadow: inset 0 -2px 0 var(--accent); }
+.band.flag { border-bottom-color: var(--review); }
+.band.unsure.flag { border-bottom-color: var(--review); }
+.band.flag:hover:not(.sel) { background: rgba(240,169,30,.10); }
+.band.sel.flag { background: rgba(240,169,30,.24); outline-color: var(--review-d); border-bottom-color: transparent; }
+.sheet.ov .band.sel.flag { background: transparent; }
+.nomarks .band.flag { border-bottom-color: transparent; }
+.nomarks .band.sel.flag { background: rgba(31,95,209,.15); outline-color: var(--accent); }
+.nomarks .sheet.ov .band.sel.flag { background: transparent; }

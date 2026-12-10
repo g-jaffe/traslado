@@ -1003,14 +1003,15 @@ async function viewReview(id, pageArg, tabArg) {
     editing = null; lineHist = null; const f = flagsOn(page())[0]; if (f) sel = f.id;
     draw(); reveal("both");
   }
-  async function acceptAll() {
+  async function acceptAll(reject) {
+    /* every suggestion on this page: taken, or (reject) turned down, which keeps what was first transcribed */
     const p = page(), ids = p.lines.filter(l => l.status === "flag" && l.suggest).map(l => l.id);
     if (!ids.length) return;
     const before = snap(p, ids);
-    try { take(await api("POST", `/api/docs/${id}/pages/${n}/lines`, { rid: p.rid || "", changes: ids.map(i => ({ id: i, action: "accept" })) })); } catch (e) { toast(e.message); return; }
+    try { take(await api("POST", `/api/docs/${id}/pages/${n}/lines`, { rid: p.rid || "", changes: ids.map(i => ({ id: i, action: reject === true ? "keep" : "accept" })) })); } catch (e) { toast(e.message); return; }
     record(n, before);
     const rest = flagsOn(page()).length;
-    toast(`Accepted ${plural(ids.length, "suggestion")} on this page.${rest ? ` ${plural(rest, "line")} without a suggestion still to review.` : ""}`, { label: "Undo", run: () => step(-1) });
+    toast(`${reject === true ? "Rejected" : "Accepted"} ${plural(ids.length, "suggestion")} on this page${reject === true ? ": the first transcription stands" : ""}.${rest ? ` ${plural(rest, "line")} without a suggestion still to review.` : ""}`, { label: "Undo", run: () => step(-1) });
     editing = null; lineHist = null; const f = flagsOn(page())[0]; if (f) sel = f.id;
     draw(); reveal("both");
   }
@@ -1024,29 +1025,31 @@ async function viewReview(id, pageArg, tabArg) {
   }
   const about = (kind, count) => { const t = expect(kind, count); return t ? ` · ${t < 50 ? "about " + Math.max(1, Math.round(t)) + " s" : fmtDur(t)}` : ""; };
   const suggOn = q => q.state === "ready" ? q.lines.filter(l => l.status === "flag" && l.suggest) : [];
-  async function acceptMany(pages) {
-    /* every suggestion on these pages, as one step that can be undone */
+  async function acceptMany(pages, reject) {
+    /* every suggestion on these pages, taken or (reject) turned down, as one step that can be undone */
     const group = []; let bad = "";
     for (const k of pages) {
       const q = doc.pages[k - 1], ids = suggOn(q).map(l => l.id);
       if (!ids.length) continue;
       const before = snap(q, ids);
-      try { take(await api("POST", `/api/docs/${id}/pages/${k}/lines`, { rid: q.rid || "", changes: ids.map(i => ({ id: i, action: "accept" })) })); } catch (e) { bad = e.message; continue; }
+      try { take(await api("POST", `/api/docs/${id}/pages/${k}/lines`, { rid: q.rid || "", changes: ids.map(i => ({ id: i, action: reject ? "keep" : "accept" })) })); } catch (e) { bad = e.message; continue; }
       const now = doc.pages[k - 1], after = snap(now, ids);
       group.push({ page: k, rid: now.rid || "", ch: before.map(b => ({ id: b.id, a: b, b: after.find(x => x.id === b.id) })).filter(c => c.b) });
     }
     if (group.length) { undone.push({ group }); redone.length = 0; }
     const total = group.reduce((t, x) => t + x.ch.length, 0);
-    toast(bad ? bad : (total ? `Accepted ${plural(total, "suggestion")} on ${plural(group.length, "page")}.` : "There were no suggestions to accept on these pages."), total ? { label: "Undo", run: () => step(-1) } : undefined);
+    toast(bad ? bad : (total ? `${reject ? "Rejected" : "Accepted"} ${plural(total, "suggestion")} on ${plural(group.length, "page")}${reject ? ": the first transcription stands" : ""}.` : "There were no suggestions on these pages."), total ? { label: "Undo", run: () => step(-1) } : undefined);
     editing = null; lineHist = null; draw();
   }
-  function acceptAsk() {
-    /* from the page list: the selected pages, or with none selected every page of the document (asked first) */
+  function acceptAsk(reject) {
+    /* from the page list: the selected pages, or with none selected every page of the document (asked first).
+       reject: turn the suggestions down instead, which keeps what was first transcribed. */
+    reject = reject === true;
     const pick = [...selPages].sort((x, y) => x - y), pages = (pick.length ? pick : doc.pages.map(q => q.n)).filter(k => suggOn(doc.pages[k - 1]).length);
     const total = pages.reduce((t, k) => t + suggOn(doc.pages[k - 1]).length, 0);
     if (!total) { toast(pick.length ? "No suggestions are waiting on the selected pages." : "No suggestions are waiting in this document."); return; }
-    if (pick.length) { acceptMany(pages); return; }
-    toast(`Accept all ${plural(total, "suggestion")} on ${plural(pages.length, "page")} of this document?`, { label: "Accept them", run: () => acceptMany(pages) });
+    if (pick.length) { acceptMany(pages, reject); return; }
+    toast(`${reject ? "Reject" : "Accept"} all ${plural(total, "suggestion")} on ${plural(pages.length, "page")} of this document?`, { label: reject ? "Reject them" : "Accept them", run: () => acceptMany(pages, reject) });
   }
   async function recheckPages(pages) {
     try { const r = await api("POST", `/api/docs/${id}/recheck`, { pages }); take(r); startGroup("recheck", r.rechecked); sel = null; } catch (e) { toast(e.message); }
@@ -1991,7 +1994,8 @@ async function viewReview(id, pageArg, tabArg) {
           onclick: () => { pw = Math.max(pw, 372); try { localStorage.setItem("traslado.pw", String(pw)); } catch (x) { /* fine */ } draw(); const q = document.getElementById("fquery"); if (q) q.focus(); } }, svg("M7 2.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 0 0 0-9zM10.4 10.4l3.1 3.1", 14), " Search"),
         h("label", { class: "check mini", title: "Colour the pages by their state: to review, transcribed, checked… The open page and the page being transcribed are marked either way." },
           h("input", { type: "checkbox", checked: pageMarks, onchange: e => { pageMarks = e.target.checked; try { localStorage.setItem("traslado.pagemarks", pageMarks ? "1" : "0"); } catch (x) { /* fine */ } draw(); } }), h("span", {}, "Status colours")),
-        h("button", { class: "btn small review", disabled: !sum.flags, title: selPages.size ? "Accept every suggestion on the selected pages" : "Accept every suggestion in the document (asks first)", onclick: acceptAsk }, selPages.size ? "Accept suggestions on selected" : "Accept all suggestions")),
+        h("button", { class: "btn small review", disabled: !sum.flags, title: selPages.size ? "Accept every suggestion on the selected pages" : "Accept every suggestion in the document (asks first)", onclick: () => acceptAsk(false) }, selPages.size ? "Accept suggestions on selected" : "Accept all suggestions"),
+        h("button", { class: "btn small", disabled: !doc.pages.some(q => suggOn(q).length), title: (selPages.size ? "Turn down every suggestion on the selected pages" : "Turn down every suggestion in the document (asks first)") + ": what was first transcribed stands. For when the check has gone wrong.", onclick: () => acceptAsk(true) }, selPages.size ? "Reject suggestions on selected" : "Reject all suggestions")),
       wall || cols >= 3 || filtering() ? h("div", { class: "pfilt" }, filterBar(pv.shown)) : null,
       h("div", { class: "plist" + (wall || cols > 1 ? " grid" : ""), style: wall || cols > 1 ? `grid-template-columns:repeat(${across}, minmax(0, 1fr))` : "", onscroll: markRail, onmouseleave: hidePop, onpointerdown: listDown },
         filtering() && !pv.shown.length ? h("div", { class: "empty", style: "padding:18px" }, "No page matches.") : null,
@@ -2362,6 +2366,11 @@ async function viewReview(id, pageArg, tabArg) {
           h("div", { class: "field" }, h("label", { for: "hints" }, "Names and words to expect"),
             h("textarea", { id: "hints", rows: 3, placeholder: "People, places or terms that appear often", onchange: e => opt("hints", e.target.value) }, o.hints),
             h("div", { class: "hint" }, "Helps with names, which are the hardest words to read.")),
+          h("div", { class: "field" }, h("label", { for: "checkopt" }, "Checking pass"),
+            h("select", { id: "checkopt", onchange: async e => { await opt("check", e.target.value); draw(); } },
+              h("option", { value: "on", selected: (o.check || "on") === "on" }, "Check each page against the scan after transcribing it (default)"),
+              h("option", { value: "off", selected: o.check === "off" }, "Transcribe only: no automatic check")),
+            h("div", { class: "hint" }, "After transcribing a page, the model reads it again against the scan and suggests corrections for you to accept or reject. That doubles the time a page takes. A small model can do this badly, suggesting changes to lines that were right: turn the check off for such a model. Pages can still be checked on request (Check again).")),
           h("div", { class: "field" }, h("label", { for: "colsopt" }, "Two pages or columns in one picture"),
             h("select", { id: "colsopt", onchange: async e => { await opt("columns", e.target.value); draw(); } },
               h("option", { value: "auto", selected: (o.columns || "auto") === "auto" }, "Transcribe each column on its own, left to right"),
@@ -2525,7 +2534,8 @@ async function viewReview(id, pageArg, tabArg) {
           h("button", { class: "btn opt", disabled: !redone.length, "aria-label": "Redo", title: "Redo (Ctrl+Y)", onclick: () => step(1) }, svg("M10 3.5 13.5 7 10 10.5M13 7H6.5a3.5 3.5 0 0 0 0 7H9", 15))),
         h("button", { class: "btn", disabled: !total, title: "Go to the next line waiting for review (N)", onclick: nextFlag }, "Next flag"),
         ready && tab === "text" ? h("button", { class: "btn", title: "Check this page against its scan again, without transcribing it again. Lines you have decided or typed are kept.", onclick: () => recheckPages([n]) }, "Review again", h("span", { class: "eta" }, about("recheck", 1))) : null,
-        ready && tab === "text" ? h("button", { class: "btn", disabled: !sugg, title: "Accept every suggestion on this page. Lines flagged without a suggestion are left for you.", onclick: acceptAll }, sugg ? `Accept all ${sugg} suggestions`.replace("all 1 suggestions", "the 1 suggestion") : "Accept all suggestions") : null,
+        ready && tab === "text" ? h("button", { class: "btn", disabled: !sugg, title: "Accept every suggestion on this page. Lines flagged without a suggestion are left for you.", onclick: () => acceptAll(false) }, sugg ? `Accept all ${sugg} suggestions`.replace("all 1 suggestions", "the 1 suggestion") : "Accept all suggestions") : null,
+        ready && tab === "text" && sugg ? h("button", { class: "btn", title: "Turn down every suggestion on this page: what was first transcribed stands.", onclick: () => acceptAll(true) }, sugg === 1 ? "Reject it" : `Reject all ${sugg}`) : null,
         ready ? (p.checked ? h("button", { class: "btn", onclick: () => setChecked(false) }, "Checked ✓")
           : h("button", { class: "btn go", onclick: () => setChecked(true) }, "Mark page checked")) : null));
     for (const c of Object.keys(keep)) { const e = root.querySelector("." + c); if (e) { e.scrollTop = keep[c][0]; e.scrollLeft = keep[c][1]; } }

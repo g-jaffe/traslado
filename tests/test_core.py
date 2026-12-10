@@ -1378,8 +1378,8 @@ def test_columns():
         assert all(l["right"] <= cols[0][1] + 5 for l in left) and all(l["left"] >= cols[1][0] - 5 for l in right), "each column's lines lie in its own half"
         assert [l["text"] for l in left] == [l["text"] for l in right] and p["boxes"] == "image"
         # switched off for the document: the picture is transcribed in one go
-        cl.patch(f"/api/docs/{doc_id}", headers=H, json={"options": dict(doc["options"], columns="off")})
         before = len(st.bodies)
+        cl.patch(f"/api/docs/{doc_id}", headers=H, json={"options": dict(doc["options"], columns="off")})
         cl.post(f"/api/docs/{doc_id}/pages/1/reread", headers=H)
         doc = wait_for(lambda: (lambda d: d["doc"] if d["summary"]["ready"] == 1 and d["doc"]["pages"][0].get("columns") == [] else None)(get_doc()), "the spread to be transcribed whole")
         assert not any("Transcribe this column only" in json.dumps(b) for b in st.bodies[before:]) and len(doc["pages"][0]["lines"]) == 8
@@ -1830,6 +1830,67 @@ def test_compare_models():
     ok("compare: models are scored against checked pages, nothing is saved, and the chosen model comes back")
 
 
+def test_check_off_and_reject_all():
+    """The checking pass can be turned off for a document: its pages are then done as transcribed, and nothing is
+    sent to the model for a check. Turning it off also drops the checks still waiting. A check that went wrong is
+    undone by rejecting its suggestions, which keeps what was first transcribed."""
+    from app.settings import Settings
+    from app.store import Store
+    srv, st, url = mock_llm.start(delay=0.0)
+    tmp = tempfile.mkdtemp(prefix="traslado-nocheck-")
+    app = create_app(Settings(os.path.join(tmp, "settings.json")), Store(os.path.join(tmp, "docs")), manual=True)
+    app.engine.start()
+    cl, H = app.test_client(), {"X-Traslado-Token": app.token}
+    try:
+        assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
+        files = lambda k: [(io.BytesIO(as_bytes(page_image(), "PNG")), f"p{i}.png") for i in range(1, k + 1)]
+        get = lambda d: cl.get(f"/api/docs/{d}", headers=H).get_json()
+        new = lambda k: get(cl.post("/api/docs", headers=H, data={"files": files(k)}, content_type="multipart/form-data").get_json()["doc"]["id"])["doc"]
+        # as it ships: checked, with suggestions to decide
+        d1 = new(2)
+        assert d1["options"]["check"] == "on"
+        cl.post(f"/api/docs/{d1['id']}/reread", headers=H, json={"pages": [1, 2]})
+        wait_for(lambda: get(d1["id"])["summary"]["ready"] == 2, "two pages to be transcribed and checked", 60)
+        pages = get(d1["id"])["doc"]["pages"]
+        sugg = [(p["n"], l["id"], l["text"]) for p in pages for l in p["lines"] if l.get("status") == "flag" and l.get("suggest")]
+        assert len(sugg) >= 2 and all(p["stats"].get("check") for p in pages), "the stand-in model suggests corrections"
+        # reject every suggestion on a page: the first transcription stands, and nothing is left to decide there
+        n1 = sugg[0][0]
+        mine = [x for x in sugg if x[0] == n1]
+        r = cl.post(f"/api/docs/{d1['id']}/pages/{n1}/lines", headers=H, json={"rid": pages[n1 - 1].get("rid") or "", "changes": [{"id": i, "action": "keep"} for _n, i, _t in mine]})
+        assert r.status_code == 200
+        after = {l["id"]: l for l in get(d1["id"])["doc"]["pages"][n1 - 1]["lines"]}
+        assert all(after[i]["text"] == t and after[i].get("status") != "flag" for _n, i, t in mine), "kept as first transcribed"
+        # checking turned off: remembered for new documents, and their pages are done as transcribed
+        r = cl.patch(f"/api/docs/{d1['id']}", headers=H, json={"options": {"check": "off"}}).get_json()
+        assert r["doc"]["options"]["check"] == "off" and [p["state"] for p in r["doc"]["pages"]] == ["ready", "ready"], "nothing is transcribed again for it"
+        d2 = new(3)
+        assert d2["options"]["check"] == "off", "the choice is the starting point for the next document"
+        cl.post(f"/api/docs/{d2['id']}/reread", headers=H, json={"pages": [1, 2, 3]})
+        wait_for(lambda: get(d2["id"])["summary"]["ready"] == 3, "three pages to be transcribed without a check", 60)
+        p2 = get(d2["id"])["doc"]["pages"]
+        assert all(p["lines"] and not p["stats"].get("check") for p in p2) and not any(l.get("suggest") for p in p2 for l in p["lines"]), "no check ran"
+        assert len([1 for p in p2 if p["stats"].get("read")]) == 3
+        # a check can still be asked for by hand
+        cl.post(f"/api/docs/{d2['id']}/recheck", headers=H, json={"pages": [2]})
+        wait_for(lambda: get(d2["id"])["doc"]["pages"][1]["stats"].get("check") and get(d2["id"])["doc"]["pages"][1]["state"] == "ready", "page 2 to be checked on request", 60)
+        # turning it off while pages wait for their check drops those checks
+        cl.patch(f"/api/docs/{d2['id']}", headers=H, json={"options": {"check": "on"}})
+        st.delay = 1.5
+        d3 = new(3)
+        cl.post(f"/api/docs/{d3['id']}/reread", headers=H, json={"pages": [1, 2, 3]})
+        wait_for(lambda: any(p["state"] == "checking" for p in get(d3["id"])["doc"]["pages"]), "a page to be waiting for its check", 60)
+        r = cl.patch(f"/api/docs/{d3['id']}", headers=H, json={"options": {"check": "off"}}).get_json()
+        assert not any(p["state"] == "checking" for p in r["doc"]["pages"]), [p["state"] for p in r["doc"]["pages"]]
+        st.delay = 0.0
+        wait_for(lambda: get(d3["id"])["summary"]["ready"] == 3, "the rest to be transcribed", 60)
+        assert not any(p["state"] == "checking" for p in get(d3["id"])["doc"]["pages"])
+    finally:
+        app.engine.shutdown()
+        srv.shutdown()
+    ok("checking pass: can be turned off for a document; a check gone wrong is undone by rejecting its suggestions")
+
+
 if __name__ == "__main__":
     # Checks that cannot run on Windows as written. The code they cover is the same on every system and is
     # checked by the Mac builds; what is NOT checked on Windows is starting and stopping the real llama-server there.
@@ -1838,7 +1899,7 @@ if __name__ == "__main__":
     skipped = []
     for fn in (test_squeezer, test_client_modes, test_free_mode_parse, test_line_logic, test_line_boxes, test_reflow_rules,
                test_structure_in_parts, test_temperature_limit, test_no_model_yet, test_runaway_recovery, test_app_flow,
-               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models):
+               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all):
         if os.name == "nt" and fn in POSIX_ONLY:
             # said out loud, never silently: this check is not run on Windows, and the reason
             skipped.append(fn.__name__)

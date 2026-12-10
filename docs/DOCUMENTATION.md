@@ -110,6 +110,34 @@ without Inno Setup it makes a .zip of the program folder.
   `%USERPROFILE%\.local\share\Traslado` (running from source before 0.26.0) goes on using that folder.
 - The window needs Microsoft's WebView2, which Windows 11 and current Windows 10 already have.
 
+## The colour of a line to review (0.34.0)
+
+Orange means "to review" everywhere: the buttons, the suggested text, and the line itself.
+
+- In Page text: a line to review that is not selected has an orange underline and no shading. The selected line
+  is blue (underline and shading) when there is nothing to review on it, and orange (underline and shading) when
+  there is. So a selected line that still needs a decision looks like nothing else.
+- On the scan: the selected line's box is orange when the line is one to review, and blue otherwise.
+- "To review" covers every flagged line: one with a suggestion, and one flagged with nothing suggested (a word
+  that could not be made out).
+- With the status colours switched off, a selected line is blue whatever it is.
+
+## When the checking pass goes wrong (0.33.0)
+
+After a page is transcribed, the model reads it again against the scan and suggests corrections. A small model
+can do this badly: the Qwen3.5 4B has been seen to suggest deleting most of the words on most lines. Two things
+for that:
+
+- **Reject all suggestions.** Beside "Accept all suggestions" above the page list: on the selected pages, or with
+  none selected on the whole document (it asks first). Under a page, in Page text: "Reject all N". Rejecting keeps
+  what was first transcribed. Both are one step for Ctrl+Z.
+- **The checking pass can be turned off** for a document: Transcription settings > Whole document > Checking pass
+  > "Transcribe only: no automatic check". Pages are then done as transcribed, in about half the time. Turning it
+  off also drops the checks still waiting, without transcribing anything again. The choice is the starting point
+  for the next document, like the other document settings. A page can still be checked on request (Check again).
+
+Nothing yet stops a bad check by itself: a check that disagrees with most of a page is shown like any other.
+
 ## Fitting a model to the computer (0.32.0)
 
 Until 0.32.0 the app always told llama.cpp to put the whole model on the graphics card, and it used the largest
