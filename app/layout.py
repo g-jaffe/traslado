@@ -17,15 +17,21 @@ from PIL import Image, ImageChops, ImageFilter
 H = 1000                      # the page is measured at 1000 rows, so a row index is already "per mille of height"
 
 
+def _values(img):
+    """The pixel values of a one-channel picture, in order. (Image.getdata is to go in Pillow 14; for a greyscale
+    picture its bytes are the same values.)"""
+    return list(img.tobytes()) if img.mode == "L" else [img.getpixel((x, y)) for y in range(img.height) for x in range(img.width)]
+
+
 def _profile(mask, box=None):
     """Mean ink (0..255) per row of the mask (or of a region of it)."""
     region = mask.crop(box) if box else mask
-    return list(region.resize((1, region.height), Image.BOX).getdata())
+    return _values(region.resize((1, region.height), Image.BOX))
 
 
 def _columns(mask, top, bottom):
     region = mask.crop((0, top, mask.width, bottom))
-    return list(region.resize((region.width, 1), Image.BOX).getdata())
+    return _values(region.resize((region.width, 1), Image.BOX))
 
 
 def _smooth(vals, k):

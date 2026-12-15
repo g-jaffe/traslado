@@ -77,7 +77,7 @@ def masked(path, masks):
         return img
     from PIL import ImageDraw
     small = img.resize((32, 32), Image.BILINEAR).convert("L")
-    level = sorted(small.getdata())[int(32 * 32 * 0.7)]
+    level = sorted(small.tobytes())[int(32 * 32 * 0.7)]          # greyscale: its bytes are its pixel values
     paper = img.resize((1, 1), Image.BILINEAR).getpixel((0, 0))
     scale = level / max(1.0, 0.299 * paper[0] + 0.587 * paper[1] + 0.114 * paper[2])
     fill = tuple(max(0, min(255, int(c * scale))) for c in paper)

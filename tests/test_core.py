@@ -889,7 +889,7 @@ def test_fold_masks():
     covered = ingest.masked(path, layout.fold_mask(path))
     w, h = covered.size
     strip = covered.crop((int(w * 0.93), int(h * 0.2), int(w * 0.99), int(h * 0.8))).convert("L")
-    assert max(strip.getdata()) - min(strip.getdata()) < 40, "nothing of the facing page is left to read"
+    assert strip.getextrema()[1] - strip.getextrema()[0] < 40, "nothing of the facing page is left to read"
 
     srv, st, url = mock_llm.start()
     app = create_app()
@@ -1610,15 +1610,16 @@ def test_fitting_and_models():
     # a laptop: the graphics built into the processor report the ordinary memory as theirs (Vulkan). The card with its
     # own memory is the one to use, whatever its size; on Windows the integrated one was taken and its size shown.
     lap = "  Vulkan0: Intel(R) UHD Graphics (16263 MiB, 15800 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 4060 Laptop GPU (8188 MiB, 7300 MiB free)\n"
-    real_dev = hw.devices
+    real_dev, real_mac = hw.devices, hw.IS_MAC
     try:
+        hw.IS_MAC = False                     # a Windows laptop, on whatever system the check runs (on a Mac, memory is shared)
         hw.devices = lambda exe, fresh=False: hw.parse_devices(lap)
         m = hw.machine("x")
         assert m["kind"] == "gpu" and m["gpu_name"].startswith("NVIDIA") and m["gpu_id"] == "Vulkan1" and hw.gib(m["gpu"]) == "8.0 GB", m
         hw.devices = lambda exe, fresh=False: hw.parse_devices("  Vulkan0: AMD Radeon(TM) Graphics (12000 MiB, 11000 MiB free)\n")
         assert hw.machine("x")["kind"] == "cpu", "integrated graphics alone: planned as the processor"
     finally:
-        hw.devices = real_dev
+        hw.devices, hw.IS_MAC = real_dev, real_mac
     # the header of a model file: read without the weights, long lists stepped over
     def s8(t): b = t.encode(); return struct.pack("<Q", len(b)) + b
     kv = [("general.architecture", 8, s8("qwen")), ("tokenizer.tokens", 9, struct.pack("<IQ", 8, 3) + s8("a") + s8("bc") + s8("d")),
