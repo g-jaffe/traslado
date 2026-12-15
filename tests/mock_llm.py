@@ -74,7 +74,16 @@ def answer(body, st):
     props = schema.get("properties") or {}
     top_key = next(iter(props), None)
     item_keys = list(((props.get(top_key) or {}).get("items") or {}).get("properties") or {})
-    if "Build a list of keywords and entities" in prompt:
+    weak_at = getattr(st, "weak", False)           # st.weak: the stand-in does poorly at the model test's extra tasks (True, or a set of them)
+    weak = weak_at is True
+    if "Ágreda" in prompt and "Build a list of keywords and entities" in prompt:
+        found = [] if weak or "keywords" in (weak_at or ()) else [("María de Jesús de Ágreda", "person"), ("Felipe IV", "person"), ("Ágreda", "place"), ("Cataluña", "place")]
+        data = {top_key: [dict(zip(item_keys, f)) for f in found]}
+    elif "a vision or mystical experience" in prompt:
+        data = {top_key: [dict(zip(item_keys, [1 if weak or "ask" in (weak_at or ()) else 2, "the vision of the Virgin"]))]}
+    elif "Check a transcription" in prompt and "the new mill" in prompt:
+        data = {top_key: [] if weak else [dict(zip(item_keys, [1, "word", "Meet me at the old mill at 7"]))]}
+    elif "Build a list of keywords and entities" in prompt:
         # every capitalised word of the part that is not on the list yet is a "person"; "beans" is a keyword
         st.vocab_calls.append(prompt)
         known = prompt.split("ALREADY ON THE LIST", 1)[1].split("THE TEXT", 1)[0] if "ALREADY ON THE LIST" in prompt else ""

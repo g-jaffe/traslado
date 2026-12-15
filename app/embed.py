@@ -143,11 +143,6 @@ class Embedder:
     def base(self):
         """-> (address, what it is) or raises Unavailable saying what to do."""
         s = self.settings.get()
-        own = ((s.get("embed") or {}).get("url") or "").strip()
-        if own:
-            if self._probe(own):
-                return own, "the embedding server in Settings"
-            raise Unavailable(f"The embedding server in Settings ({own}) does not answer. Check the address and that it was started with --embedding.")
         be = s.get("backend") or {}
         if be.get("mode") in ("remote", "local") and be.get("url") and self._probe(be["url"]):
             return be["url"], "the model server"
@@ -170,7 +165,7 @@ class Embedder:
 
     def name(self):
         s = self.settings.get()
-        return ((s.get("embed") or {}).get("url") or "") + "|" + ((s.get("backend") or {}).get("url") or "") + "|" + os.path.basename(self.model_path())
+        return "|" + ((s.get("backend") or {}).get("url") or "") + "|" + os.path.basename(self.model_path())
 
     def close(self):
         with self.lock:

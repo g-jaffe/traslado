@@ -2035,7 +2035,7 @@ def test_regularise():
         assert r["lines"] and all(ln.get("top") is None for ln in r["lines"]) and r["boxes"] is None
         assert cl.post(f"/api/docs/{d['id']}/pages/3/turn", headers=H, json={"deg": 45}).status_code == 400
         # the model's look over the document: a page the detector was unsure of is turned round as the model saw it
-        app.store.mutate(d["id"], lambda doc: doc["pages"][2].update(reg=dict(doc["pages"][2]["reg"], sure=False, by="auto", turn=0)))
+        app.store.mutate(d["id"], lambda doc: doc["pages"][2].update(reg=dict(doc["pages"][2]["reg"], sure=False, doubt=True, by="auto", turn=0)))
         st.way = "upside_down"
         assert cl.post(f"/api/docs/{d['id']}/jobs", headers=H, json={"kind": "survey", "count": 3}).status_code == 200
         wait_for(lambda: (get(d["id"])["doc"].get("survey") or {}).get("summary"), "the look over the document", 60)
@@ -2049,6 +2049,59 @@ def test_regularise():
     ok("pages: turned upright before transcribing, by hand too (masks follow); picture pages get no fold mask; the model's look settles doubts")
 
 
+def test_model_tasks():
+    """The model test grades each task. A task the model did poorly at is turned off for that model; the person can
+    turn it on again, and that choice stands through later tests of the same model. A task that is off is refused
+    with a message saying where to turn it on. A proxy that refuses the model's JSON gets one more try without its
+    response format."""
+    from app.settings import Settings
+    from app.store import Store
+    from app import llm
+    srv, st, url = mock_llm.start(delay=0.0)
+    tmp = tempfile.mkdtemp(prefix="traslado-tasks-")
+    sets = Settings(os.path.join(tmp, "settings.json"))
+    app = create_app(sets, Store(os.path.join(tmp, "docs")), manual=True)
+    cl, H = app.test_client(), {"X-Traslado-Token": app.token}
+    try:
+        r = cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1", "more": True}).get_json()
+        assert r["ok"] and [x["key"] for x in r["steps"]] == ["read", "revise", "ask", "keywords"], r
+        assert all(x["grade"] == "good" for x in r["steps"]), [(x["key"], x["grade"], x.get("got")) for x in r["steps"]]
+        assert r["steps"][0]["image"].startswith("data:image/jpeg;base64,") and "new mill" in r["steps"][1]["sent"]
+        assert all(t["on"] for t in r["state"]["tasks"].values())
+        st.weak = True
+        r = cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1", "more": True}).get_json()
+        assert r["ok"] and {x["key"]: x["grade"] for x in r["steps"]} == {"read": "good", "revise": "poor", "ask": "poor", "keywords": "poor"}
+        tasks = r["state"]["tasks"]
+        assert not any(t["on"] for t in tasks.values()) and "did poorly at" in r["message"]
+        d = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(as_bytes(page_image(), "PNG")), "p1.png")]}, content_type="multipart/form-data").get_json()["doc"]
+        j = cl.post(f"/api/docs/{d['id']}/jobs", headers=H, json={"kind": "search", "query": "frost"})
+        assert j.status_code == 400 and "turned off for this model" in j.get_json()["error"]
+        assert not app.engine.task_on("revise")
+        # turned on by hand: kept through another test of the same model
+        cl.post("/api/model/tasks", headers=H, json={"task": "ask", "on": True})
+        r = cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1", "more": True}).get_json()
+        assert r["state"]["tasks"]["ask"]["on"] and r["state"]["tasks"]["ask"]["by"] == "you" and not r["state"]["tasks"]["keywords"]["on"]
+        j = cl.post(f"/api/docs/{d['id']}/jobs", headers=H, json={"kind": "search", "query": "frost"})
+        assert "turned off for this model" not in (j.get_json() or {}).get("error", ""), j.get_json()
+        saved = json.load(open(os.path.join(tmp, "settings.json")))["model_tasks"]
+        assert list(saved.values())[0]["by"]["ask"] == "you"
+    finally:
+        srv.shutdown()
+    # a proxy that checks the JSON itself and refuses it: once more without response_format, checked here
+    c = llm.Client("http://x", caps={"kind": "openai-compatible", "json_schema": True, "grammar": False})
+    sent = []
+
+    def fake(messages, extra=None, max_tokens=1024, stop=None, guard=True, on_text=None):
+        sent.append("response_format" in (extra or {}))
+        if sent[-1]:
+            return {"text": "", "error": "HTTP 400: litellm.BadRequestError: Model did not output valid JSON.", "finish": None, "runaway": ""}
+        return {"text": '```json\n{"lines":["ok"]}\n```', "error": None, "finish": "stop", "runaway": ""}
+    c.chat = fake
+    data, info = c.structured("read", {"type": "object", "properties": {"lines": {"type": "array", "items": {"type": "string"}}}}, "x")
+    assert data == {"lines": ["ok"]} and sent == [True, False] and info["mode"] == "free"
+    ok("model test: tasks graded, poor ones off for that model, a choice by hand kept; a refused JSON answer tried again")
+
+
 if __name__ == "__main__":
     # Checks that cannot run on Windows as written. The code they cover is the same on every system and is
     # checked by the Mac builds; what is NOT checked on Windows is starting and stopping the real llama-server there.
@@ -2057,7 +2110,7 @@ if __name__ == "__main__":
     skipped = []
     for fn in (test_squeezer, test_client_modes, test_free_mode_parse, test_line_logic, test_line_boxes, test_reflow_rules,
                test_structure_in_parts, test_temperature_limit, test_no_model_yet, test_runaway_recovery, test_app_flow,
-               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all, test_delete_models_and_uninstall, test_regularise):
+               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all, test_delete_models_and_uninstall, test_regularise, test_model_tasks):
         if os.name == "nt" and fn in POSIX_ONLY:
             # said out loud, never silently: this check is not run on Windows, and the reason
             skipped.append(fn.__name__)

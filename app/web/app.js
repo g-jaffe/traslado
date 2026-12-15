@@ -77,7 +77,8 @@ const coverUrl = d => `/api/docs/${d.id}/cover?t=${encodeURIComponent(T)}&v=${(d
    so the window fetches the turned picture instead of showing the one it already has. */
 const IMGV = {};
 const img = (id, n, thumb) => `/api/docs/${id}/pages/${n}/image?t=${encodeURIComponent(T)}${thumb ? "&thumb=1" : ""}${IMGV[id + ":" + n] ? "&v=" + IMGV[id + ":" + n] : ""}`;
-function noteTurns(doc) { for (const p of doc.pages || []) if (p.reg && p.reg.turn) IMGV[doc.id + ":" + p.n] = `${p.reg.turn}${p.reg.by === "you" ? "u" : ""}${p.w}`; }
+// a page's picture is fetched again whenever it was turned (its counter "img" goes up with every turn)
+function noteTurns(doc) { for (const p of doc.pages || []) if (p.img) IMGV[doc.id + ":" + p.n] = String(p.img); }
 const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + "s")}`;
 
 let toastTimer = null;
@@ -217,7 +218,7 @@ function engineChip(engine) {
     connecting: (engine && engine.message) || "Starting the model.", working: (engine && engine.message) || "The model is working." }[st]
     || (kind === "off" ? "The model is not loaded. It starts by itself when there is something to transcribe." : "The model is ready.");
   const name = be.model_label || be.model || "";
-  return h("a", { class: "echip " + kind, href: "#/settings", title: `${name ? name + ": " : ""}${say}\nClick for the model settings.`, "aria-label": `Model: ${word}. Open the model settings` },
+  return h("a", { class: "echip " + kind, href: "#/settings", title: `${name ? name + ": " : ""}${say}\nClick for the settings: the model, and everything else.`, "aria-label": `Model: ${word}. Open the settings` },
     h("span", { class: "ei", "aria-hidden": "true" }, kind === "busy" || kind === "cool" ? [h("i", {}), h("i", {}), h("i", {})] : null),
     h("span", { class: "el" }, h("b", {}, "Model"), h("span", { class: "es" }, word)),
     h("span", { class: "eg", "aria-hidden": "true" }, svg("M8 5.6a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8zM8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1", 13)));
@@ -350,17 +351,65 @@ async function viewSettings() {
     try { r = await api("POST", "/api/backend/test", body); } catch (e) { r = { ok: false, message: e.message }; }
     st.using = "";
     if (r.state) S.app = r.state;
-    if (r.ok) { st.result = r; st.mode = body.mode; st.modelPath = body.model_path || ""; st.mmproj = body.mmproj_path || ""; st.modelLabel = body.model_label || ""; }
+    if (r.ok) { st.result = r; st.mode = body.mode; st.modelPath = body.model_path || ""; st.mmproj = body.mmproj_path || ""; st.modelLabel = body.model_label || ""; st.stepAt = "";
+      if (r.steps && r.steps.some(x => x.grade === "poor")) st.browse = false; }
     else st.rowSay[key] = r.message || "It did not work.";
-    await readCat(); draw();
+    await readCat(); drawCard();
   }
   async function testNow() {
     const be = S.app.backend || {};
     if (!be.mode) return;
-    st.testing = true; draw();
-    const body = { mode: be.mode, url: be.url, model: be.model, model_path: be.model_path, mmproj_path: be.mmproj_path, model_label: be.model_label };
-    try { const r = await api("POST", "/api/backend/test", body); st.result = r; if (r.state) S.app = r.state; } catch (e) { st.result = { ok: false, message: e.message }; }
-    st.testing = false; await readCat(); draw();
+    st.testing = true; drawCard();
+    const body = { mode: be.mode, url: be.url, model: be.model, model_path: be.model_path, mmproj_path: be.mmproj_path, model_label: be.model_label, more: !!st.more };
+    try { const r = await api("POST", "/api/backend/test", body); st.result = r; st.stepAt = ""; if (r.state) S.app = r.state; } catch (e) { st.result = { ok: false, message: e.message }; }
+    st.testing = false; await readCat(); drawCard();
+  }
+  function drawCard() {
+    /* only the model card changes: the rest of the page stays as it is (open sections, typing, where it is scrolled) */
+    if (!alive()) return;
+    const old = root.querySelector(".mcard");
+    if (old) old.replaceWith(modelCard()); else draw();
+  }
+  const GRADE = { good: ["ok", "Good"], fair: ["warn", "Fair"], poor: ["bad", "Poor"] };
+  function gradeIcon(g) {
+    const k = (GRADE[g] || ["none"])[0];
+    return h("span", { class: "gicon " + k, "aria-hidden": "true" }, k === "ok" ? svg(ICON.ok, 14) : k === "bad" ? svg(ICON.bad, 14) : k === "warn" ? "!" : "–");
+  }
+  async function setTask(task, on) {
+    try { const r = await api("POST", "/api/model/tasks", { task, on }); S.app = r.state; } catch (e) { toast(e.message); }
+    drawCard();
+  }
+  function taskList() {
+    /* what the model in use is trusted with: graded by its test; a task it did poorly at is off until turned on */
+    const ts = S.app.tasks || {}, rd = st.result && st.result.steps ? st.result.steps.find(x => x.key === "read") : null;
+    const rows = [["read", { label: "Transcribe", grade: rd ? rd.grade : null, on: true, fixed: true }]].concat(["revise", "ask", "keywords"].filter(k => ts[k]).map(k => [k, ts[k]]));
+    return h("div", { class: "tasks" }, h("div", { class: "caps" }, "What this model is used for"),
+      rows.map(([k, t]) => h("div", { class: "taskrow" + (t.on ? "" : " off") },
+        gradeIcon(t.grade),
+        h("div", { class: "grow" }, h("b", {}, t.label),
+          h("div", { class: "hint" }, !t.grade ? (t.fixed ? "Tested when you press Test." : k === "revise" ? "Not tested yet." : "Not tested yet: tick “Also test asking and keywords” and press Test.")
+            : `${GRADE[t.grade][1]} in the test.` + (t.fixed ? "" : !t.on ? (t.by === "you" ? " Turned off by you." : " Turned off: it did poorly at this.")
+              : t.grade === "poor" ? " On, as you chose." : t.by === "you" ? " On, as you chose." : ""))),
+        t.fixed ? null : h("label", { class: "switch", title: t.on ? "Turn this off for this model" : "Turn this on for this model" },
+          h("input", { type: "checkbox", checked: !!t.on, onchange: e => setTask(k, e.target.checked) }),
+          h("span", {}, t.on ? "On" : (t.grade === "poor" ? "Off · turn on anyway" : "Off"))))));
+  }
+  function testView(steps) {
+    /* the test's tasks, each with what was sent and what came back */
+    const at = steps.find(x => x.key === st.stepAt) || steps[0];
+    return h("div", { class: "tview" },
+      h("div", { class: "ttabs", role: "tablist" }, steps.map(x => h("button", { role: "tab", "aria-selected": String(x === at), class: x === at ? "on" : "",
+        onclick: () => { st.stepAt = x.key; drawCard(); } }, gradeIcon(x.grade), x.label, x.seconds != null ? h("small", {}, `${x.seconds}s`) : null))),
+      h("div", { class: "tbody" },
+        h("div", { class: "tcol" }, h("div", { class: "caps" }, "Sent"),
+          at.image ? h("img", { src: at.image, alt: "The sample page sent to the model" }) : null,
+          h("pre", {}, at.sent || "")),
+        h("div", { class: "tcol" }, h("div", { class: "caps" }, "Answer"),
+          at.error ? h("div", { class: "result bad" }, at.error) : h("pre", { class: "got" }, at.got || ""),
+          at.want ? h("div", { class: "hint" }, "Expected: ", h("b", {}, at.want)) : null,
+          at.say ? h("div", { class: "tsay " + (GRADE[at.grade] || ["none"])[0] }, at.say) : null,
+          h("div", { class: "hint" }, [at.tokens != null ? `${at.tokens} tokens` : null, at.seconds != null ? `${at.seconds} s` : null, at.mode ? `${at.mode} output` : null].filter(Boolean).join(" · ")),
+          at.raw ? h("details", {}, h("summary", {}, "The model's JSON"), h("pre", {}, at.raw)) : null)));
   }
   async function deleteModel(m) {
     if (st.confirmDel !== m.path) { st.confirmDel = m.path; draw(); return; }
@@ -400,10 +449,13 @@ async function viewSettings() {
           h("div", { class: "mtitle" }, name ? h("b", {}, name) : h("b", { class: "soft" }, "No model chosen yet"),
             name && st.result ? h("span", { class: "tagx " + (st.result.ok ? "ok" : "bad") }, st.result.ok ? "Reads page images" : "Last test failed") : null),
           name ? h("div", { class: "hint" }, where(be)) : h("div", { class: "hint" }, "Choose one below: one already on this computer, one to download, or a model server.")),
-        name ? h("button", { class: "btn small", disabled: st.testing, title: "Send one sample image to the model to make sure it still reads it", onclick: testNow }, st.testing ? "Testing…" : "Test again") : null,
+        name ? h("label", { class: "check small", title: "Two more short tasks, without an image" }, h("input", { type: "checkbox", checked: !!st.more, onchange: e => { st.more = e.target.checked; } }), h("span", {}, "Also test asking and keywords")) : null,
+        name ? h("button", { class: "btn small", disabled: st.testing, title: "Give the model a few small tasks: transcribe a sample, revise a draft (and, ticked, ask and keywords)", onclick: testNow }, st.testing ? "Testing…" : "Test") : null,
         h("button", { class: "btn" + (open ? " on" : " primary"), "aria-expanded": String(open), onclick: () => { st.browse = !open; draw(); } }, open ? "Close the list" : "Change model")),
       st.testing ? h("div", { class: "row hint", style: "gap:8px" }, h("span", { class: "spinner" }), managed ? "Starting the model and reading a sample. A large model takes a minute or two." : "Sending a sample image…") : null,
       st.result && !st.testing ? h("div", { class: "result " + (st.result.ok ? "ok" : "bad") }, svg(st.result.ok ? ICON.ok : ICON.bad, 18), h("div", {}, st.result.message, st.result.ok ? facts(st.result.caps) : null)) : null,
+      st.result && st.result.steps && st.result.steps.length && !st.testing ? testView(st.result.steps) : null,
+      name && st.result && st.result.ok ? taskList() : null,
       managed && said ? h("div", { class: "fit " + (now && !now.fits ? "no" : now ? now.mode : "") }, now && now.fits ? h("b", {}, (MODE_WORD[now.mode] || "") + ". ") : null, said) : null,
       cat ? h("div", { class: "hint" }, hwLine()) : null,
       S.app.engine && S.app.engine.speed ? h("div", { class: "hint" }, `Measured with ${S.app.engine.speed.model}: ${S.app.engine.speed.sec_per_page} s a page, over ${plural(S.app.engine.speed.pages, "page")}.`) : null,
@@ -416,7 +468,7 @@ async function viewSettings() {
       open ? browser() : null);
   }
   function browser() {
-    const tabs = [["disk", "On this computer"], ["get", "Download"], ["servers", "Model servers"], ["compare", "Compare"]];
+    const tabs = [["disk", "On this computer"], ["get", "Download"], ["servers", "Remote hosts"], ["compare", "Compare"]];
     const tab = st.tab || "disk";
     return h("div", { class: "mbrowse" },
       h("div", { class: "seg mtabs", role: "tablist" }, tabs.map(([k, w]) => h("button", { role: "tab", "aria-selected": String(tab === k), class: tab === k ? "on" : "", onclick: () => { st.tab = k; draw(); } }, w))),
@@ -593,7 +645,7 @@ async function viewSettings() {
       adv[key] > 0 ? [h("label", { class: "sr", for: key }, label + " in degrees Celsius"),
         h("input", { id: key, type: "number", min: 40, max: 110, step: 1, value: adv[key], style: "width:84px", onchange: e => saveAdv({ [key]: +e.target.value || start }, true) }),
         h("span", { class: "hint" }, "°C")] : null);
-    return h("div", { class: "card" },
+    return h("div", { class: "card tcard" },
       h("div", {}, h("b", { style: "font-size:15px" }, "Temperature limit"), h("div", { class: "hint", style: "font-size:13px;margin-top:2px" }, now)),
       limit("temp_limit_gpu", "Pause the model when the GPU reaches", 80),
       limit("temp_limit_cpu", "Pause the model when the CPU reaches", 90),
@@ -611,17 +663,13 @@ async function viewSettings() {
     const open = root.querySelector("details.adv") ? root.querySelector("details.adv").open : false;
     const keepY = root.querySelector(".setup") ? root.querySelector(".setup").scrollTop : 0;
     mount(
-      h("div", { class: "toolbar" }, h("a", { class: "back", href: S.cameFrom || "#/library" }, svg(ICON.back), S.cameFrom ? "Back to the document" : "Library"), h("div", { class: "title" }, h("h1", {}, "Settings")),
-        S.cameFrom ? h("a", { class: "btn", href: S.cameFrom }, "Close settings") : null),
+      h("div", { class: "toolbar" }, h("a", { class: "back", href: S.cameFrom || "#/library" }, svg(ICON.back), S.cameFrom ? "Back to the document" : "Library"), h("div", { class: "title" }, h("h1", {}, "Settings"))),
       h("div", { class: "setup" }, h("div", { class: "inner" },
         h("div", {}, h("h1", {}, "Settings")),
         h("div", { class: "card" },
           h("div", { class: "field" }, h("label", { for: "who" }, "Your name"),
             h("input", { id: "who", type: "text", value: S.app.user_name_set ? S.app.user_name : "", placeholder: S.app.user_name, maxlength: 60, onchange: e => saveName(e.target.value) }),
-            h("div", { class: "hint" }, "Written next to every change you make, so that people who share a document can see who did what.")),
-          h("div", { class: "field" }, h("label", { for: "embedurl" }, "Search: embedding server (optional)"),
-            h("input", { id: "embedurl", type: "text", value: S.app.embed_url || "", placeholder: "http://127.0.0.1:8081/v1", onchange: async e => { try { S.app = await api("POST", "/api/settings", { embed_url: e.target.value }); } catch (x) { toast(x.message); } } }),
-            h("div", { class: "hint" }, "Search by meaning uses an embedding model. Leave this empty to let Traslado use the model server if it offers one, or run a small multilingual one itself (it offers to download it on the first search). Fill it in to use your own: any server with /v1/embeddings, for example llama-server started with --embedding --pooling last."))),
+            h("div", { class: "hint" }, "Written next to every change you make, so that people who share a document can see who did what."))),
         updatesCard(),
         modelCard(),
         tempCard(),
@@ -656,7 +704,8 @@ async function viewSettings() {
   cmpDocs().then(() => { if (alive()) draw(); });
   readTemps().then(draw);
   const timer = setInterval(async () => { const typing = document.activeElement && ["INPUT", "SELECT"].includes(document.activeElement.tagName);
-    await readTemps(); if (!typing && !st.testing) draw(); }, 5000);
+    await readTemps(); if (typing || st.testing) return;
+    const old = root.querySelector(".tcard"); if (old) old.replaceWith(tempCard()); }, 5000);      // only the temperatures change
   alive.cleanup = () => clearInterval(timer);
   if (st.mode === "remote" && st.url) listRemote();
 }
@@ -743,7 +792,6 @@ async function viewLibrary() {
                      oninput: e => { S.search = e.target.value; draw(); } }),
         queueN ? h("button", { class: "btn" + (Q.open ? " on" : ""), "aria-expanded": String(Q.open), title: "What is in line for the model: change the order, or call something off", onclick: () => queueToggle(draw) }, `Queue · ${queueN}`) : null,
         engineChip(engine),
-        h("a", { class: "btn", href: "#/settings" }, "Settings"),
         h("button", { class: "btn primary", onclick: () => picker.click() }, "Import"), picker),
       queueBox(""),
       h("div", { class: "body wrap" },
@@ -757,7 +805,6 @@ async function viewLibrary() {
           h("div", { class: "drop" + (over ? " over" : "") },
             importing ? [h("span", { class: "spinner" }), h("div", { class: "t" }, importing), h("div", { class: "hint" }, "Long PDFs take a little while to turn into pages.")]
               : [svg(ICON.up, 34), h("div", { class: "t" }, "Drop scans, photos or PDFs here"),
-                 h("div", { class: "hint" }, "Each drop becomes one document. Transcription starts straight away. A .traslado file from another reviewer opens here too, and merges into your copy if you have one."),
                  h("button", { class: "btn", onclick: () => picker.click() }, "Choose files…")]),
           docs.length ? h("div", { class: "shelf" }, shown.length ? shown.map(({ d, s }) =>
             h("div", { class: "dcard", "data-k": d.id },
@@ -2774,7 +2821,7 @@ async function viewReview(id, pageArg, tabArg) {
     const typing = ae && ((["INPUT", "SELECT", "TEXTAREA"].includes(ae.tagName) && ae.type !== "checkbox") || ae.isContentEditable);
     const jobsOn = Object.values(doc.jobs || {}).some(j => j.state === "queued" || j.state === "working");
     if (editing != null || typing || drag || poly || nodeDrag || dragSel || sizing || renaming || (region && region.busy) || !(sum.active > 0 || page().state !== "ready" || busy || jobsOn || groupRun)) return;
-    const sig = () => JSON.stringify([doc.pages.map(q => [q.state, q.lines.length]), doc.outline.state, doc.outline.sections.length, engine && engine.state, engine && engine.message, engine && engine.live, doc.jobs, doc.vocab, doc.pages.map(q => [q.tags, q.masks]), doc.options, doc.name, doc.cover, sum.ready, sum.flags, doc.paused]);
+    const sig = () => JSON.stringify([doc.pages.map(q => [q.state, q.lines.length]), doc.outline.state, doc.outline.sections.length, engine && engine.state, engine && engine.message, engine && engine.live, doc.jobs, doc.vocab, doc.pages.map(q => [q.tags, q.masks, q.img || 0]), doc.options, doc.name, doc.cover, sum.ready, sum.flags, doc.paused]);
     try { const before = sig(); await load();
       if (!(sum.active > 0) && follow !== followPref) follow = followPref;      // the run is over: back to the document's setting for the next one
       if (follow && engine && engine.doc === id && engine.page && engine.page !== n && engine.state === "working") { byModel = true; goPage(engine.page); byModel = false; return; }

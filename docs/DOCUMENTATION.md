@@ -341,6 +341,56 @@ refused it ("request (16448 tokens) exceeds the available context size (16384 to
 - **Memory is shown as the system shows it**: 8 GB, not 8.6 (1024 x 1024 x 1024 bytes to the GB), in every place.
 - Settings names the card used, and any built-in graphics it is not using.
 
+## The model test, and what a model is used for (0.36.0)
+
+**Test** in the model card gives the model in use a few small tasks and shows each one: what was sent (the
+sample picture, the draft or the text) beside what came back, what was expected, the time and tokens, and the
+model's JSON. Transcribe and Revise always run; tick *Also test asking and keywords* for Ask and Keywords, which
+are text-only.
+
+| Task | Sent | Good | Fair | Poor |
+|---|---|---|---|---|
+| Transcribe | a printed sample line | reads it (≥ 90% the same) | ≥ 60% | less: the model cannot be used |
+| Revise | the sample and a draft with one word wrong | gives the line right | sees it is wrong, gives it otherwise | misses it |
+| Ask | two short pages and a question only page 2 answers | page 2 only | page 2 first, and another | not page 2 first |
+| Keywords | a sentence with two people and two places | all four | at least two | fewer |
+
+*What this model is used for* lists the tasks with a tick, an orange ! or a red ✗. A task graded poor is
+turned **off for that model**: no automatic check after transcribing, and Ask or Keywords are refused with a
+message saying where to turn them on. Each has a switch; a choice made there is kept for that model (a file, or a
+server address and model name) and a later test does not undo it. The choices are in settings.json under
+`model_tasks`.
+
+Only the model card changes when a test ends: the rest of the Settings page stays as it was.
+
+### A server that checks the JSON itself
+
+Some OpenAI-compatible proxies (LiteLLM, some hosted servers) check the model's answer against the schema and,
+when it does not follow it, answer with an error (HTTP 400 "Model did not output valid JSON") instead of the
+text. Traslado then asks once more without the server's response format, and checks the answer itself with the
+same repairs as for a server with no structured output. Another error is still reported at once.
+
+### Which way up: more of each line (0.36.0)
+
+The vote now uses up to three pieces of each of 40 lines, and is taken when it is strong (0.25) **or** when the
+pieces agree well (a t value of 2.5 over at least 12 pieces). Handwriting gives weak votes that still point the
+right way: on photographed handwritten pages the vote was 0.07 but the pieces agreed with t 2.6 to 7.8. Only a
+page whose pieces barely agree (t under 1.5) is settled by the pages around it, or by the model's look over the
+document. Before, a weak vote was always settled by the pages around, so one page upside down among upright ones
+was turned back the wrong way. Tested: every WoK page and two handwritten photographs, in all four turns (104
+cases): all right but a cover photograph turned a quarter, which has no writing to go by.
+
+A turned page's picture is fetched again on every screen (a counter on the page goes up with every turn, and
+page pictures are always revalidated), so the scan shows the page as it now is.
+
+### Smaller changes
+
+- The library has no Settings button: the model's button in the toolbar opens Settings.
+- Settings has one way back (the toolbar's back link), no second "Close settings".
+- The embedding server setting is gone; search by meaning uses the model server or Traslado's own small model.
+- The *Model servers* tab is now *Remote hosts*.
+- The drop area has no subtitle.
+
 ## Settings: the model (0.35.0)
 
 One card at the top: the model in use, where it runs, how it fits this computer, the context size and the
@@ -634,8 +684,7 @@ matched is marked in the transcription.
   lines of the transcription become a vector, kept in the document's folder (`search.npz`) and redone only for
   pages whose text changed; a question becomes a vector and the nearest passages are the answer, best first.
   Opening a found page puts the selection on the passage. The model is multilingual (Qwen3-Embedding 0.6B,
-  `Qwen/Qwen3-Embedding-0.6B-GGUF`, Q8, 0.64 GB). It comes from, in order: an embedding server set under
-  Settings; the model server, if it answers `/v1/embeddings`; the app's own llama.cpp started a second time,
+  `Qwen/Qwen3-Embedding-0.6B-GGUF`, Q8, 0.64 GB). It comes from, in order: the model server, if it answers `/v1/embeddings`; the app's own llama.cpp started a second time,
   with the model offered for download on the first search.
 - **Ask the model** (title row) is the slow search: the language model reads the transcription in parts and
   answers a description or a question. It has its own panel, and every search is kept with the document

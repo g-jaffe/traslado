@@ -29,9 +29,10 @@ DEFAULTS = {
         "auto_transcribe": False,  # start transcribing a document as soon as it is imported (off: when it is asked for)
         "confirm_boxes": True, # when lines and located boxes do not clearly match, ask the model which box holds each line
     },
+    "model_tasks": {},         # model -> {"grade": {task: good|fair|poor}, "on": {task: bool}, "by": {task: "test"|"you"}}
     "mtp_known": {},           # model file -> does it start with drafts on? (found by trying once)
     "model_dirs": [],          # extra folders to look in for .gguf files
-    "embed": {"url": "", "model": "", "model_path": ""},      # search by meaning: an embedding server's address, if not the app's own
+    "embed": {"model": "", "model_path": ""},      # search by meaning: the app's own small embedding model
     "user_name": "",           # the name written into the history of changes (default: the login name)
     "saved_notes": [],         # notes for the model the user keeps for reuse on other pages
     "speed": {},               # {"model": label, "sec_per_page": seconds, "n": pages measured}

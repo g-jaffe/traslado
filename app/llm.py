@@ -429,6 +429,15 @@ class Client:
             if r["error"] == "stopped":
                 raise LLMError("stopped")
             if r["error"]:
+                if not attempt and _refused_json(r["error"]) and "response_format" in extra:
+                    # A proxy (LiteLLM, some hosted servers) checks the model's JSON itself and answers with an
+                    # error when it does not follow the schema. Once more without the server's format: the
+                    # answer is checked here instead, with the same repairs as for servers with no format.
+                    problem = "the server found the answer did not follow the format"
+                    log.warning("%s: the server refused the model's JSON; again without response_format", name)
+                    extra.pop("response_format", None)
+                    mode = info["mode"] = "free"
+                    continue
                 raise LLMError(self._friendly(r["error"]), retryable=_unreachable(r["error"]))
             if r["runaway"]:
                 problem = "the model got stuck repeating itself"
@@ -444,6 +453,13 @@ class Client:
                 problem = "the answer did not follow the format"
                 log.warning("%s: unparsable answer, attempt %d (%s)", name, attempt + 1, str(e)[:160])
         raise LLMError(f"The model's answer could not be used: {problem}.")
+
+
+def _refused_json(error):
+    """The server's error says the model's answer was not valid JSON (or did not fit the schema)."""
+    e = str(error or "").lower()
+    return any(w in e for w in ("valid json", "invalid json", "json_validate", "jsondecodeerror", "does not match schema",
+                                "failed to parse", "schema validation"))
 
 
 def _strip_wrapping(text):

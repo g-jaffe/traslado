@@ -341,12 +341,12 @@ def create_app(settings=None, store=None, engine=None):
 
     def public_state():
         s = settings.get()
-        return {"version": __version__, "backend": s["backend"], "caps": s["caps"], "advanced": s["advanced"],
+        return {"version": __version__, "backend": s["backend"], "caps": s["caps"], "advanced": s["advanced"], "tasks": engine.tasks(),
                 "has_key": bool(keychain.get_key()) if s["backend"].get("mode") == "remote" else False,
                 "engine": engine.snapshot(), "bundled": engine_info(), "arch": machine_arch(),
                 "native": app.native["window"] is not None, "kinds": list(DOC_KINDS), "reasons": FIX_REASONS,
                 "formats": exporter.NAMES, "user_name": settings.who, "user_name_set": bool(s.get("user_name")),
-                "posix": os.name == "posix", "saved_notes": s.get("saved_notes") or [], "detector": detect.available(), "download": dl_state(), "embed_url": (s.get("embed") or {}).get("url") or "", "update": updates.state(), "windows": os.name == "nt", "mac": IS_MAC}
+                "posix": os.name == "posix", "saved_notes": s.get("saved_notes") or [], "detector": detect.available(), "download": dl_state(), "update": updates.state(), "windows": os.name == "nt", "mac": IS_MAC}
 
     def spp():
         sp = engine.speed()
@@ -397,8 +397,6 @@ def create_app(settings=None, store=None, engine=None):
             patch["saved_notes"] = notes
         if "check_updates" in body:
             patch["check_updates"] = bool(body["check_updates"])
-        if isinstance(body.get("embed_url"), str):
-            patch["embed"] = dict(settings.get().get("embed") or {}, url=body["embed_url"].strip()[:300])
             embedder.works.clear()
         settings.update(patch)
         after = settings.get()["advanced"]
@@ -442,6 +440,14 @@ def create_app(settings=None, store=None, engine=None):
         except LLMError as e:
             return jsonify(error=str(e)), 400
 
+    @app.post("/api/model/tasks")
+    def model_tasks():
+        body = request.get_json(force=True) or {}
+        if body.get("task") not in engine.tasks():
+            return jsonify(error="Unknown task."), 400
+        engine.set_task(body["task"], bool(body.get("on")))
+        return jsonify(state=public_state())
+
     @app.post("/api/backend/test")
     def backend_test():
         body = request.get_json(force=True) or {}
@@ -459,7 +465,7 @@ def create_app(settings=None, store=None, engine=None):
             be["model_label"] = be["model_label"] or os.path.basename(be["model_path"])
         elif not be["url"]:
             return jsonify(ok=False, message="Enter the server address.")
-        out = engine.test(be, body.get("key"))
+        out = engine.test(be, body.get("key"), more=bool(body.get("more")))
         out["state"] = public_state()
         return jsonify(out)
 
@@ -701,7 +707,9 @@ def create_app(settings=None, store=None, engine=None):
         p = store.page_path(doc_id, n, thumb=bool(request.args.get("thumb")))
         if not p.is_file():
             abort(404)
-        return send_file(p, mimetype="image/jpeg")
+        r = send_file(p, mimetype="image/jpeg", conditional=True)
+        r.headers["Cache-Control"] = "no-cache"            # a turned page is the same address: always ask whether it changed
+        return r
 
     def asking(kind="transcribe"):
         """One request by the person: its id and time, the same for every page it covers (they show as one entry in
@@ -748,6 +756,7 @@ def create_app(settings=None, store=None, engine=None):
 
         def change(d):
             q = d["pages"][n - 1]
+            q["img"] = int(q.get("img") or 0) + 1
             q["w"], q["h"] = size
             q["masks"] = layout.turn_masks(q.get("masks") or [], deg)
             q["boxes"], q["columns"] = None, []
@@ -918,6 +927,10 @@ def create_app(settings=None, store=None, engine=None):
         who = settings.who
         if kind not in ("vocab", "tag", "search", "title", "compare", "survey"):
             return jsonify(error="Unknown kind of work."), 400
+        need = {"vocab": "keywords", "tag": "keywords", "search": "ask"}.get(kind)
+        if need and not engine.task_on(need):
+            return jsonify(error=f"“{engine.tasks()[need]['label']}” is turned off for this model: it did poorly at it in its test. "
+                                 "Turn it on in Settings, under the model in use, to use it anyway."), 400
         job = {"id": secrets.token_hex(4), "kind": kind, "state": "queued", "who": who, "error": "", "done": 0, "total": 0, "todo": None, "acc": [],
                "qat": time.time()}
         if kind == "vocab":

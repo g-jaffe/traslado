@@ -1061,3 +1061,34 @@ body.sizing { cursor: col-resize; user-select: none; -webkit-user-select: none; 
 .regsay { background: var(--accent-bg2); }
 .survey { font-size: 13px; color: var(--ink2); background: var(--bar); border-radius: 8px; padding: 8px 10px; }
 .regsum { font-size: 13px; color: var(--ink2); }
+
+/* the model test: its tasks, what was sent and what came back; what the model is used for */
+.mhead .check.small { font-size: 12.5px; padding: 0; gap: 6px; align-self: center; white-space: nowrap; }
+.gicon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 50%;
+  font: 700 13px/1 inherit; }
+.gicon svg { stroke-width: 2.4; }
+.gicon.ok { background: var(--green-bg); color: var(--green-dot); }
+.gicon.warn { background: var(--amber-bg); color: var(--amber-ink); }
+.gicon.bad { background: var(--red-bg); color: var(--red-ink); }
+.gicon.none { background: var(--well); color: var(--ink3, #888); }
+.tview { border: 1px solid var(--line2); border-radius: 10px; overflow: hidden; }
+.ttabs { display: flex; gap: 2px; background: var(--bar); border-bottom: 1px solid var(--line2); padding: 4px; overflow-x: auto; }
+.ttabs button { display: inline-flex; align-items: center; gap: 6px; border: 0; background: none; border-radius: 7px; padding: 5px 10px; font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.ttabs button.on { background: var(--bg); box-shadow: 0 0 0 1px var(--line2); font-weight: 600; }
+.ttabs small { color: var(--ink3, #888); font-weight: 400; }
+.tbody { display: grid; grid-template-columns: 1fr 1fr; }
+.tcol { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; min-width: 0; }
+.tcol + .tcol { border-left: 1px solid var(--line2); }
+.tcol img { max-width: 100%; border: 1px solid var(--line2); border-radius: 6px; }
+.tcol pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12.5px; background: var(--bg2); border-radius: 6px; padding: 6px 8px; max-height: 160px; overflow: auto; }
+.tcol pre.got { font-size: 13.5px; }
+.tsay { font-size: 13px; font-weight: 600; }
+.tsay.ok { color: var(--green-ink); } .tsay.warn { color: var(--amber-ink); } .tsay.bad { color: var(--red-ink); }
+@media (max-width: 620px) { .tbody { grid-template-columns: 1fr; } .tcol + .tcol { border-left: 0; border-top: 1px solid var(--line2); } }
+.tasks { display: flex; flex-direction: column; gap: 2px; }
+.tasks > .caps { margin-bottom: 4px; }
+.taskrow { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-top: 1px solid var(--line); }
+.taskrow b { font-size: 14px; }
+.taskrow.off b { color: var(--ink3, #888); }
+.switch { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+.taskrow.off .switch span { color: var(--red-ink); }

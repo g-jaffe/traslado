@@ -4,6 +4,7 @@ pass, plus the connection test, the temperature limit and the speed estimate.
 Pass 1 reads a page into lines. Pass 2 sends the same image back with the draft and asks only for the lines that
 are wrong; those lines are flagged for the user with the suggested text. Nothing is changed without the user.
 """
+import os
 import re
 import difflib
 import logging
@@ -11,7 +12,7 @@ import threading
 import time
 import uuid
 
-from . import detect, ingest, keychain, layout, models, outline, schemas, tags, thermal
+from . import detect, ingest, keychain, layout, models, modeltest, outline, schemas, tags, thermal
 from .llama_runtime import ManagedServer, find_llama_server
 from . import hardware
 from . import regularise
@@ -374,7 +375,7 @@ class Engine:
         return be.get("model_label") or be.get("model") or be.get("model_path") or ""
 
     # -- "Test connection"
-    def test(self, backend, key=None):
+    def test(self, backend, key=None, more=False):
         """Try a backend end to end: reach it, find out what it supports, and have it read a sample image.
         On success the backend is saved and becomes the one in use. -> a result for the settings screen."""
         s = self.settings.get()
@@ -384,14 +385,12 @@ class Engine:
                 self._set("starting" if be["mode"] == "managed" else "connecting", "Testing the connection.")
                 key = key or None                      # an empty field means "keep the saved key"
                 c = self._make_client(be, s["advanced"], key=key)
-                data, info = c.structured("read", schemas.READ_SCHEMA,
-                                          schemas.READ_INSTRUCTION.format(guess=schemas.GUESS_BEST),
-                                          ingest.sample_image(), None, schemas.SYSTEM, False, 400)
-                got = " ".join(ln.get("text", "") for ln in data.get("lines") or [])
-                score = difflib.SequenceMatcher(None, got.lower().strip(), ingest.SAMPLE_TEXT.lower()).ratio()
-                if score < 0.6:
-                    return {"ok": False, "caps": {}, "message": "The server answered, but this model did not read the sample image. "
-                                                                 "Choose a model that accepts images."}
+                self._set("starting" if be["mode"] == "managed" else "connecting", "Testing the model on a few small tasks.")
+                steps = modeltest.run(c, more)
+                if not steps[0].get("ok"):
+                    return {"ok": False, "caps": {}, "steps": steps, "message": "The server answered, but this model did not read the sample image. "
+                                                                                 "Choose a model that accepts images."}
+                info = {"out_tokens": steps[0].get("tokens") or 0, "total_s": steps[0].get("seconds") or 0}
             except (LLMError, RuntimeError) as e:
                 return {"ok": False, "message": str(e), "caps": {}}
             except Exception as e:
@@ -411,7 +410,54 @@ class Engine:
             self.settings.update({"backend": be, "caps": caps})
             self.client, self.client_sig = c, self._sig(be)
             self.wake.set()
-            return {"ok": True, "message": "Connected. The model read the sample line.", "caps": caps}
+            weak = [x["label"].lower() for x in steps[1:] if x.get("grade") == "poor"]
+            self._grade_tasks(be, steps)
+            caps["tests"] = {x["key"]: bool(x.get("ok")) for x in steps}
+            self.settings.update({"caps": caps})
+            return {"ok": True, "caps": caps, "steps": steps,
+                    "message": "Connected. The model read the sample line" + (f", but did poorly at: {', '.join(weak)}. "
+                                                                              "Those are turned off for this model; you can turn them on." if weak else
+                                                                              " and did well enough at every task tried.")}
+
+    # -- what this model is trusted with
+    @staticmethod
+    def model_key(be):
+        if (be or {}).get("mode") == "managed":
+            return "file:" + os.path.basename(be.get("model_path") or "")
+        return "server:" + (be.get("url") or "") + "|" + (be.get("model") or "")
+
+    def _grade_tasks(self, be, steps):
+        """After a test: each task graded poor is turned off for this model, others on; a choice the person made
+        for this model stands."""
+        key = self.model_key(be)
+        rec = (self.settings.get().get("model_tasks") or {}).get(key) or {}
+        rec = {"grade": dict(rec.get("grade") or {}), "on": dict(rec.get("on") or {}), "by": dict(rec.get("by") or {})}
+        for st in steps:
+            if st["key"] in modeltest.TASKS:
+                rec["grade"][st["key"]] = st["grade"]
+                if rec["by"].get(st["key"]) != "you":
+                    rec["on"][st["key"]], rec["by"][st["key"]] = st["grade"] != "poor", "test"
+        self.settings.update({"model_tasks": {key: rec}})
+
+    def tasks(self):
+        """-> {task: {"on", "grade", "by", "label"}} for the model in use."""
+        s = self.settings.get()
+        rec = (s.get("model_tasks") or {}).get(self.model_key(s["backend"])) or {}
+        return {k: {"on": (rec.get("on") or {}).get(k, True), "grade": (rec.get("grade") or {}).get(k),
+                    "by": (rec.get("by") or {}).get(k), "label": label} for k, label in modeltest.TASKS.items()}
+
+    def task_on(self, task):
+        return self.tasks()[task]["on"]
+
+    def set_task(self, task, on):
+        """The person's choice for the model in use: kept, also across later tests of the same model."""
+        s = self.settings.get()
+        key = self.model_key(s["backend"])
+        rec = (s.get("model_tasks") or {}).get(key) or {}
+        rec = {"grade": dict(rec.get("grade") or {}), "on": dict(rec.get("on") or {}), "by": dict(rec.get("by") or {})}
+        rec["on"][task], rec["by"][task] = bool(on), "you"
+        self.settings.update({"model_tasks": {key: rec}})
+        return self.tasks()
 
     # -- lifecycle
     def start(self):
@@ -733,17 +779,18 @@ class Engine:
             r = regularise.look(self.store.page_path(doc_id, n))
         except Exception:
             log.exception("page %s: could not be looked over", n)
-            r = {"turn": 0, "vote": 0.0, "sure": False, "lines": 0, "across": True, "picture": False, "paper": 1.0}
+            r = {"turn": 0, "vote": 0.0, "agree": 0.0, "sure": False, "doubt": True, "lines": 0, "across": True, "picture": False, "paper": 1.0}
         turn, how = r["turn"], "detector"
         if not r["sure"]:
             # a weak vote: the model's look over the document, when it saw this page, and else the pages around it
             seen = ((doc.get("survey") or {}).get("pages") or {}).get(str(n)) or {}
             said = {"upright": 0, "upside_down": 180, "turned_left": 270, "turned_right": 90}.get(seen.get("way"))
-            if said is not None and said % 180 == r["turn"] % 180:
+            if said is not None and said % 180 == r["turn"] % 180 and r.get("doubt", True):
                 turn, how = said, "model"
             else:
                 near = [(q["reg"]["turn"], q["reg"].get("sure")) for q in doc["pages"] if q.get("reg") and q["n"] != n and abs(q["n"] - n) <= 4]
-                turn, how = regularise.settle(r["turn"], r["vote"], near), "pages around"
+                turn = regularise.settle(r["turn"], r["vote"], near, r.get("doubt", True))
+                how = "pages around" if turn != r["turn"] else "detector"
         reg = dict(r, turn=turn, how=how, by="auto")
         if turn:
             size = self.store.turn_page(doc_id, n, turn)
@@ -755,6 +802,7 @@ class Engine:
             q = d["pages"][n - 1]
             q["reg"] = reg
             if size:
+                q["img"] = int(q.get("img") or 0) + 1              # the picture changed: the screen fetches it again
                 q["w"], q["h"] = size
                 q["masks"] = layout.turn_masks(q.get("masks") or [], turn)
                 q["boxes"], q["columns"] = None, []
@@ -848,7 +896,7 @@ class Engine:
             for k, pin in enumerate(ln for ln in p.get("lines") or [] if ln.get("pin")):
                 lines.append(dict(pin, id=len(lines) + 1))
             # with the document's checking pass turned off, the page is done as it was transcribed
-            check = (d.get("options") or {}).get("check", "on") != "off"
+            check = (d.get("options") or {}).get("check", "on") != "off" and self.task_on("revise")
             p.update(lines=lines, boxes=boxes, boxv=BOX_VERSION, columns=[list(c) for c in cols], state="checking" if lines and check else "ready", checked=False,
                      rev=int(p.get("rev") or 0) + 1, rid=rid)
             p.setdefault("stats", {})["read"] = stat
@@ -1040,7 +1088,7 @@ class Engine:
         seen = (doc.get("survey") or {}).get("pages") or {}
         for p in doc.get("pages") or []:
             reg, said = p.get("reg"), (seen.get(str(p["n"])) or {}).get("way")
-            if not reg or reg.get("sure") or reg.get("by") == "you" or said not in WAYS or p.get("state") in ("reading", "checking"):
+            if not reg or reg.get("sure") or not reg.get("doubt", True) or reg.get("by") == "you" or said not in WAYS or p.get("state") in ("reading", "checking"):
                 continue
             want = WAYS[said]
             if want % 180 == int(reg.get("turn") or 0) % 180 and want != int(reg.get("turn") or 0):
@@ -1049,6 +1097,7 @@ class Engine:
 
                 def change(d, n=p["n"], deg=deg, size=size, want=want):
                     q = d["pages"][n - 1]
+                    q["img"] = int(q.get("img") or 0) + 1
                     q["w"], q["h"] = size
                     q["masks"] = layout.turn_masks(q.get("masks") or [], deg)
                     q["boxes"], q["columns"] = None, []
