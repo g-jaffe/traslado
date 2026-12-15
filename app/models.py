@@ -64,8 +64,12 @@ def projector_for(model_path, ollama=None):
 def list_models(extra_dirs=None):
     """-> [{name, path, size_gb, source, mmproj}] biggest first. Call with the working directory set somewhere
     small: the search also looks in the current folder."""
+    # Traslado's own downloads are always looked at: before 0.35 they were not, so a model it had downloaded was
+    # missing from the list of models to compare, and from Settings' list once another model was chosen
+    from .paths import data_dir
+    own = str(data_dir() / "models")
     try:
-        found = sqz.find_models({"model_dirs": list(extra_dirs or [])})
+        found = sqz.find_models({"model_dirs": list(extra_dirs or []) + [own]})
     except Exception:
         found = []
     oll = _ollama_projectors()

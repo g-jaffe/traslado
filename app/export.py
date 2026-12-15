@@ -292,6 +292,23 @@ UNICODE_FONTS = ["/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "/Libra
                  "/System/Library/Fonts/Supplemental/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
 
 
+def text_layer(page, plain=False):
+    """Where the searchable PDF puts each line's hidden text: [{text, l, t, r, b}] in per mille of the page. The
+    export preview draws the same, so that what is shown there is what the PDF holds."""
+    lines = [ln for ln in page.get("lines") or [] if (ln.get("text") or "").strip()]
+    out = []
+    for i, ln in enumerate(lines):
+        if ln.get("top") is not None and ln.get("bottom") is not None:
+            t, b = float(ln["top"]), float(ln["bottom"])
+        else:                                              # no positions for this page: spread the lines evenly
+            step = 900.0 / len(lines)
+            t, b = 50.0 + i * step, 50.0 + (i + 1) * step
+        l = float(ln["left"]) if ln.get("left") is not None else 50.0
+        r = float(ln["right"]) if ln.get("right") is not None else 950.0
+        out.append({"text": drop_brackets(ln["text"]) if plain else ln["text"], "l": l, "t": t, "r": r, "b": b, "placed": ln.get("top") is not None})
+    return out
+
+
 def to_pdf(doc, store, plain=False):
     """Each page is its scan, with the reviewed text laid invisibly over the lines it came from, so the PDF can
     be searched and its text selected and copied."""
@@ -317,21 +334,14 @@ def to_pdf(doc, store, plain=False):
         h = w * (p.get("h") or 842) / max(1, p.get("w") or 595)
         pdf.add_page(format=(w, h))
         pdf.image(str(path), x=0, y=0, w=w, h=h)
-        lines = [ln for ln in p.get("lines") or [] if (ln.get("text") or "").strip()]
-        if not lines:
+        layer = text_layer(p, plain)
+        if not layer:
             continue
         with pdf.local_context(text_mode=TextMode.INVISIBLE):
-            for i, ln in enumerate(lines):
-                if ln.get("top") is not None and ln.get("bottom") is not None:
-                    top, bottom = h * ln["top"] / 1000.0, h * ln["bottom"] / 1000.0
-                else:                                      # no positions for this page: spread the lines evenly
-                    step = h * 0.9 / len(lines)
-                    top, bottom = h * 0.05 + i * step, h * 0.05 + (i + 1) * step
-                left = w * (ln["left"] / 1000.0) if ln.get("left") is not None else w * 0.05
-                right = w * (ln["right"] / 1000.0) if ln.get("right") is not None else w * 0.95
+            for ln in layer:
+                top, bottom, left, right = h * ln["t"] / 1000.0, h * ln["b"] / 1000.0, w * ln["l"] / 1000.0, w * ln["r"] / 1000.0
                 size = max(4.0, min(40.0, (bottom - top) * 0.8))
-                text = drop_brackets(ln["text"]) if plain else ln["text"]
-                text = text if uni else text.encode("latin-1", "replace").decode("latin-1")
+                text = ln["text"] if uni else ln["text"].encode("latin-1", "replace").decode("latin-1")
                 pdf.set_font(font, size=size)
                 try:
                     tw = pdf.get_string_width(text)

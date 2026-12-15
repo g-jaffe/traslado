@@ -18,6 +18,7 @@ from . import APP_NAME, __version__, detect, tags, export as exporter, ingest, k
 from . import download
 from . import embed
 from . import hardware
+from . import layout
 from .llama_runtime import find_llama_server
 from . import update
 import webbrowser
@@ -175,6 +176,27 @@ def create_app(settings=None, store=None, engine=None):
         st = downloader.state()
         return dict(st, wanted=bool(wanted and not st["present"]))
 
+    def local_models():
+        """Every model file on this computer that Traslado can run: the usual folders, Ollama, and its own downloads.
+        -> [{name, path, mmproj, size_gb, source, own (downloaded by Traslado, so it can delete it), catalog, kind}]."""
+        own_dir = os.path.realpath(str(download.models_dir()))
+        dirs = list(settings.get().get("model_dirs") or []) + [own_dir]
+        seen, out = set(), []
+        embed_names = {f["name"] for f in embed.EMBED_MODEL["files"]}
+        for m in models.list_models(dirs):
+            real = os.path.realpath(m["path"])
+            if real in seen or "mmproj" in os.path.basename(real).lower():
+                continue
+            seen.add(real)
+            own = os.path.dirname(real) == own_dir
+            cat = next((c for c in download.CATALOG if any(f["role"] == "model" and f["name"] == os.path.basename(real) for f in c["files"])), None)
+            kind = "search" if os.path.basename(real) in embed_names else ("vision" if m.get("mmproj") else "text")
+            out.append(dict(m, path=m["path"], own=own, catalog=cat["id"] if cat else "", kind=kind,
+                            label=cat["label"] if cat else (embed.EMBED_MODEL["label"] if kind == "search" else m["name"]),
+                            where="Downloaded by Traslado" if own else ("Ollama" if m["source"] == "Ollama" else
+                                  "LM Studio" if ".lmstudio" in real else m["source"])))
+        return out
+
     def catalog_state():
         """Settings > the models on offer: how each would run on this computer, which suits it, and the model in use."""
         mach = this_machine()
@@ -194,11 +216,21 @@ def create_app(settings=None, store=None, engine=None):
             pl = hardware.plan(hardware.model_needs(b["model_path"], b.get("mmproj_path") or "", ctx), mach, adv.get("gpu") or "auto")
             now = {"label": b.get("model_label") or os.path.basename(b["model_path"]),
                    **{k: pl[k] for k in ("mode", "fits", "hard", "on_gpu", "text", "max_ctx", "good_ctx")}}
-        gb = lambda v: round(v / 1e9, 1)
-        return {"items": items, "pick": pick, "now": now, "ctx": ctx, "min_ctx": hardware.MIN_CTX, "steps": list(hardware.CTX_STEPS),
+        gb = lambda v: round(v / 2 ** 30, 1)            # as the system itself shows memory: an 8 GB card is 8, not 8.6
+        disk = []
+        in_use = os.path.normcase(os.path.realpath(b.get("model_path") or "")) if b.get("mode") == "managed" else ""
+        for m in local_models():
+            row = dict(m, in_use=bool(in_use) and os.path.normcase(os.path.realpath(m["path"])) == in_use)
+            if m["kind"] == "vision":
+                pl = hardware.plan(hardware.model_needs(m["path"], m.get("mmproj") or "", ctx), mach, adv.get("gpu") or "auto")
+                row["plan"] = {k: pl[k] for k in ("mode", "fits", "on_gpu", "text")}
+            row["gb"] = round((os.path.getsize(m["path"]) + (os.path.getsize(m["mmproj"]) if m.get("mmproj") and os.path.isfile(m["mmproj"]) else 0)) / 1e9, 1)
+            disk.append(row)
+        return {"items": items, "disk": disk, "pick": pick, "now": now, "ctx": ctx, "min_ctx": hardware.MIN_CTX, "steps": list(hardware.CTX_STEPS),
                 "gpu": adv.get("gpu") or "auto", "placed": engine.managed.status().get("placed"),
                 "machine": {"kind": mach["kind"], "ram": gb(mach["ram"]), "gpu": gb(mach["gpu"]), "gpu_free": gb(mach["gpu_free"]),
-                            "gpu_name": mach.get("gpu_name") or "", "unified": mach["unified"]},
+                            "gpu_name": mach.get("gpu_name") or "", "unified": mach["unified"],
+                            "others": [g["name"] for g in mach["gpus"] if g["name"] != mach.get("gpu_name")]},
                 "download": dl_state()}
 
     fit_seen = {"t": 0.0, "key": None, "note": None}
@@ -240,6 +272,67 @@ def create_app(settings=None, store=None, engine=None):
         if problem:
             return jsonify(error=problem), 400
         return jsonify(download=dl_state())
+
+    @app.get("/api/uninstall")
+    def uninstall_info():
+        from . import uninstall
+        return jsonify(uninstall.inventory())
+
+    @app.post("/api/uninstall")
+    def uninstall_now():
+        """Remove Traslado: what the person chose of its data, then the program itself once it has quit."""
+        from . import uninstall
+        body = request.get_json(silent=True) or {}
+        if body.get("confirm") != "uninstall":
+            return jsonify(error="Not confirmed."), 400
+        log.info("uninstalling: models=%s other=%s documents=%s", bool(body.get("models")), bool(body.get("other")), bool(body.get("documents")))
+        try:
+            engine.shutdown()                            # the engine's files are in use while it runs
+        except Exception:
+            pass
+        try:
+            app.embedder.close()
+        except Exception:
+            pass
+        left = uninstall.remove(models=bool(body.get("models")), other=bool(body.get("other")), documents=bool(body.get("documents")))
+        how = uninstall.remove_program_after_exit()
+
+        def leave():
+            time.sleep(1.5)                              # let this answer reach the window first
+            logging.shutdown()
+            os._exit(0)
+        if not app.config.get("TESTING"):
+            threading.Thread(target=leave, daemon=True).start()
+        return jsonify(ok=True, left=left, how=how)
+
+    @app.post("/api/models/delete")
+    def model_delete():
+        """Delete a model Traslado downloaded (with its image projector). Models from elsewhere (LM Studio, Ollama,
+        a file you chose) are never deleted from here: they belong to those programs."""
+        path = (request.get_json(silent=True) or {}).get("path") or ""
+        own_dir = os.path.realpath(str(download.models_dir()))
+        real = os.path.realpath(path)
+        if not path or os.path.dirname(real) != own_dir or not os.path.isfile(real):
+            return jsonify(error="Only models Traslado downloaded itself can be deleted here."), 400
+        b = settings.get()["backend"]
+        if b.get("mode") == "managed" and os.path.realpath(b.get("model_path") or "") == real:
+            return jsonify(error="This model is in use. Choose another model first, then delete this one."), 400
+        if downloader.busy():
+            return jsonify(error="Wait for the download to finish, or stop it, first."), 400
+        gone, freed = [], 0
+        proj = models.projector_for(real)
+        others = [m for m in local_models() if os.path.realpath(m["path"]) != real]
+        victims = [real] + ([proj] if proj and os.path.dirname(os.path.realpath(proj)) == own_dir
+                            and not any(os.path.realpath(m.get("mmproj") or "") == os.path.realpath(proj) for m in others) else [])
+        for v in victims:
+            for f in (v, v + ".part"):
+                if os.path.isfile(f):
+                    freed += os.path.getsize(f)
+                    os.remove(f)
+                    gone.append(os.path.basename(f))
+        log.info("deleted downloaded model files: %s", ", ".join(gone))
+        seen_models["t"] = 0.0
+        return jsonify(deleted=gone, freed_gb=round(freed / 1e9, 1), catalog=catalog_state())
 
     @app.delete("/api/model/download")
     def model_download_stop():
@@ -638,6 +731,36 @@ def create_app(settings=None, store=None, engine=None):
         engine.restart(doc_id, n)
         return send_doc(doc_id)
 
+    @app.post("/api/docs/<doc_id>/pages/<int:n>/turn")
+    def turn_page(doc_id, n):
+        """Turn a page's picture a quarter left or right, or round. Its masks turn with it. Lines already
+        transcribed keep their text but lose their places on the picture: transcribing the page again places them."""
+        deg = int((request.get_json(force=True) or {}).get("deg") or 0) % 360
+        if deg not in (90, 180, 270):
+            return jsonify(error="Turn by a quarter or half."), 400
+        doc = store.get(doc_id)
+        if doc is None or not 1 <= n <= len(doc["pages"]):
+            abort(404)
+        if doc["pages"][n - 1].get("state") in ("reading", "checking"):
+            return jsonify(error="The model is working on this page. Turn it when it is done, or pause first."), 400
+        size = store.turn_page(doc_id, n, deg)
+        who = settings.who
+
+        def change(d):
+            q = d["pages"][n - 1]
+            q["w"], q["h"] = size
+            q["masks"] = layout.turn_masks(q.get("masks") or [], deg)
+            q["boxes"], q["columns"] = None, []
+            for ln in q.get("lines") or []:
+                for k in ("top", "bottom", "left", "right"):
+                    ln.pop(k, None)
+            reg = dict(q.get("reg") or {"picture": False}, by="you")
+            reg["turn"] = (int(reg.get("turn") or 0) + deg) % 360
+            q["reg"] = reg
+            d["history"].append(new_event(who, "turned", page=n, rev=q.get("rev"), data={"deg": deg}))
+        store.mutate(doc_id, change)
+        return send_doc(doc_id)
+
     @app.post("/api/docs/<doc_id>/pages/<int:n>/bookmark")
     def set_bookmark(doc_id, n):
         """Bookmark a page, rename its bookmark, or (with an empty name and on: false) take it off. A bookmark is
@@ -793,7 +916,7 @@ def create_app(settings=None, store=None, engine=None):
         body = request.get_json(force=True) or {}
         kind = body.get("kind")
         who = settings.who
-        if kind not in ("vocab", "tag", "search", "title", "compare"):
+        if kind not in ("vocab", "tag", "search", "title", "compare", "survey"):
             return jsonify(error="Unknown kind of work."), 400
         job = {"id": secrets.token_hex(4), "kind": kind, "state": "queued", "who": who, "error": "", "done": 0, "total": 0, "todo": None, "acc": [],
                "qat": time.time()}
@@ -803,6 +926,8 @@ def create_app(settings=None, store=None, engine=None):
             job["query"] = " ".join(str(body.get("query") or "").split())[:400]
             if not job["query"]:
                 return jsonify(error="Type what to look for."), 400
+        elif kind == "survey":
+            job.update(count=max(1, min(12, int(body.get("count") or 6))))
         elif kind == "compare":
             # models on this computer, each transcribing a few checked pages: only with the engine the app runs itself
             if settings.get()["backend"].get("mode") != "managed" or not find_llama_server()[0]:
@@ -1307,7 +1432,7 @@ def create_app(settings=None, store=None, engine=None):
         earlier = sum(exporter.note_count(q) for q in doc["pages"][:n - 1])
         sheets = None
         if request.args.get("all") == "1":           # the whole document, page by page, for the scrolling preview
-            sheets = [dict(sh, w=p.get("w") or 0, h=p.get("h") or 0) for sh, p in
+            sheets = [dict(sh, w=p.get("w") or 0, h=p.get("h") or 0, layer=exporter.text_layer(p, plain)) for sh, p in
                       zip(exporter.document_blocks(doc, request.args.get("layout") or "reflow", plain), doc["pages"])]
         return jsonify(blocks=exporter.page_blocks(page, request.args.get("layout") or "reflow", plain, secs, earlier), page=n, sheets=sheets,
                        pages=len(doc["pages"]), unreviewed=exporter.unreviewed_count(doc), name=doc["name"],

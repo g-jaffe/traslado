@@ -8,3 +8,12 @@ The text detection network of PP-OCRv4 (PaddleOCR, Baidu), in ONNX form as distr
 
 Traslado uses it only to find where lines of writing are on a page (app/detect.py). It does not read text.
 The file is unchanged.
+
+text_cls.onnx
+
+The text direction classifier of PaddleOCR (ch_ppocr_mobile_v2.0_cls), in ONNX form as distributed with RapidOCR
+(rapidocr-onnxruntime 1.2.3, file ch_ppocr_mobile_v2.0_cls_infer.onnx). Both projects are under the Apache
+License 2.0.
+
+Traslado uses it only to tell whether a page's lines are upright or upside down, before a page is transcribed
+(app/regularise.py). It does not read text. The file is unchanged.

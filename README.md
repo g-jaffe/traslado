@@ -133,8 +133,14 @@ copy the same way as the first time. Your documents and settings are kept.
 | Mac | `~/Library/Application Support/Traslado` |
 | Windows | `%LOCALAPPDATA%\Traslado` |
 
-Uninstalling the app leaves this folder alone. Delete it yourself to remove your documents and downloaded
-models.
+Removing the app by hand (dragging it to the Trash) leaves this folder alone. Uninstall from Settings to choose
+what to delete of it (below).
+
+## Uninstalling
+
+Settings > Uninstall Traslado. Choose what to delete: the models Traslado downloaded and its settings are
+ticked; your documents are kept unless you tick them. On Windows, uninstalling from the system's list of programs
+asks the same questions.
 
 ## Run from source
 

@@ -1061,8 +1061,24 @@ def test_managed_server():
     try:
         st = Settings(os.path.join(tmp, "settings.json"))
         ms = ManagedServer(st)
+        # a llama-server left running by an earlier run that crashed: its pid is on record, and the first start stops it
+        old_dir = tempfile.mkdtemp(prefix="traslado-old-")
+        old_exe = os.path.join(old_dir, "llama-server")
+        with open(old_exe, "w") as f:
+            f.write(f"#!{sys.executable}\nimport time\ntime.sleep(600)\n")
+        os.chmod(old_exe, 0o755)
+        import subprocess
+        old = subprocess.Popen([old_exe])
+        time.sleep(0.3)
+        with open(ms.pidfile, "w") as f:
+            f.write(str(old.pid))
         os.environ["FAKE_NO_MTP"] = "1"
         url = ms.ensure(model, proj, 8192)
+        try:
+            old.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            old.kill()
+            raise AssertionError("the llama-server left over from a crashed run was not stopped")
         assert ms.mtp is False and st.get()["mtp_known"][os.path.realpath(model)] is False
         log = open(ms.logfile).read()
         assert log.count("$ llama-server") >= 2 and "--spec-type draft-mtp" in log and "--mmproj" in log
@@ -1591,6 +1607,18 @@ def test_fitting_and_models():
     devs = hw.parse_devices("Available devices:\n  Vulkan0: NVIDIA GeForce RTX 3070 (8192 MiB, 7300 MiB free)\n  MTL0: Apple M2 (10922 MiB, 10922 MiB free)\nnoise\n")
     assert [d["id"] for d in devs] == ["Vulkan0", "MTL0"] and devs[0]["free"] == 7300 << 20 and devs[0]["name"] == "NVIDIA GeForce RTX 3070"
     assert hw.parse_devices("") == [] and hw.ram()[0] > 0
+    # a laptop: the graphics built into the processor report the ordinary memory as theirs (Vulkan). The card with its
+    # own memory is the one to use, whatever its size; on Windows the integrated one was taken and its size shown.
+    lap = "  Vulkan0: Intel(R) UHD Graphics (16263 MiB, 15800 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 4060 Laptop GPU (8188 MiB, 7300 MiB free)\n"
+    real_dev = hw.devices
+    try:
+        hw.devices = lambda exe, fresh=False: hw.parse_devices(lap)
+        m = hw.machine("x")
+        assert m["kind"] == "gpu" and m["gpu_name"].startswith("NVIDIA") and m["gpu_id"] == "Vulkan1" and hw.gib(m["gpu"]) == "8.0 GB", m
+        hw.devices = lambda exe, fresh=False: hw.parse_devices("  Vulkan0: AMD Radeon(TM) Graphics (12000 MiB, 11000 MiB free)\n")
+        assert hw.machine("x")["kind"] == "cpu", "integrated graphics alone: planned as the processor"
+    finally:
+        hw.devices = real_dev
     # the header of a model file: read without the weights, long lists stepped over
     def s8(t): b = t.encode(); return struct.pack("<Q", len(b)) + b
     kv = [("general.architecture", 8, s8("qwen")), ("tokenizer.tokens", 9, struct.pack("<IQ", 8, 3) + s8("a") + s8("bc") + s8("d")),
@@ -1634,11 +1662,16 @@ def test_fitting_and_models():
     real = hw.machine
     try:
         hw.machine = lambda exe=None, fresh=False: card8
-        mg._fit_known["new"] = True
-        mg._fit_known["old"] = False
+        mg._fit_known["new"] = "--fit-target MiB --device <dev1,dev2,..>"
+        mg._fit_known["old"] = ""
         a = mg._placement("new", path, "", 16384)
         assert a[:2] == ["--fit", "on"] and a[2] == "--fit-target" and int(a[3]) >= 900 and "-ngl" not in a and mg.placed["by"] == "llama.cpp", a
         assert mg._placement("old", path, "", 16384) == ["-ngl", "99"], "an older llama-server and a model that fits: all on the card"
+        laptop = dict(card8, gpu_id="Vulkan1", gpus=[{"id": "Vulkan0", "name": "Intel(R) UHD Graphics", "integrated": True},
+                                                     {"id": "Vulkan1", "name": "NVIDIA GeForce RTX 4060 Laptop GPU", "integrated": False}])
+        hw.machine = lambda exe=None, fresh=False: laptop
+        a = mg._placement("new", path, "", 16384)
+        assert a[:2] == ["--device", "Vulkan1"] and "--fit" in a, ("only the card with its own memory is given to llama.cpp", a)
         hw.machine = lambda exe=None, fresh=False: nocard
         assert mg._placement("new", path, "", 16384) == ["-ngl", "0"] and mg.placed["mode"] == "cpu"
         hw.machine = lambda exe=None, fresh=False: card8
@@ -1652,7 +1685,7 @@ def test_fitting_and_models():
         cl.post("/api/settings", headers=H, json={"advanced": {"gpu": "auto"}})
         cat = cl.get("/api/models/catalog", headers=H).get_json()
         assert cat["pick"] == "qwen3.5-4b" and [i["recommended"] for i in cat["items"]] == [False, False, True] and cat["min_ctx"] == 8192, cat["pick"]
-        assert cat["items"][0]["plan"]["mode"] == "shared" and cat["machine"]["gpu"] == 8.6 and cat["now"] is None and not any(i["present"] for i in cat["items"])
+        assert cat["items"][0]["plan"]["mode"] == "shared" and cat["machine"]["gpu"] == 8.0 and cat["now"] is None and not any(i["present"] for i in cat["items"])
         assert cl.get("/api/docs", headers=H).get_json()["download"]["id"] == "qwen3.5-4b", "with no model, the one offered is the one that suits this computer"
         assert cl.post("/api/model/download", headers=H, json={"id": "nope"}).status_code == 400
     finally:
@@ -1891,6 +1924,130 @@ def test_check_off_and_reject_all():
     ok("checking pass: can be turned off for a document; a check gone wrong is undone by rejecting its suggestions")
 
 
+def test_delete_models_and_uninstall():
+    """A model Traslado downloaded can be deleted from Settings, never one from elsewhere or the one in use. Uninstall
+    deletes what was chosen (models and settings by default, documents only when asked) and leaves the rest."""
+    from app.settings import Settings
+    from app.store import Store
+    from app import download, uninstall, paths
+    home = tempfile.mkdtemp(prefix="traslado-unin-")
+    was = os.environ.get("TRASLADO_HOME")
+    os.environ["TRASLADO_HOME"] = home
+    try:
+        app = create_app(Settings(os.path.join(home, "settings.json")), Store(os.path.join(home, "docs")), manual=True)
+        app.config["TESTING"] = True
+        cl, H = app.test_client(), {"X-Traslado-Token": app.token}
+        own = download.models_dir()
+        for n in ("Qwen_Qwen3.5-4B-Q4_K_M.gguf", "mmproj-Qwen_Qwen3.5-4B-f16.gguf", "Qwen_Qwen3.5-9B-Q4_K_M.gguf", "mmproj-Qwen_Qwen3.5-9B-f16.gguf"):
+            with open(own / n, "wb") as f:
+                f.write(b"GGUF" + b"\0" * 4000)
+        other_dir = tempfile.mkdtemp(prefix="lmstudio-")
+        with open(os.path.join(other_dir, "x.gguf"), "wb") as f:
+            f.write(b"GGUF")
+        app.settings_obj = None
+        s = Settings(os.path.join(home, "settings.json"))
+        cl.post("/api/settings", headers=H, json={})
+        # the 9B is in use: it cannot be deleted; the 4B can, with its projector
+        from app import settings as _s
+        st = Settings(os.path.join(home, "settings.json"))
+        st.update({"backend": {"mode": "managed", "model_path": str(own / "Qwen_Qwen3.5-9B-Q4_K_M.gguf"), "mmproj_path": str(own / "mmproj-Qwen_Qwen3.5-9B-f16.gguf")}})
+        app2 = create_app(st, Store(os.path.join(home, "docs")), manual=True)
+        app2.config["TESTING"] = True
+        c2 = app2.test_client(); H2 = {"X-Traslado-Token": app2.token}
+        r = c2.post("/api/models/delete", headers=H2, json={"path": str(own / "Qwen_Qwen3.5-9B-Q4_K_M.gguf")})
+        assert r.status_code == 400 and "in use" in r.get_json()["error"]
+        r = c2.post("/api/models/delete", headers=H2, json={"path": os.path.join(other_dir, "x.gguf")})
+        assert r.status_code == 400 and os.path.isfile(os.path.join(other_dir, "x.gguf")), "a model from elsewhere is never deleted"
+        r = c2.post("/api/models/delete", headers=H2, json={"path": str(own / "Qwen_Qwen3.5-4B-Q4_K_M.gguf")}).get_json()
+        assert sorted(r["deleted"]) == ["Qwen_Qwen3.5-4B-Q4_K_M.gguf", "mmproj-Qwen_Qwen3.5-4B-f16.gguf"], r
+        assert (own / "Qwen_Qwen3.5-9B-Q4_K_M.gguf").is_file() and (own / "mmproj-Qwen_Qwen3.5-9B-f16.gguf").is_file()
+        # uninstall: a document, logs and settings exist
+        d = c2.post("/api/docs", headers=H2, data={"files": [(io.BytesIO(as_bytes(page_image(), "PNG")), "p1.png")]}, content_type="multipart/form-data").get_json()["doc"]
+        (paths.data_dir() / "logs").mkdir(exist_ok=True)
+        (paths.data_dir() / "logs" / "traslado.log").write_text("x")
+        inv = c2.get("/api/uninstall", headers=H2).get_json()
+        assert inv["models"]["bytes"] > 0 and inv["documents"]["count"] == 1 and inv["other"]["bytes"] > 0 and inv["app"]["how"] == "source", inv
+        assert c2.post("/api/uninstall", headers=H2, json={"models": True}).status_code == 400, "it must be confirmed"
+        r = c2.post("/api/uninstall", headers=H2, json={"confirm": "uninstall", "models": True, "other": True, "documents": False}).get_json()
+        assert r["ok"] and r["how"] == "source" and not r["left"], r
+        left = sorted(p.name for p in paths.data_dir().iterdir())
+        assert left == ["docs"] and (paths.data_dir() / "docs" / d["id"]).is_dir(), ("only the documents are kept", left)
+        c2.post("/api/uninstall", headers=H2, json={"confirm": "uninstall", "models": True, "other": True, "documents": True})
+        assert not os.path.exists(home), "with everything chosen, the data folder itself is gone"
+    finally:
+        os.chdir(_EMPTY)
+        if was is None:
+            os.environ.pop("TRASLADO_HOME", None)
+        else:
+            os.environ["TRASLADO_HOME"] = was
+    ok("models: Traslado's own downloads can be deleted (never others, never the one in use); uninstall deletes what was chosen")
+
+
+def test_regularise():
+    """Before a page is first transcribed it is turned upright (the detector's line shapes and the direction
+    classifier), and a picture page (a cover in colour) gets no fold mask and no columns. A page can be turned by
+    hand; its masks turn with it. The model's look over the document settles pages the detector was unsure of."""
+    from app import regularise
+    from app.settings import Settings
+    from app.store import Store
+    # the check itself, all four ways round
+    base = page_image()
+    for deg, want in ((0, 0), (90, 270), (180, 180), (270, 90)):
+        r = regularise.look(base.rotate(deg, expand=True))
+        assert r["turn"] == want and r["sure"] and not r["picture"], (deg, r)
+    # a cover: a coloured picture with a dark upright line and a little writing on it
+    cover = Image.new("RGB", (900, 1300), (40, 70, 140))
+    dr = ImageDraw.Draw(cover)
+    for y in range(1300):
+        dr.line([(0, y), (900, y)], fill=(40 + y // 10, 70, 140 - y // 20))
+    dr.rectangle([620, 0, 632, 1300], fill=(10, 10, 10))
+    dr.text((120, 160), "THE WAY OF THE GARDEN", fill=(255, 255, 255))
+    assert regularise.look(cover)["picture"], "most of a cover is not paper"
+    # in the app
+    srv, st, url = mock_llm.start(delay=0.0)
+    tmp = tempfile.mkdtemp(prefix="traslado-reg-")
+    app = create_app(Settings(os.path.join(tmp, "settings.json")), Store(os.path.join(tmp, "docs")), manual=True)
+    app.engine.start()
+    cl, H = app.test_client(), {"X-Traslado-Token": app.token}
+    try:
+        assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
+        get = lambda d: cl.get(f"/api/docs/{d}", headers=H).get_json()
+        files = [(io.BytesIO(as_bytes(cover, "PNG")), "p1.png"), (io.BytesIO(as_bytes(base.rotate(90, expand=True), "PNG")), "p2.png"),
+                 (io.BytesIO(as_bytes(base, "PNG")), "p3.png")]
+        d = cl.post("/api/docs", headers=H, data={"files": files}, content_type="multipart/form-data").get_json()["doc"]
+        cl.patch(f"/api/docs/{d['id']}", headers=H, json={"options": {"fold": "on"}})
+        cl.post(f"/api/docs/{d['id']}/reread", headers=H, json={"pages": [1, 2, 3]})
+        wait_for(lambda: get(d["id"])["summary"]["ready"] == 3, "three pages to be transcribed", 90)
+        pages = get(d["id"])["doc"]["pages"]
+        p1, p2, p3 = pages
+        assert p1["reg"]["picture"] and not p1.get("masks") and not p1.get("columns"), ("the cover: no fold mask, no columns", p1["reg"], p1.get("masks"))
+        assert p2["reg"]["turn"] == 270 and p2["w"] < p2["h"], ("the page that came turned is upright now", p2["reg"], p2["w"], p2["h"])
+        with Image.open(app.store.page_path(d["id"], 2)) as im:
+            assert im.width < im.height, "the stored picture itself was turned"
+        assert p3["reg"]["turn"] == 0 and p2["lines"], "an upright page is left as it is"
+        # turned by hand, with a mask on it: the mask turns too, the lines keep their text and lose their places
+        cl.put(f"/api/docs/{d['id']}/pages/3/masks", headers=H, json={"masks": [{"x0": 800, "y0": 0, "x1": 1000, "y1": 200}]})
+        r = cl.post(f"/api/docs/{d['id']}/pages/3/turn", headers=H, json={"deg": 90}).get_json()["doc"]["pages"][2]
+        assert r["reg"]["by"] == "you" and r["reg"]["turn"] == 90 and r["w"] > r["h"], r["reg"]
+        m = r["masks"][0]
+        assert (m["x0"], m["y0"], m["x1"], m["y1"]) == (0, 0, 200, 200), ("the top right corner is at the top left after a quarter to the left", m)
+        assert r["lines"] and all(ln.get("top") is None for ln in r["lines"]) and r["boxes"] is None
+        assert cl.post(f"/api/docs/{d['id']}/pages/3/turn", headers=H, json={"deg": 45}).status_code == 400
+        # the model's look over the document: a page the detector was unsure of is turned round as the model saw it
+        app.store.mutate(d["id"], lambda doc: doc["pages"][2].update(reg=dict(doc["pages"][2]["reg"], sure=False, by="auto", turn=0)))
+        st.way = "upside_down"
+        assert cl.post(f"/api/docs/{d['id']}/jobs", headers=H, json={"kind": "survey", "count": 3}).status_code == 200
+        wait_for(lambda: (get(d["id"])["doc"].get("survey") or {}).get("summary"), "the look over the document", 60)
+        doc = get(d["id"])["doc"]
+        assert doc["survey"]["summary"]["looked"] == 3 and doc["survey"]["summary"]["writing"] == "handwritten", doc["survey"]["summary"]
+        assert doc["pages"][2]["reg"]["turn"] == 180 and doc["pages"][2]["reg"]["how"] == "model", doc["pages"][2]["reg"]
+        assert doc["pages"][1]["reg"]["turn"] == 270, "a page the detector was sure of is not changed by the model"
+    finally:
+        app.engine.shutdown()
+        srv.shutdown()
+    ok("pages: turned upright before transcribing, by hand too (masks follow); picture pages get no fold mask; the model's look settles doubts")
+
+
 if __name__ == "__main__":
     # Checks that cannot run on Windows as written. The code they cover is the same on every system and is
     # checked by the Mac builds; what is NOT checked on Windows is starting and stopping the real llama-server there.
@@ -1899,7 +2056,7 @@ if __name__ == "__main__":
     skipped = []
     for fn in (test_squeezer, test_client_modes, test_free_mode_parse, test_line_logic, test_line_boxes, test_reflow_rules,
                test_structure_in_parts, test_temperature_limit, test_no_model_yet, test_runaway_recovery, test_app_flow,
-               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all):
+               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all, test_delete_models_and_uninstall, test_regularise):
         if os.name == "nt" and fn in POSIX_ONLY:
             # said out loud, never silently: this check is not run on Windows, and the reason
             skipped.append(fn.__name__)

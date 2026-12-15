@@ -199,3 +199,33 @@ def guess_line(options):
 def draft_listing(lines):
     """The draft as the check pass sees it: '1: text' per line."""
     return "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(lines))
+
+
+# -- looking over a document: one small picture at a time, so it works with any context and any vision model
+SURVEY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "writing": {"type": "string", "enum": ["handwritten", "printed", "both", "none"]},
+        "way": {"type": "string", "enum": ["upright", "upside_down", "turned_left", "turned_right"]},
+        "pages": {"type": "integer", "minimum": 0, "maximum": 2},
+        "facing_strip": {"type": "boolean"},
+        "columns": {"type": "integer", "minimum": 1, "maximum": 3},
+        "margin_notes": {"type": "boolean"},
+        "footnotes": {"type": "boolean"},
+        "picture": {"type": "boolean"},
+    },
+    "required": ["writing", "way", "pages", "facing_strip", "columns", "margin_notes", "footnotes", "picture"],
+}
+SURVEY_INSTRUCTION = """Look at this picture of a document page and describe its layout. Do not transcribe anything.
+
+- writing: is the writing on it handwritten, printed, both, or is there none.
+- way: which way the writing lies. "upright" if it reads normally; "upside_down" if it is turned round;
+  "turned_left" if the tops of the letters point to the left; "turned_right" if they point to the right.
+- pages: how many pages of a book, or sheets, the picture shows (2 for a book photographed open at both pages;
+  0 if it is not a page at all).
+- facing_strip: true if, beside the page, a narrow strip of another page shows at one edge (a book photographed open
+  at one page, with a little of the facing page beyond the fold).
+- columns: how many columns of text the page is set in (count one page only).
+- margin_notes: true if there are notes written or printed in the margins.
+- footnotes: true if there are footnotes at the foot of the page.
+- picture: true if the picture is mostly an illustration, map, photograph or cover rather than a page of text."""

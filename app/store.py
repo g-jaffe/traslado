@@ -185,6 +185,22 @@ class Store:
             self._save(doc)
             return n
 
+    def turn_page(self, doc_id, n, deg):
+        """Turn a page's picture (and its thumbnail) by deg anticlockwise: 90, 180 or 270. -> (width, height) after.
+        The page's record is the caller's to update (its size, and anything placed on the picture)."""
+        from PIL import Image
+        deg = int(deg) % 360
+        with self.lock:
+            for thumb, q in ((False, 92), (True, 80)):
+                path = self.page_path(doc_id, n, thumb=thumb)
+                if os.path.isfile(path):
+                    with Image.open(path) as im:
+                        out = im.convert("RGB").rotate(deg, expand=True)
+                    out.save(path, "JPEG", quality=q)
+                    if not thumb:
+                        size = out.size
+            return size
+
     def get(self, doc_id):
         with self.lock:
             doc = self.docs.get(doc_id)

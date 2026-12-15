@@ -356,3 +356,34 @@ def clean_masks(raw):
         if x1 - x0 >= 5 and y1 - y0 >= 5:
             out.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "by": by})
     return out
+
+
+def turn_masks(masks, deg):
+    """The same masks on the picture turned deg anticlockwise (90, 180, 270), in per mille."""
+    deg = int(deg) % 360
+
+    def turn(x, y):
+        for _ in range(deg // 90):
+            x, y = y, 1000 - x                     # a quarter anticlockwise: what was at the right is now at the top
+        return [x, y]
+    out = []
+    for m in masks or []:
+        pts = m.get("pts") or [[m["x0"], m["y0"]], [m["x1"], m["y0"]], [m["x1"], m["y1"]], [m["x0"], m["y1"]]]
+        out.append({"pts": [turn(p[0], p[1]) for p in pts], "by": m.get("by") or "user"})
+    return clean_masks(out)
+
+
+def text_crosses(fold, frags, w, h):
+    """Does writing run across this fold line? frags: the detector's boxes (pixels of a w x h picture). A fold
+    has the page on one side and the facing page on the other: no line of writing crosses it. Two or more boxes
+    reaching well over it on both sides mean it is something else."""
+    if not fold:
+        return False
+    at = lambda y: w * (fold["top"] + (fold["bottom"] - fold["top"]) * (y / float(h))) / 1000.0
+    reach = 0.015 * w
+    crossing = 0
+    for f in frags:
+        x = at((f["y0"] + f["y1"]) / 2.0)
+        if f["x0"] < x - reach and f["x1"] > x + reach:
+            crossing += 1
+    return crossing >= 2

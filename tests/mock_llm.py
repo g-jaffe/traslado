@@ -98,6 +98,12 @@ def answer(body, st):
             data = {top_key: [dict(zip(item_keys, r)) for r in rows]}
         else:
             data = {top_key: hit(prompt.split("PAGE ", 1)[-1])}
+    elif "describe its layout. Do not transcribe anything" in prompt:
+        # the look over a document: the stand-in sees every page upside down unless told otherwise (st.way)
+        st.survey_calls = getattr(st, "survey_calls", 0) + 1
+        seen = {"writing": "handwritten", "way": getattr(st, "way", "upside_down"), "pages": 1, "facing_strip": False, "columns": 1,
+                "margin_notes": False, "footnotes": False, "picture": False}
+        data = {k: seen[k] for k in props}
     elif "Suggest a title for a transcribed manuscript" in prompt:
         st.title_calls.append(prompt)
         data = {"title": "Cuaderno de la huerta, marzo y abril.", "about": "A garden notebook: sowing beans and waiting for the frost to end."}

@@ -299,7 +299,11 @@ def columns(path_or_image):
             a = x
             while x <= last and cover[x] <= 0.04 * top:
                 x += 1
-            if x - a >= 0.018 * w:
+            # A band near the middle of the picture may be narrower: the gutter between the two pages of a book
+            # photographed open is often only a centimetre of paper (1 % of the picture), where a gap between columns
+            # elsewhere has to be wider not to be mistaken for the space between two words.
+            middle = 0.38 * w <= (a + x) / 2.0 <= 0.62 * w
+            if x - a >= (0.008 if middle else 0.018) * w:
                 gaps.append((a, x))
         else:
             x += 1
@@ -312,9 +316,23 @@ def columns(path_or_image):
         thin = min(range(len(shares)), key=lambda k: shares[k])
         if shares[thin] >= 0.18:
             break
+        # one gap at the middle of the picture: two pages photographed together, where one of them may hold only a
+        # few lines (the end of a chapter). Each half is still a page of its own.
+        if len(gaps) == 1 and 0.38 * w <= sum(gaps[0]) / 2.0 <= 0.62 * w and shares[thin] >= 0.03:
+            break
         beside = [k for k in (thin - 1, thin) if 0 <= k < len(gaps)]
         gaps.pop(min(beside, key=lambda k: gaps[k][1] - gaps[k][0]))
     cuts = [(a + b) // 2 for a, b in gaps]
+    if not cuts:
+        # Two pages photographed open can nearly touch at the gutter, so there is no band wide enough. If at the
+        # middle of the picture there is a place that no line of writing crosses, with plenty of writing on both
+        # sides, the picture is still two pages (a page of prose always has lines across its middle).
+        band = range(int(0.40 * w), int(0.60 * w))
+        low = min(band, key=lambda x: cover[x]) if len(band) else None
+        if low is not None and cover[low] <= 0.05 * top and not any(f["x0"] < low - 0.004 * w and f["x1"] > low + 0.004 * w for f in strong):
+            left = sum(cover[:low]) / total
+            if 0.25 <= left <= 0.75:
+                cuts = [low]
     if not cuts:
         return []
     edges = [0] + [int(round(1000.0 * c / w)) for c in cuts] + [1000]

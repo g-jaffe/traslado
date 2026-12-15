@@ -73,7 +73,11 @@ class ManagedServer:
         except (OSError, ValueError):
             return
         try:
-            cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5).stdout
+            if os.name == "nt":               # no ps on Windows: ask tasklist for the program's name
+                cmd = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+                                     timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            else:
+                cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5).stdout
             if "llama-server" in cmd:
                 log.info("stopping a llama-server left over from an earlier run (pid %d)", pid)
                 os.kill(pid, signal.SIGTERM)
@@ -92,17 +96,24 @@ class ManagedServer:
         except Exception:
             return False
 
-    def _has_fit(self, exe):
-        """Does this llama-server place the layers itself to fit the free memory (--fit)? Asked once per program."""
+    def _help(self, exe):
+        """llama-server's --help text, asked once per program."""
         if exe not in self._fit_known:
             try:
                 extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
                 r = subprocess.run([exe, "--help"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL,
                                    cwd=os.path.dirname(exe) or None, **extra)
-                self._fit_known[exe] = "--fit-target" in ((r.stdout or "") + (r.stderr or ""))
+                self._fit_known[exe] = (r.stdout or "") + (r.stderr or "")
             except Exception:
-                self._fit_known[exe] = False
+                self._fit_known[exe] = ""
         return self._fit_known[exe]
+
+    def _has_flag(self, exe, flag):
+        return flag in self._help(exe)
+
+    def _has_fit(self, exe):
+        """Does this llama-server place the layers itself to fit the free memory (--fit)?"""
+        return self._has_flag(exe, "--fit-target")
 
     def _placement(self, exe, model, mmproj, ctx):
         """Where the model's layers go: the options for llama-server, and self.placed for the interface.
@@ -120,15 +131,20 @@ class ManagedServer:
         self.placed = {"mode": pl["mode"], "on_gpu": pl["on_gpu"], "text": pl["text"], "fits": pl["fits"], "by": "estimate"}
         if use == "cpu" or (pl["mode"] == "cpu" and not mach["unified"]):
             return ["-ngl", "0"]
+        # Only the card chosen above: llama.cpp otherwise spreads layers over every device it lists, the graphics
+        # built into the processor included, which borrows ordinary memory and slows the whole model down.
+        dev = []
+        if not mach["unified"] and mach.get("gpu_id") and len(mach["gpus"]) > 1 and self._has_flag(exe, "--device"):
+            dev = ["--device", mach["gpu_id"]]
         if self._has_fit(exe):
             self.placed["by"] = "llama.cpp"
             # the margin left free on the card: llama.cpp's usual 1 GB, plus room for the image projector, which
             # is loaded after the layers are placed
             margin = int((hardware.GPU_MARGIN + need["mmproj"] * 1.3) // (1 << 20))
-            return ["--fit", "on", "--fit-target", str(margin)]
+            return dev + ["--fit", "on", "--fit-target", str(margin)]
         if pl["mode"] == "shared" and need["layers"]:
-            return ["-ngl", str(max(0, int(need["layers"] * pl["on_gpu"])))]
-        return ["-ngl", "99"]
+            return dev + ["-ngl", str(max(0, int(need["layers"] * pl["on_gpu"])))]
+        return dev + ["-ngl", "99"]
 
     def _spawn(self, exe, model, mmproj, ctx, with_mtp):
         with socket.socket() as so:
@@ -306,13 +322,23 @@ class ManagedServer:
                 self.settings.update({"mtp_known": mk})
 
     def _stop_now(self):
+        mine = {p.pid for p in (self.pending, self.proc) if p is not None}
         self._terminate(self.pending)
         self._terminate(self.proc)
         self.proc, self.pending, self.url, self.state, self.mtp = None, None, None, "stopped", False
+        # Delete the record only when it names a server this run started and has just stopped. A record left by
+        # an earlier run that crashed names a server that may still be running: _kill_stale needs it to stop
+        # that one. (Until 0.34.2 it was deleted here first, so the leftover server was never stopped.)
         try:
-            os.remove(self.pidfile)
-        except OSError:
-            pass
+            with open(self.pidfile) as f:
+                recorded = int(f.read().strip())
+        except (OSError, ValueError):
+            return
+        if recorded in mine:
+            try:
+                os.remove(self.pidfile)
+            except OSError:
+                pass
 
     def stop(self, final=False):
         """Stop the server, also one that is still starting. final=True (the app is quitting) also refuses

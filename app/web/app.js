@@ -73,7 +73,11 @@ async function api(method, path, body) {
   return r;
 }
 const coverUrl = d => `/api/docs/${d.id}/cover?t=${encodeURIComponent(T)}&v=${(d.cover && d.cover.v) || 0}`;
-const img = (id, n, thumb) => `/api/docs/${id}/pages/${n}/image?t=${encodeURIComponent(T)}${thumb ? "&thumb=1" : ""}`;
+/* A page's picture can be turned (by hand, or upright when it is first transcribed): its address carries how far,
+   so the window fetches the turned picture instead of showing the one it already has. */
+const IMGV = {};
+const img = (id, n, thumb) => `/api/docs/${id}/pages/${n}/image?t=${encodeURIComponent(T)}${thumb ? "&thumb=1" : ""}${IMGV[id + ":" + n] ? "&v=" + IMGV[id + ":" + n] : ""}`;
+function noteTurns(doc) { for (const p of doc.pages || []) if (p.reg && p.reg.turn) IMGV[doc.id + ":" + p.n] = `${p.reg.turn}${p.reg.by === "you" ? "u" : ""}${p.w}`; }
 const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + "s")}`;
 
 let toastTimer = null;
@@ -139,7 +143,7 @@ const Q = { open: false, items: null, timer: null, redraw: null };
 function queueWord(it) {
   if (it.kind === "transcribe") return it.left >= it.of && it.of > 1 ? `Transcribe all ${it.of} pages` : (it.left === 1 ? `Transcribe page ${it.first}` : `Transcribe ${it.left} pages`);
   if (it.kind === "check") return it.left === 1 ? `Check page ${it.first} again` : `Check ${it.left} pages again`;
-  return { vocab: "Build the keyword list", tag: "Tag the pages with keywords", search: `Ask the model: “${it.query || ""}”`, title: "Suggest a title", outline: "Work out the structure" }[it.kind] || it.kind;
+  return { vocab: "Build the keyword list", tag: "Tag the pages with keywords", search: `Ask the model: “${it.query || ""}”`, title: "Suggest a title", outline: "Work out the structure", survey: "Look over the document", compare: "Compare models" }[it.kind] || it.kind;
 }
 async function queueLoad() {
   try { const r = await api("GET", "/api/queue"); Q.items = r.items; } catch (e) { /* the next try may do better */ }
@@ -195,17 +199,28 @@ function fmtDur(sec) {
 const fmtWhen = t => new Date(t * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
 function engineChip(engine) {
-  /* The state of the model, as a small icon in the toolbar. It always takes the same space, so a state that
-     comes and goes (cooling between pages, starting) moves nothing on the page. The words are in its tooltip. */
-  const st = engine ? engine.state : "idle";
+  /* The model, in the toolbar: a small button that reads "Model", with an animated mark for what it is doing and a
+     gear that turns when the pointer is on it, since it opens the model settings. It always takes the same space,
+     so a state that comes and goes (cooling, starting) moves nothing on the page.
+       off      the model Traslado runs is not loaded: a hollow ring
+       ready    loaded, or a server that answers, and nothing to do: a steady green dot
+       starting a ring with a turning arc          working   three bars moving like a level meter
+       cooling  three bars sinking slowly, blue    warn      no model, or it cannot be reached: amber, with words */
+  const st = engine ? engine.state : "idle", be = (S.app && S.app.backend) || {};
+  const ms = engine && engine.managed ? engine.managed.state : "";
+  const kind = { nomodel: "warn", waiting: "warn", cooling: "cool", starting: "spin", connecting: "spin", working: "busy" }[st]
+    || (be.mode === "managed" && ms !== "running" ? "off" : "ready");
+  const word = { warn: st === "nomodel" ? "No model yet" : "Not reachable", cool: "Cooling", spin: "Starting", busy: "Working", off: "Off", ready: "Ready" }[kind];
   const say = { nomodel: (engine && engine.message) || "No model is set up yet. Pages wait until one is.",
     waiting: "The model cannot be reached. " + ((engine && engine.message) || "") + " Pages continue as soon as it answers.",
     cooling: (engine && engine.message) || "Paused to cool.", starting: (engine && engine.message) || "Starting the model.",
-    connecting: (engine && engine.message) || "Starting the model.", working: (engine && engine.message) || "The model is working." }[st] || "The model is idle.";
-  const kind = { nomodel: "warn", waiting: "warn", cooling: "cool", starting: "spin", connecting: "spin", working: "busy" }[st] || "idle";
-  const label = st === "nomodel" ? "No model yet" : (st === "waiting" ? "Model not reachable" : "");
-  return h("a", { class: "echip " + kind, href: "#/settings", title: say, "aria-label": say },
-    h("span", { class: "ei" }, kind === "cool" ? [h("i", {}), h("i", {}), h("i", {})] : null), label ? h("span", { class: "el" }, label) : null);
+    connecting: (engine && engine.message) || "Starting the model.", working: (engine && engine.message) || "The model is working." }[st]
+    || (kind === "off" ? "The model is not loaded. It starts by itself when there is something to transcribe." : "The model is ready.");
+  const name = be.model_label || be.model || "";
+  return h("a", { class: "echip " + kind, href: "#/settings", title: `${name ? name + ": " : ""}${say}\nClick for the model settings.`, "aria-label": `Model: ${word}. Open the model settings` },
+    h("span", { class: "ei", "aria-hidden": "true" }, kind === "busy" || kind === "cool" ? [h("i", {}), h("i", {}), h("i", {})] : null),
+    h("span", { class: "el" }, h("b", {}, "Model"), h("span", { class: "es" }, word)),
+    h("span", { class: "eg", "aria-hidden": "true" }, svg("M8 5.6a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8zM8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1", 13)));
 }
 
 // ---------------------------------------------------------------------------------------------- routing
@@ -281,11 +296,11 @@ async function viewSettings() {
     try { await api("POST", `/api/docs/${cmp.doc}/jobs`, { kind: "compare", models: [...cmp.picked], count: cmp.count }); } catch (e) { toast(e.message); }
     cmp.busy = false; await cmpPoll();
   }
-  function compareCard() {
-    if (st.mode !== "managed" || !st.found) return null;
+  function compareCard(inner) {
+    if (!st.found) return h("div", { class: "row hint" }, h("span", { class: "spinner" }), "Looking for models…");
     const disk = (st.found.disk || []).filter(m => m.mmproj), going = cmp.job && ["queued", "working"].includes(cmp.job.state), res = cmp.result;
     const best = res ? res.rows.filter(r => r.cer != null).sort((a, b) => a.cer - b.cer)[0] : null;
-    return h("div", { class: "card mcmp" },
+    return h("div", { class: (inner ? "" : "card ") + "mcmp" },
       h("div", {}, h("b", {}, "Compare models on your checked pages"),
         h("div", { class: "hint" }, "Each model transcribes a few pages you have already checked, from the scan alone, and is scored against your text. It shows which model reads your documents best on this computer, and how long each takes.")),
       !cmp.docs ? h("div", { class: "hint" }, "Looking for checked pages…")
@@ -312,70 +327,184 @@ async function viewSettings() {
           + "The pages were corrected from one model's transcription, so that model has a small advantage: its mistakes that nobody noticed count as right. A few pages are a rough measure.")) : null);
   }
   const MODE_WORD = { gpu: "On the graphics card", shared: "Shared with memory", cpu: "Processor only", no: "Probably too big" };
-  function modelsCard() {
-    if (!cat || st.mode !== "managed") return null;
-    const m = cat.machine, dl = cat.download || {}, busy = dl.state === "working";
-    const has = m.kind === "mac" ? `${m.ram} GB of memory, shared with the graphics` : m.kind === "gpu" ? `${m.ram} GB of memory, and a graphics card with ${m.gpu} GB${m.gpu_name ? " (" + m.gpu_name + ")" : ""}` : `${m.ram} GB of memory, and no graphics card that the engine can use`;
-    return h("div", { class: "card mcat" },
-      h("div", {}, h("b", {}, "Models Traslado can download"), h("div", { class: "hint" }, `This computer has ${has}. From Hugging Face; a download carries on where it stopped.`)),
-      cat.items.map(it => {
-        const mine = busy && dl.id === it.id, pct = mine && dl.total ? Math.min(100, 100 * dl.got / dl.total) : 0, word = MODE_WORD[it.plan.mode] || "";
-        return h("div", { class: "mrow" + (it.recommended ? " rec" : "") + (it.in_use ? " on" : ""), "data-id": it.id },
-          h("div", { class: "grow" },
-            h("div", { class: "mname" }, h("b", {}, it.label), h("span", { class: "msize" }, `${it.gb} GB`),
-              it.recommended ? h("span", { class: "tagx rec" }, "Suits this computer") : null, it.in_use ? h("span", { class: "tagx" }, "In use") : null),
-            h("div", { class: "hint" }, it.about),
-            h("div", { class: "fit " + (it.plan.fits ? it.plan.mode : "no") }, it.plan.fits ? h("b", {}, word + ". ") : null, it.plan.text),
-            mine ? [h("div", { class: "bar", role: "img", "aria-label": `${Math.round(pct)}% downloaded` }, h("span", { style: `width:${pct.toFixed(1)}%` })),
-                    h("div", { class: "hint" }, `${(dl.got / 1e9).toFixed(1)} of ${(dl.total / 1e9).toFixed(1)} GB · ${dl.file}`)] : null,
-            dl.id === it.id && dl.state === "error" ? h("div", { class: "hint", style: "color:var(--red-ink)" }, dl.error) : null),
-          mine ? h("button", { class: "btn", onclick: stopFetch }, "Stop")
-            : it.in_use ? null
-            : h("button", { class: "btn" + (it.recommended ? " primary" : ""), disabled: busy, onclick: () => fetchModel(it.id) },
-                it.present ? "Use this model" : (dl.id === it.id && ["stopped", "error"].includes(dl.state) ? "Carry on" : "Download")));
-      }));
+  /* The model, in one card: the model in use and how it runs here, and under it a browser of every model there is to
+     choose (on this computer, to download, on a model server). Choosing one in the browser tests it with a sample image
+     and, when it reads it, switches to it: there is no separate test step. */
+  function where(be) {
+    if (!be || !be.mode) return "";
+    if (be.mode === "managed") return "Run by Traslado on this computer";
+    if (be.mode === "local") return "On a model server on this computer" + (be.url ? ` (${be.url.replace(/^https?:\/\//, "").replace(/\/v1$/, "")})` : "");
+    return "On another computer" + (be.url ? ` (${be.url.replace(/^https?:\/\//, "").replace(/\/v1$/, "")})` : "");
   }
-  function fitCard() {
-    /* how the model in use fits here, the context it is given (with a floor, the suggested size marked, and the most
-       this computer can hold), and whether the graphics card is used */
-    if (!cat || st.mode !== "managed") return null;
+  function hwLine() {
+    if (!cat) return "";
+    const m = cat.machine, also = (m.others || []).length ? ` The ${m.others.join(", ")} built into the processor is not used: it borrows ordinary memory.` : "";
+    if (m.kind === "mac") return `This Mac: ${m.ram} GB of memory, shared with the graphics.`;
+    if (m.kind === "gpu") return `This computer: ${m.ram} GB of memory · ${m.gpu_name || "graphics card"}, ${m.gpu} GB.` + also;
+    return `This computer: ${m.ram} GB of memory, and no graphics card that llama.cpp can use.` + also;
+  }
+  async function useModel(key, body) {
+    /* test this model with a sample image; when it reads it, it becomes the model in use */
+    st.using = key; st.rowSay = {}; draw();
+    let r;
+    try { r = await api("POST", "/api/backend/test", body); } catch (e) { r = { ok: false, message: e.message }; }
+    st.using = "";
+    if (r.state) S.app = r.state;
+    if (r.ok) { st.result = r; st.mode = body.mode; st.modelPath = body.model_path || ""; st.mmproj = body.mmproj_path || ""; st.modelLabel = body.model_label || ""; }
+    else st.rowSay[key] = r.message || "It did not work.";
+    await readCat(); draw();
+  }
+  async function testNow() {
+    const be = S.app.backend || {};
+    if (!be.mode) return;
+    st.testing = true; draw();
+    const body = { mode: be.mode, url: be.url, model: be.model, model_path: be.model_path, mmproj_path: be.mmproj_path, model_label: be.model_label };
+    try { const r = await api("POST", "/api/backend/test", body); st.result = r; if (r.state) S.app = r.state; } catch (e) { st.result = { ok: false, message: e.message }; }
+    st.testing = false; await readCat(); draw();
+  }
+  async function deleteModel(m) {
+    if (st.confirmDel !== m.path) { st.confirmDel = m.path; draw(); return; }
+    st.confirmDel = "";
+    try { const r = await api("POST", "/api/models/delete", { path: m.path }); cat = r.catalog; toast(`Deleted ${m.label}: ${r.freed_gb} GB freed.`); discover(); }
+    catch (e) { toast(e.message); }
+    draw();
+  }
+  function ctxField() {
+    /* the context size: steps from the least a page needs to the most this computer has room for with this model.
+       The suggested size is a faint ring on the track and a word under its tick, nothing that can overlap. */
     const now = cat.now, steps = cat.steps, top = now && now.max_ctx >= cat.min_ctx ? now.max_ctx : steps[steps.length - 1];
-    const usable = steps.filter(v => v <= Math.max(top, cat.ctx)), at = Math.max(0, usable.indexOf(usable.reduce((b, v) => Math.abs(v - cat.ctx) < Math.abs(b - cat.ctx) ? v : b, usable[0])));
+    const usable = steps.filter(v => v <= Math.max(top, cat.ctx));
+    const at = Math.max(0, usable.indexOf(usable.reduce((b, v) => Math.abs(v - cat.ctx) < Math.abs(b - cat.ctx) ? v : b, usable[0])));
     const good = now ? now.good_ctx : 16384, gi = usable.indexOf(good), k = v => (v / 1024) + "k";
     const pos = i => usable.length > 1 ? (i / (usable.length - 1)) * 100 : 0;
-    const said = cat.placed && cat.placed.text ? cat.placed.text : now ? now.text : "";
-    return h("div", { class: "card mfit" },
-      h("div", {}, h("b", {}, now ? `How ${now.label} runs here` : "Memory"), said ? h("div", { class: "fit " + (now && !now.fits ? "no" : now ? now.mode : "") }, said) : h("div", { class: "hint" }, "Choose or download a model to see how it fits.")),
-      h("div", { class: "field" }, h("label", { for: "ctx" }, `Context size: ${cat.ctx.toLocaleString()} tokens`),
-        h("div", { class: "ctxs" },
-          h("input", { id: "ctx", type: "range", min: 0, max: Math.max(1, usable.length - 1), step: 1, value: at, disabled: usable.length < 2, "aria-valuetext": `${usable[at]} tokens`,
-                       oninput: e => { const lb = e.target.closest(".field").querySelector("label"); if (lb) lb.textContent = `Context size: ${usable[+e.target.value].toLocaleString()} tokens`; },
-                       onchange: async e => { await saveAdv({ ctx: usable[+e.target.value] }); await readCat(); draw(); } }),
-          h("div", { class: "ticks", "aria-hidden": "true" }, usable.map((v, i) => h("span", { class: "tk" + (v === good ? " good" : ""), style: `left:${pos(i)}%` }, k(v))),
-            gi >= 0 ? h("span", { class: "ghost", style: `left:${pos(gi)}%` }, "suggested") : null)),
-        h("div", { class: "hint" }, `A page needs about 6,000 tokens and a dense one up to 10,000, so ${cat.min_ctx.toLocaleString()} is the least Traslado allows and 16,384 is comfortable. More context takes more memory`
-          + (now && now.max_ctx >= cat.min_ctx && now.max_ctx < steps[steps.length - 1] ? `; with this model this computer has room for about ${now.max_ctx.toLocaleString()}.` : ".")
-          + (now && now.good_ctx !== cat.ctx && gi >= 0 ? ` Suggested here: ${good.toLocaleString()}.` : ""))),
-      cat.machine.kind === "gpu" ? h("div", { class: "field" }, h("label", { for: "gpuuse" }, "Graphics card"),
+    return h("div", { class: "field" }, h("label", { for: "ctx" }, "Context size ", h("b", { id: "ctxv" }, `${cat.ctx.toLocaleString()} tokens`)),
+      h("div", { class: "ctxs", style: `--good:${gi >= 0 ? pos(gi) : -100}%` },
+        h("div", { class: "track" }, gi >= 0 ? h("span", { class: "ghost", "aria-hidden": "true" }) : null,
+        h("input", { id: "ctx", type: "range", min: 0, max: Math.max(1, usable.length - 1), step: 1, value: at, disabled: usable.length < 2, "aria-valuetext": `${usable[at]} tokens`,
+                     oninput: e => { const v = root.querySelector("#ctxv"); if (v) v.textContent = `${usable[+e.target.value].toLocaleString()} tokens`; },
+                     onchange: async e => { await saveAdv({ ctx: usable[+e.target.value] }); await readCat(); draw(); } })),
+        h("div", { class: "ticks", "aria-hidden": "true" }, usable.map((v, i) => h("span", { class: "tk" + (i === gi ? " sug" : "") + (i === 0 ? " first" : i === usable.length - 1 ? " last" : ""), style: `left:${pos(i)}%` },
+          k(v), i === gi ? h("small", {}, "suggested") : null)))),
+      h("div", { class: "hint" }, `A page needs about 6,000 tokens and a dense one up to 10,000: ${cat.min_ctx.toLocaleString()} is the least Traslado allows. More context takes more memory`
+        + (now && now.max_ctx >= cat.min_ctx && now.max_ctx < steps[steps.length - 1] ? `; this computer has room for about ${now.max_ctx.toLocaleString()} with this model.` : ".")));
+  }
+  function modelCard() {
+    const be = S.app.backend || {}, now = cat && cat.now, managed = be.mode === "managed";
+    const name = be.model_label || be.model || (be.model_path ? be.model_path.split(/[\\/]/).pop() : "");
+    const said = managed && cat ? (cat.placed && cat.placed.text ? cat.placed.text : now ? now.text : "") : "";
+    const open = st.browse || !name;
+    return h("div", { class: "card mcard" },
+      h("div", { class: "mhead" },
+        h("div", { class: "mnow grow" },
+          h("div", { class: "caps" }, "Model in use"),
+          h("div", { class: "mtitle" }, name ? h("b", {}, name) : h("b", { class: "soft" }, "No model chosen yet"),
+            name && st.result ? h("span", { class: "tagx " + (st.result.ok ? "ok" : "bad") }, st.result.ok ? "Reads page images" : "Last test failed") : null),
+          name ? h("div", { class: "hint" }, where(be)) : h("div", { class: "hint" }, "Choose one below: one already on this computer, one to download, or a model server.")),
+        name ? h("button", { class: "btn small", disabled: st.testing, title: "Send one sample image to the model to make sure it still reads it", onclick: testNow }, st.testing ? "Testing…" : "Test again") : null,
+        h("button", { class: "btn" + (open ? " on" : " primary"), "aria-expanded": String(open), onclick: () => { st.browse = !open; draw(); } }, open ? "Close the list" : "Change model")),
+      st.testing ? h("div", { class: "row hint", style: "gap:8px" }, h("span", { class: "spinner" }), managed ? "Starting the model and reading a sample. A large model takes a minute or two." : "Sending a sample image…") : null,
+      st.result && !st.testing ? h("div", { class: "result " + (st.result.ok ? "ok" : "bad") }, svg(st.result.ok ? ICON.ok : ICON.bad, 18), h("div", {}, st.result.message, st.result.ok ? facts(st.result.caps) : null)) : null,
+      managed && said ? h("div", { class: "fit " + (now && !now.fits ? "no" : now ? now.mode : "") }, now && now.fits ? h("b", {}, (MODE_WORD[now.mode] || "") + ". ") : null, said) : null,
+      cat ? h("div", { class: "hint" }, hwLine()) : null,
+      S.app.engine && S.app.engine.speed ? h("div", { class: "hint" }, `Measured with ${S.app.engine.speed.model}: ${S.app.engine.speed.sec_per_page} s a page, over ${plural(S.app.engine.speed.pages, "page")}.`) : null,
+      managed && cat ? ctxField() : null,
+      managed && cat && cat.machine.kind === "gpu" ? h("div", { class: "field" }, h("label", { for: "gpuuse" }, "Graphics card"),
         h("select", { id: "gpuuse", onchange: async e => { await saveAdv({ gpu: e.target.value }); await readCat(); draw(); } },
           h("option", { value: "auto", selected: cat.gpu !== "cpu" }, "Use it as far as the model fits (default)"),
           h("option", { value: "cpu", selected: cat.gpu === "cpu" }, "Do not use it: processor only")),
-        h("div", { class: "hint" }, "A model bigger than the card is shared between the card and ordinary memory: it runs, more slowly.")) : null);
+        h("div", { class: "hint" }, "A model bigger than the card is shared between the card and ordinary memory: it runs, more slowly.")) : null,
+      open ? browser() : null);
   }
-
+  function browser() {
+    const tabs = [["disk", "On this computer"], ["get", "Download"], ["servers", "Model servers"], ["compare", "Compare"]];
+    const tab = st.tab || "disk";
+    return h("div", { class: "mbrowse" },
+      h("div", { class: "seg mtabs", role: "tablist" }, tabs.map(([k, w]) => h("button", { role: "tab", "aria-selected": String(tab === k), class: tab === k ? "on" : "", onclick: () => { st.tab = k; draw(); } }, w))),
+      tab === "disk" ? diskTab() : tab === "get" ? getTab() : tab === "servers" ? serversTab() : compareCard(true));
+  }
+  function modelRow(o) {
+    /* one model in the browser: o = {key, label, size, where, about, fit, tags, action, extra, say} */
+    return h("div", { class: "mrow" + (o.on ? " on" : "") + (o.rec ? " rec" : ""), "data-key": o.key },
+      h("div", { class: "grow" },
+        h("div", { class: "mname" }, h("b", {}, o.label), o.size ? h("span", { class: "msize" }, o.size) : null, o.tags),
+        o.where ? h("div", { class: "hint" }, o.where) : null,
+        o.about ? h("div", { class: "hint" }, o.about) : null,
+        o.fit ? h("div", { class: "fit " + (o.fit.fits ? o.fit.mode : "no") }, o.fit.fits ? h("b", {}, (MODE_WORD[o.fit.mode] || "") + ". ") : null, o.fit.text) : null,
+        o.extra, o.say ? h("div", { class: "hint", style: "color:var(--red-ink)" }, o.say) : null,
+        st.using === o.key ? h("div", { class: "row hint", style: "gap:8px;margin-top:6px" }, h("span", { class: "spinner" }), "Starting it and reading a sample image…") : null),
+      h("div", { class: "macts" }, o.action));
+  }
+  function diskTab() {
+    if (!cat || !st.found) return h("div", { class: "row hint" }, h("span", { class: "spinner" }), "Looking for models on this computer…");
+    if (!st.found.bundled.available) return h("div", { class: "hint" }, "The llama.cpp engine is missing from this copy of the app, so it cannot run a model itself. Use a model server instead.");
+    const vision = cat.disk.filter(m => m.kind === "vision"), other = cat.disk.filter(m => m.kind !== "vision" && m.own);
+    const busy = !!st.using;
+    const delBtn = m => m.own && !m.in_use ? h("button", { class: "btn small" + (st.confirmDel === m.path ? " danger" : " ghostb"), title: "Delete this model's files from this computer", onclick: () => deleteModel(m) },
+      st.confirmDel === m.path ? `Delete ${m.gb} GB?` : "Delete") : null;
+    return h("div", { class: "mlist" },
+      !vision.length ? h("div", { class: "hint" }, "No model that reads images was found on this computer. Download one, or choose a file.") : null,
+      vision.map(m => modelRow({ key: m.path, label: m.label, size: `${m.gb} GB`, where: m.where, fit: m.plan, on: m.in_use, say: st.rowSay && st.rowSay[m.path],
+        tags: m.in_use ? h("span", { class: "tagx" }, "In use") : null,
+        action: [m.in_use ? null : h("button", { class: "btn small primary", disabled: busy, onclick: () => useModel(m.path, { mode: "managed", model_path: m.path, mmproj_path: m.mmproj, model_label: m.label }) }, "Use"), delBtn(m)] })),
+      other.length ? [h("div", { class: "caps", style: "margin-top:6px" }, "Other files Traslado downloaded"),
+        other.map(m => modelRow({ key: m.path, label: m.label, size: `${m.gb} GB`, where: m.kind === "search" ? "Used for search by meaning. Downloaded again on the next such search." : m.where, action: delBtn(m) }))] : null,
+      h("div", { class: "row", style: "gap:8px" }, S.app.native ? h("button", { class: "btn small", onclick: chooseFile }, "Choose a model file…")
+        : [h("input", { id: "mpath", type: "text", placeholder: "Or the path of a .gguf file", style: "flex:1", onchange: e => { const v = e.target.value.trim(); if (v) useModel(v, { mode: "managed", model_path: v, mmproj_path: "", model_label: v.split(/[\\/]/).pop() }); } })],
+        h("span", { class: "hint" }, "Models from LM Studio and Ollama are found by themselves. Only models Traslado downloaded can be deleted here.")));
+  }
+  function getTab() {
+    if (!cat) return h("div", { class: "row hint" }, h("span", { class: "spinner" }), "Reading the list…");
+    const dl = cat.download || {}, busy = dl.state === "working";
+    return h("div", { class: "mlist" },
+      h("div", { class: "hint" }, "Recommended models, from Hugging Face. A download carries on where it stopped. " + hwLine()),
+      cat.items.map(it => {
+        const mine = busy && dl.id === it.id, pct = mine && dl.total ? Math.min(100, 100 * dl.got / dl.total) : 0;
+        const elsewhere = !it.present ? cat.disk.find(m => m.catalog === it.id) : null;     // the same file already here, from LM Studio say
+        return modelRow({ key: "get:" + it.id, label: it.label, size: `${it.gb} GB`, about: it.about, fit: it.plan, on: it.in_use, rec: it.recommended,
+          tags: [it.recommended ? h("span", { class: "tagx rec" }, "Suits this computer") : null, it.present ? h("span", { class: "tagx" }, it.in_use ? "In use" : "Downloaded") : null,
+                 elsewhere ? h("span", { class: "tagx" }, elsewhere.in_use ? "In use" : "Already on this computer (" + elsewhere.where + ")") : null],
+          extra: [mine ? [h("div", { class: "bar", role: "img", "aria-label": `${Math.round(pct)}% downloaded` }, h("span", { style: `width:${pct.toFixed(1)}%` })),
+                          h("div", { class: "hint" }, `${(dl.got / 1e9).toFixed(1)} of ${(dl.total / 1e9).toFixed(1)} GB · ${dl.file}`)] : null,
+                  dl.id === it.id && dl.state === "error" ? h("div", { class: "hint", style: "color:var(--red-ink)" }, dl.error) : null],
+          action: mine ? h("button", { class: "btn small", onclick: stopFetch }, "Stop")
+            : it.in_use || (elsewhere && elsewhere.in_use) ? null
+            : elsewhere ? h("button", { class: "btn small primary", disabled: !!st.using, onclick: () => useModel("get:" + it.id, { mode: "managed", model_path: elsewhere.path, mmproj_path: elsewhere.mmproj, model_label: it.label }) }, "Use")
+            : h("button", { class: "btn small" + (it.recommended || it.present ? " primary" : ""), disabled: busy || !!st.using, onclick: () => fetchModel(it.id) },
+                it.present ? "Use" : (dl.id === it.id && ["stopped", "error"].includes(dl.state) ? "Carry on" : "Download")) });
+      }));
+  }
+  function serversTab() {
+    const f = st.found, be = S.app.backend || {};
+    if (!f) return h("div", { class: "row hint" }, h("span", { class: "spinner" }), "Looking for model servers…");
+    const busy = !!st.using;
+    return h("div", { class: "mlist" },
+      h("div", { class: "caps" }, "On this computer"),
+      !f.local.length ? h("div", { class: "row hint", style: "gap:10px" }, "No Ollama or LM Studio server is running on this computer.", h("button", { class: "btn small", onclick: discover }, "Look again"))
+        : f.local.map(srv => srv.models.map(mid => { const key = srv.url + "|" + mid, on = be.mode === "local" && be.url === srv.url && be.model === mid;
+            return modelRow({ key, label: mid, where: srv.name, on, say: st.rowSay && st.rowSay[key], tags: on ? h("span", { class: "tagx" }, "In use") : null,
+              action: on ? null : h("button", { class: "btn small", disabled: busy, onclick: () => useModel(key, { mode: "local", url: srv.url, model: mid, model_label: mid + " on " + srv.name }) }, "Use") }); })),
+      h("div", { class: "caps", style: "margin-top:8px" }, "On another computer"),
+      h("div", { class: "mrow col" },
+        h("div", { class: "field" }, h("label", { for: "addr" }, "Server address"),
+          h("input", { id: "addr", type: "url", value: st.url, placeholder: "http://your-pc.local:8080/v1", oninput: e => { st.url = e.target.value; }, onchange: listRemote }),
+          st.modelsError ? h("div", { class: "hint", style: "color:var(--red-ink)" }, st.modelsError) : null),
+        h("div", { class: "field" }, h("label", { for: "key" }, "Access key ", h("span", { class: "soft" }, "(only if your server asks for one)")),
+          h("input", { id: "key", type: "password", value: st.key, autocomplete: "off", placeholder: S.app.has_key ? "A key is saved" : "Kept in the system's key store",
+                       oninput: e => { st.key = e.target.value; }, onchange: listRemote })),
+        h("div", { class: "field" }, h("label", { for: "rmodel" }, "Model"),
+          st.models && st.models.length
+            ? h("select", { id: "rmodel", onchange: e => { st.model = e.target.value; } }, st.models.map(m => h("option", { value: m, selected: m === st.model }, m)))
+            : h("input", { id: "rmodel", type: "text", value: st.model, placeholder: "Filled in from the server's list, or type a name", oninput: e => { st.model = e.target.value; } })),
+        st.rowSay && st.rowSay.remote ? h("div", { class: "hint", style: "color:var(--red-ink)" }, st.rowSay.remote) : null,
+        st.using === "remote" ? h("div", { class: "row hint", style: "gap:8px" }, h("span", { class: "spinner" }), "Sending a sample image…") : null,
+        h("div", {}, h("button", { class: "btn small primary", disabled: busy || !st.url.trim(), onclick: () => useModel("remote", { mode: "remote", url: st.url, key: st.key, model: st.model, model_label: st.model }) }, "Connect and use"))));
+  }
   async function discover() {
     st.found = null; draw();
     try { st.found = await api("GET", "/api/backend/discover"); } catch (e) { st.found = { local: [], disk: [], bundled: { available: false } }; }
     if (!st.mode) st.mode = st.found.bundled.available && S.app.arch === "arm64" ? "managed" : (st.found.local.length ? "local" : "remote");
-    if (st.mode === "local" && !st.localUrl && st.found.local.length) st.localUrl = st.found.local[0].url;
-    if (st.mode === "managed" && !st.modelPath && st.found.disk.length) pickDisk(st.found.disk[0]);
     draw();
   }
-  function pickDisk(m) { st.modelPath = m.path; st.mmproj = m.mmproj || ""; st.modelLabel = m.name; }
-  function setMode(m) { st.mode = m; st.result = null; st.models = null; st.modelsError = "";
-    if (m === "local" && st.found && !st.localUrl && st.found.local.length) st.localUrl = st.found.local[0].url;
-    if (m === "managed" && st.found && !st.modelPath && st.found.disk.length) pickDisk(st.found.disk[0]);
-    draw(); }
   async function listRemote() {
     if (!st.url.trim()) return;
     st.modelsError = ""; st.models = null;
@@ -385,19 +514,8 @@ async function viewSettings() {
     draw();
   }
   async function chooseFile() {
-    try { const r = await api("POST", "/api/pick-model"); if (r.path) { st.modelPath = r.path; st.mmproj = r.mmproj || ""; st.modelLabel = r.name; st.result = null; draw(); } }
+    try { const r = await api("POST", "/api/pick-model"); if (r.path) useModel(r.path, { mode: "managed", model_path: r.path, mmproj_path: r.mmproj || "", model_label: r.name }); }
     catch (e) { toast(e.message); }
-  }
-  async function test() {
-    st.testing = true; st.result = null; draw();
-    const body = { mode: st.mode };
-    if (st.mode === "managed") Object.assign(body, { model_path: st.modelPath, mmproj_path: st.mmproj, model_label: st.modelLabel });
-    else if (st.mode === "local") { const srv = (st.found.local || []).find(x => x.url === st.localUrl);
-      Object.assign(body, { url: st.localUrl, model: st.model, model_label: st.model + (srv ? " on " + srv.name : "") }); }
-    else Object.assign(body, { url: st.url, key: st.key, model: st.model, model_label: st.model });
-    try { const r = await api("POST", "/api/backend/test", body); st.result = r; if (r.state) S.app = r.state; }
-    catch (e) { st.result = { ok: false, message: e.message }; }
-    st.testing = false; draw();
   }
   async function saveAdv(patch, redraw) { try { S.app = await api("POST", "/api/settings", { advanced: patch }); } catch (e) { toast(e.message); } if (redraw) draw(); }
   async function upSet(path, body) { try { const r = await api("POST", path, body); if (r.update) S.app.update = r.update; else S.app = r; } catch (e) { toast(e.message); } draw(); }
@@ -428,55 +546,39 @@ async function viewSettings() {
     return h("div", { class: "facts" }, out.map(x => h("div", {}, x)));
   }
 
-  function panel() {
-    const f = st.found;
-    if (!f) return h("div", { class: "row" }, h("span", { class: "spinner" }), "Looking for models on this computer…");
-    if (st.mode === "managed") {
-      if (!f.bundled.available) return h("div", { class: "hint" }, "The llama.cpp engine is missing from this copy of the app, so it cannot run a model itself. Use one of the other two options.");
-      const known = f.disk.some(m => m.path === st.modelPath);
-      return [
-        h("div", { class: "field" }, h("label", { for: "disk" }, "Model"),
-          f.disk.length || st.modelPath ? h("select", { id: "disk", onchange: e => { const m = f.disk.find(x => x.path === e.target.value); if (m) pickDisk(m); st.result = null; draw(); } },
-            !known && st.modelPath ? h("option", { value: st.modelPath, selected: true }, st.modelLabel || st.modelPath) : null,
-            f.disk.map(m => h("option", { value: m.path, selected: m.path === st.modelPath }, `${m.name}  ·  ${m.size_gb} GB  ·  ${m.source === "Ollama" ? "from Ollama" : "file"}`)))
-            : h("div", { class: "hint" }, "No model files (.gguf) were found on this computer. Models pulled with Ollama are found automatically; you can also choose a file, or download one from the list below."),
-          h("div", { class: "hint" }, st.modelPath ? (st.mmproj ? "Its image projector was found, so it can read page images." : "No separate image projector file was found. The test shows whether this model can read images on its own.") : "")),
-        S.app.native ? h("div", {}, h("button", { class: "btn", onclick: chooseFile }, "Choose a file…"))
-          : h("div", { class: "field" }, h("label", { for: "mpath" }, "Or the path of a .gguf file"),
-              h("input", { id: "mpath", type: "text", value: known ? "" : st.modelPath, placeholder: "/path/to/model.gguf",
-                           onchange: e => { st.modelPath = e.target.value.trim(); st.mmproj = ""; st.modelLabel = st.modelPath.split("/").pop(); st.result = null; draw(); } })),
-        S.app.mac && S.app.arch !== "arm64" ? h("div", { class: "hint" }, "On an Intel Mac a large model runs slowly. A server on another computer is usually the better choice.") : null];
-    }
-    if (st.mode === "local") {
-      if (!f.local.length) return [h("div", {}, "No Ollama or LM Studio server was found running on this computer."),
-        h("div", {}, h("button", { class: "btn", onclick: discover }, "Look again"))];
-      const srv = f.local.find(x => x.url === st.localUrl) || f.local[0];
-      if (srv.models.length && !srv.models.includes(st.model)) st.model = srv.models[0];
-      return [
-        f.local.length > 1 ? h("div", { class: "field" }, h("label", { for: "lsrv" }, "Server"),
-          h("select", { id: "lsrv", onchange: e => { st.localUrl = e.target.value; st.model = ""; st.result = null; draw(); } },
-            f.local.map(x => h("option", { value: x.url, selected: x.url === srv.url }, x.name)))) : h("div", {}, h("b", {}, srv.name), " is running on this computer."),
-        h("div", { class: "field" }, h("label", { for: "lmodel" }, "Model"),
-          h("select", { id: "lmodel", onchange: e => { st.model = e.target.value; st.result = null; } },
-            srv.models.map(m => h("option", { value: m, selected: m === st.model }, m))),
-          h("div", { class: "hint" }, "Choose one that accepts images. The test checks it."))];
-    }
-    return [
-      h("div", { class: "field" }, h("label", { for: "addr" }, "Server address"),
-        h("input", { id: "addr", type: "url", value: st.url, placeholder: "http://your-pc.local:8080/v1",
-                     oninput: e => { st.url = e.target.value; st.result = null; }, onchange: listRemote }),
-        st.modelsError ? h("div", { class: "hint", style: "color:var(--red-ink)" }, st.modelsError) : null),
-      h("div", { class: "field" }, h("label", { for: "key" }, "Access key ", h("span", { class: "soft" }, "(only if your server asks for one)")),
-        h("input", { id: "key", type: "password", value: st.key, autocomplete: "off",
-                     placeholder: S.app.has_key ? "A key is saved in the macOS Keychain" : "Kept in the macOS Keychain",
-                     oninput: e => { st.key = e.target.value; st.result = null; }, onchange: listRemote })),
-      h("div", { class: "field" }, h("label", { for: "rmodel" }, "Model"),
-        st.models && st.models.length
-          ? h("select", { id: "rmodel", onchange: e => { st.model = e.target.value; st.result = null; } }, st.models.map(m => h("option", { value: m, selected: m === st.model }, m)))
-          : h("input", { id: "rmodel", type: "text", value: st.model, placeholder: "Filled in from the server's list, or type a name", oninput: e => { st.model = e.target.value; } }),
-        h("div", { class: "hint" }, "Choose one that accepts images. The test checks it."))];
+  /* Uninstall: what to delete of what Traslado keeps outside its program (downloaded models: yes by default;
+     settings, logs and working files: yes; documents: no), then the program itself. */
+  const un = { open: false, inv: null, models: true, other: true, documents: false, busy: false, done: null };
+  async function unOpen() { un.open = !un.open; draw(); if (un.open && !un.inv) { try { un.inv = await api("GET", "/api/uninstall"); } catch (e) { toast(e.message); } draw(); } }
+  async function unGo() {
+    un.busy = true; draw();
+    try { un.done = await api("POST", "/api/uninstall", { confirm: "uninstall", models: un.models, other: un.other, documents: un.documents }); }
+    catch (e) { toast(e.message); un.busy = false; draw(); return; }
+    const how = un.done.how;
+    mount(h("div", { class: "note gone" }, h("b", {}, "Traslado has been uninstalled."),
+      h("div", {}, how === "trash" ? "The app goes to the Trash as this window closes." : how === "uninstaller" ? "The window closes, and Windows' uninstaller removes the program a few seconds later."
+        : "This copy runs from a project folder, which is yours to keep or delete: nothing in it was touched."),
+      un.done.left && un.done.left.length ? h("div", { class: "hint" }, "These could not be deleted, and can be removed by hand: " + un.done.left.join(", ")) : null));
   }
-
+  function uninstallCard() {
+    const inv = un.inv, gb = b => b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${Math.round(b / 1e6)} MB` : b > 0 ? "under 1 MB" : "nothing yet";
+    const opt = (key, title, size, note, warn) => h("label", { class: "check" + (warn && un[key] ? " warn" : "") },
+      h("input", { type: "checkbox", checked: un[key], disabled: un.busy, onchange: e => { un[key] = e.target.checked; draw(); } }),
+      h("span", {}, h("b", {}, title), h("span", { class: "msize" }, " " + size), h("div", { class: "hint" }, note)));
+    return h("div", { class: "card unin" },
+      h("div", { class: "row" }, h("div", { class: "grow" }, h("b", {}, "Uninstall Traslado"), h("div", { class: "hint" }, "Remove the program from this computer, and choose what to delete of what it saved.")),
+        h("button", { class: "btn" + (un.open ? " on" : ""), onclick: unOpen }, un.open ? "Cancel" : "Uninstall…")),
+      un.open ? (!inv ? h("div", { class: "row hint" }, h("span", { class: "spinner" }), "Adding up what Traslado has saved…") : [
+        opt("models", "The models Traslado downloaded", gb(inv.models.bytes), "Models from LM Studio, Ollama or a file you chose are not touched."),
+        opt("other", "Settings, logs and working files", gb(inv.other.bytes), "Including the access key kept for a model server."),
+        opt("documents", "Your documents", (inv.documents.count ? `${plural(inv.documents.count, "document")}, ` : "") + gb(inv.documents.bytes),
+            un.documents ? "Scans, transcriptions and their history are deleted for good. Export anything you want to keep first." : "Kept: installing Traslado again finds them where they were.", true),
+        h("div", { class: "hint" }, inv.app.how === "trash" ? "Then Traslado quits and the app is moved to the Trash."
+          : inv.app.how === "uninstaller" ? "Then Traslado quits and Windows' uninstaller removes the program."
+          : "This copy runs from a project folder: the program files there are left for you to delete."),
+        h("div", { class: "row" }, h("button", { class: "btn dangerfill", disabled: un.busy, onclick: unGo }, un.busy ? "Uninstalling…" : "Uninstall Traslado"),
+          h("span", { class: "hint" }, `Data folder: ${inv.folders.join(", ")}`))]) : null);
+  }
   function tempCard() {
     const adv = S.app.advanced, t = st.temps;
     const deg = v => v == null ? null : Math.round(v) + "°C";
@@ -505,8 +607,6 @@ async function viewSettings() {
 
   function draw() {
     if (!alive()) return;                                  // another screen is open now
-    const canTest = !st.testing && st.found && ((st.mode === "managed" && st.modelPath && st.found.bundled.available) ||
-      (st.mode === "local" && st.found.local.length) || (st.mode === "remote" && st.url.trim()));
     const adv = S.app.advanced;
     const open = root.querySelector("details.adv") ? root.querySelector("details.adv").open : false;
     const keepY = root.querySelector(".setup") ? root.querySelector(".setup").scrollTop : 0;
@@ -523,28 +623,7 @@ async function viewSettings() {
             h("input", { id: "embedurl", type: "text", value: S.app.embed_url || "", placeholder: "http://127.0.0.1:8081/v1", onchange: async e => { try { S.app = await api("POST", "/api/settings", { embed_url: e.target.value }); } catch (x) { toast(x.message); } } }),
             h("div", { class: "hint" }, "Search by meaning uses an embedding model. Leave this empty to let Traslado use the model server if it offers one, or run a small multilingual one itself (it offers to download it on the first search). Fill it in to use your own: any server with /v1/embeddings, for example llama-server started with --embedding --pooling last."))),
         updatesCard(),
-        h("div", {}, h("h2", { style: "font-size:18px;font-weight:600" }, "The model"),
-          h("p", { class: "lead", style: "font-size:14px;margin-top:4px" }, "Traslado transcribes your pages with a model you run yourself. Page images go only to the place chosen here. Unless you change it, Traslado runs the model on this computer.")),
-        h("div", { role: "radiogroup", "aria-label": "Where the model runs", style: "display:flex;flex-direction:column;gap:10px" },
-          h("button", { class: "choice", role: "radio", "aria-checked": String(st.mode === "managed"), onclick: () => setMode("managed") },
-            h("b", {}, "Run it for me on this computer"), h("span", {}, "Traslado starts and stops the model itself, with the fastest settings it supports.")),
-          h("button", { class: "choice", role: "radio", "aria-checked": String(st.mode === "local"), onclick: () => setMode("local") },
-            h("b", {}, "Ollama or LM Studio on this computer"), h("span", {}, "Use a model server you already run. Found automatically when one is running.")),
-          h("button", { class: "choice", role: "radio", "aria-checked": String(st.mode === "remote"), onclick: () => setMode("remote") },
-            h("b", {}, "On another computer"), h("span", {}, "A llama-server, relay or any OpenAI-compatible address on your network."))),
-        h("div", { class: "card" }, panel(),
-          h("div", { class: "row" },
-            h("button", { class: "btn primary", disabled: !canTest, onclick: test }, "Test and use this model"),
-            st.testing ? h("div", { class: "row", style: "gap:8px;color:var(--ink2)" }, h("span", { class: "spinner" }),
-              st.mode === "managed" ? "Starting the model and reading a sample. A large model takes a minute or two." : "Sending a sample image…")
-              : (!st.result ? h("div", { class: "hint" }, "Sends one sample image to make sure the model can read it, then switches to it.") : null)),
-          st.result ? h("div", { class: "result " + (st.result.ok ? "ok" : "bad") }, svg(st.result.ok ? ICON.ok : ICON.bad, 18),
-            h("div", {}, st.result.message, st.result.ok ? facts(st.result.caps) : null)) : null,
-          S.app.engine && S.app.engine.speed ? h("div", { class: "hint", style: "font-size:13px" },
-            `Measured speed with ${S.app.engine.speed.model}: ${S.app.engine.speed.sec_per_page} s a page, over ${plural(S.app.engine.speed.pages, "page")}.`) : null),
-        modelsCard(),
-        fitCard(),
-        compareCard(),
+        modelCard(),
         tempCard(),
         h("details", { class: "adv", open: open }, h("summary", {}, "Advanced"),
           h("div", { class: "in" },
@@ -565,6 +644,7 @@ async function viewSettings() {
                 h("option", { value: "auto", selected: adv.mtp === "auto" }, "Use them when the model has them (default)"),
                 h("option", { value: "off", selected: adv.mtp === "off" }, "Off"))),
             null)),
+        uninstallCard(),
         h("div", { class: "hint", style: "margin-top:18px" }, `Traslado ${S.app.version || ""} is built with open-source software. `,
           h("button", { class: "btn link small", onclick: async () => { try { const r = await api("POST", "/api/licenses/open"); if (!r.ok) toast("The licences are in " + r.path); } catch (e) { toast(e.message); } } }, "Open-source licences"))
       )));
@@ -873,7 +953,7 @@ async function viewReview(id, pageArg, tabArg) {
   let drag = null, region = null, noteDraft = null, dragged = 0;     // a box being drawn on the scan; the marked area and what was read in it
   const BADGE = { flag: ["Review", "amber"], fixed: ["Corrected", "green"], kept: ["Kept", "grey"], edited: ["Edited", "blue"] };
   let renaming = false, confirmDelete = false, coverMenu = false, picking = false, loadedAt = 0, dock = true;
-  const take = r => { doc = r.doc; sum = r.summary; engine = r.engine || engine; loadedAt = performance.now(); };
+  const take = r => { doc = r.doc; sum = r.summary; engine = r.engine || engine; loadedAt = performance.now(); noteTurns(doc); };
   async function load() { take(await api("GET", `/api/docs/${id}`)); n = Math.min(n, doc.pages.length || 1); }
   const page = () => doc.pages[n - 1];
   const flagsOn = p => p.lines.filter(l => l.status === "flag");
@@ -1131,6 +1211,32 @@ async function viewReview(id, pageArg, tabArg) {
   const midDown = (e, i) => { if (e.button !== 0) return; e.stopPropagation(); e.preventDefault();
     const a = editPts[i], b = editPts[(i + 1) % editPts.length]; editPts.splice(i + 1, 0, [Math.round((a[0] + b[0]) / 2), Math.round((a[1] + b[1]) / 2)]); nodeDrag = { i: i + 1, moved: true }; draw(); };
   function removeNode(i) { if (!editPts || editPts.length <= 3) { toast("A mask keeps at least three corners. Remove the whole mask with its ×."); return; } editPts.splice(i, 1); saveEdit(); }
+  const regSeen = {};
+  function surveyField() {
+    /* The model looks at a few sample pages and says what kind of document this is. Before each page is first
+       transcribed, Traslado itself turns it upright and notes picture pages; what the model says settles the pages
+       it was unsure of, and is shown here. */
+    const j = (doc.jobs || {}).survey, going = j && ["queued", "working"].includes(j.state), sv = doc.survey && doc.survey.summary;
+    const turned = doc.pages.filter(q => q.reg && q.reg.turn).length, pics = doc.pages.filter(q => q.reg && q.reg.picture).length, looked = doc.pages.filter(q => q.reg).length;
+    const W = { handwritten: "handwritten", printed: "printed", both: "handwritten and printed", none: "without writing" };
+    return h("div", { class: "field" }, h("div", { class: "label" }, "The pictures"),
+      looked ? h("div", { class: "regsum" }, `${plural(looked, "page")} looked at so far: ${turned ? plural(turned, "page") + " turned upright" : "none needed turning"}${pics ? `, ${plural(pics, "picture page")} (no fold or columns looked for)` : ""}.`)
+        : h("div", { class: "hint" }, "Each page is turned upright, if it needs it, and checked for being a picture rather than writing, just before it is first transcribed."),
+      sv && sv.looked ? h("div", { class: "survey" }, h("b", {}, `The model looked at ${plural(sv.looked, "page")}: `),
+        [`${W[sv.writing] || sv.writing}`, sv.two_pages ? `${sv.two_pages} with two pages in one picture` : null, sv.facing_strip ? `${sv.facing_strip} with a strip of the facing page` : null,
+         sv.columns > 1 ? `up to ${sv.columns} columns` : null, sv.margin_notes ? `${sv.margin_notes} with notes in the margins` : null, sv.footnotes ? `${sv.footnotes} with footnotes` : null,
+         sv.turned ? `${sv.turned} not upright as photographed` : null, sv.pictures ? `${plural(sv.pictures, "picture")}` : null].filter(Boolean).join("; ") + ".") : null,
+      h("div", { class: "row", style: "gap:8px" },
+        h("button", { class: "btn small", disabled: going || !doc.pages.length, title: "The model looks at up to six pages, one small picture at a time, and describes them: kind of writing, which way up, two pages in one picture, columns, notes. It is used where Traslado's own check was unsure.",
+                      onclick: () => startJob({ kind: "survey", count: 6 }) }, going ? (j.total ? `Looking: ${j.done} of ${j.total} pages…` : "In line…") : (sv ? "Look over it again" : "Have the model look over the document")),
+        j && j.state === "error" ? h("span", { class: "hint", style: "color:var(--red-ink)" }, j.error) : null));
+  }
+  async function turnPage(deg) {
+    try { take(await api("POST", `/api/docs/${id}/pages/${n}/turn`, { deg })); } catch (e) { toast(e.message); return; }
+    const p = page();
+    draw();
+    if (p.lines && p.lines.length) toast("Turned. Transcribe the page again to place its lines on the turned picture.", { label: "Transcribe again", run: reread });
+  }
   async function findFold() {
     try {
       const r = await api("POST", `/api/docs/${id}/pages/${n}/masks/find`); take(r);
@@ -2371,6 +2477,7 @@ async function viewReview(id, pageArg, tabArg) {
               h("option", { value: "on", selected: (o.check || "on") === "on" }, "Check each page against the scan after transcribing it (default)"),
               h("option", { value: "off", selected: o.check === "off" }, "Transcribe only: no automatic check")),
             h("div", { class: "hint" }, "After transcribing a page, the model reads it again against the scan and suggests corrections for you to accept or reject. That doubles the time a page takes. A small model can do this badly, suggesting changes to lines that were right: turn the check off for such a model. Pages can still be checked on request (Check again).")),
+          surveyField(),
           h("div", { class: "field" }, h("label", { for: "colsopt" }, "Two pages or columns in one picture"),
             h("select", { id: "colsopt", onchange: async e => { await opt("columns", e.target.value); draw(); } },
               h("option", { value: "auto", selected: (o.columns || "auto") === "auto" }, "Transcribe each column on its own, left to right"),
@@ -2461,10 +2568,13 @@ async function viewReview(id, pageArg, tabArg) {
             h("div", { class: "row", style: "gap:8px;font-size:12px" }, h("b", { class: "grow" }, nowText), h("span", { class: "hint" }, !doc.paused && sum.eta != null ? fmtDur(sum.eta) + " left" : ""),
               h("button", { class: "folchip", "aria-pressed": String(follow), title: follow ? "Following the model: each page opens as the model starts on it. Click, or press F, to stay where you are." : "Not following. Click, or press F, to go to the page being transcribed and keep up with the model.",
                             onclick: () => setFollow(!follow, true) }, h("i", {}), follow ? "Following" : "Follow")),
-            h("div", { class: "bar tbar", role: "img", "aria-label": `${sum.ready} of ${sum.pages} pages finished` }, h("span", { style: `width:${mainPct().toFixed(2)}%` })))
+            h("div", { class: "row tbrow" }, h("div", { class: "bar tbar grow", role: "img", "aria-label": `${sum.ready} of ${sum.pages} pages finished` }, h("span", { style: `width:${mainPct().toFixed(2)}%` })),
+              /* says what a click on this block does: it opens the queue */
+              h("span", { class: "qlab" }, "Queue", sum.queue > 1 ? h("span", { class: "qn" }, String(sum.queue)) : null, h("span", { class: "qchev" }, Q.open ? "▴" : "▾"))))
           : [sum.queue ? h("button", { class: "btn small" + (Q.open ? " on" : ""), "aria-expanded": String(Q.open), title: "What is in line for the model, in other documents too", onclick: () => queueToggle(draw) }, `Queue · ${sum.queue}`) : null,
-             h("span", { class: "pill " + (fresh.length ? "" : (sum.flags ? "amber" : "green")) }, fresh.length ? (fresh.length === sum.pages ? "Not transcribed yet" : `${plural(fresh.length, "page")} not started`)
-               : (sum.errors && !sum.ready ? "Could not be transcribed" : (sum.flags ? `${plural(sum.flags, "line")} to review` : "All transcribed")))],
+             /* how much is left to review is said in the bottom bar, with the page's own count */
+             fresh.length ? h("span", { class: "pill" }, fresh.length === sum.pages ? "Not transcribed yet" : `${plural(fresh.length, "page")} not started`)
+               : sum.errors && !sum.ready ? h("span", { class: "pill red" }, "Could not be transcribed") : null],
         sum.active > 0 ? h("button", { class: "btn small", onclick: async () => { await patch({ paused: !doc.paused }); draw(); } }, doc.paused ? "Resume" : "Pause") : null,
         engineChip(engine),
         h("a", { class: "btn primary", href: `#/export/${id}` }, "Export")),
@@ -2477,6 +2587,9 @@ async function viewReview(id, pageArg, tabArg) {
           h("div", { class: "panehead" }, 
             h("button", { class: "btn small" + (overlay ? " dark" : ""), style: "min-height:28px;margin-right:4px;padding:0 9px;white-space:nowrap;flex:none", "aria-pressed": String(overlay), title: "Draw the transcription over the written lines, where it can be typed in directly (T)",
                           onclick: () => { overlay = !overlay; draw(); } }, "Overlay transcription"),
+            h("span", { class: "turngrp" },
+              h("button", { class: "iconbtn", "aria-label": "Turn the page a quarter to the left", title: "Turn the page a quarter to the left", onclick: () => turnPage(90) }, svg("M4.5 6.5H9a3.5 3.5 0 0 1 0 7H7M4.5 6.5 7 4M4.5 6.5 7 9", 15)),
+              h("button", { class: "iconbtn", "aria-label": "Turn the page a quarter to the right", title: "Turn the page a quarter to the right", onclick: () => turnPage(270) }, svg("M11.5 6.5H7a3.5 3.5 0 0 0 0 7h2M11.5 6.5 9 4M11.5 6.5 9 9", 15))),
             h("button", { class: "btn small ph", title: "Look for a book's fold on this page and mask the facing page beyond it", onclick: findFold }, "Find fold"),
             h("button", { class: "btn small ph" + (poly ? " dark" : ""), "aria-pressed": String(!!poly), title: "Exclude an area from the transcription: draw it corner by corner, and it is painted over before the page is transcribed", onclick: () => poly ? endPoly(false) : startPoly() }, poly ? "Cancel area" : "Exclude area"),
             h("span", { class: "zoomgrp" },
@@ -2509,6 +2622,11 @@ async function viewReview(id, pageArg, tabArg) {
             : (foldSay[n] ? h("div", { class: "scansay" }, h("span", { class: "grow" }, foldSay[n]),
                 (p.masks || []).length && p.state === "ready" ? h("button", { class: "btn small", onclick: reread }, "Transcribe again") : null,
                 h("button", { class: "btn link small", onclick: () => { delete foldSay[n]; draw(); } }, "Dismiss")) : null),
+          /* what was done to the picture before it was transcribed: turned upright, or taken as a picture page */
+          p.reg && (p.reg.turn && p.reg.by !== "you" || p.reg.picture) && !regSeen[n] ? h("div", { class: "scansay regsay" },
+            h("span", { class: "grow" }, [p.reg.turn && p.reg.by !== "you" ? `Turned upright before transcribing (it came ${({ 90: "turned to the right", 180: "upside down", 270: "turned to the left" })[p.reg.turn]}${p.reg.how === "pages around" ? "; settled by the pages around it" : p.reg.how === "model" ? "; as the model saw it" : ""}).` : null,
+              p.reg.picture ? " Taken as a picture rather than a page of writing: no fold or columns are looked for." : null].filter(Boolean).join(" ")),
+            h("button", { class: "btn link small", onclick: () => { regSeen[n] = true; draw(); } }, "OK")) : null,
           ready && p.lines.length && !p.boxes ? h("div", { class: "hint", style: "padding:6px 16px;background:var(--bar);border-top:1px solid var(--line2)" },
             "The lines of this page could not be located on the scan, so they are not highlighted.") : null),
         hideText ? null : h("div", { class: "psplit tsplit", role: "separator", "aria-orientation": "vertical", "aria-label": "Drag to make the transcription wider or narrower", title: "Drag to make the transcription wider or narrower", onpointerdown: e => sizeDown(e, "text") }, h("span", {})),
@@ -2519,7 +2637,10 @@ async function viewReview(id, pageArg, tabArg) {
           foldBtn("atl", "Hide the transcription", () => setFold("text", true), "›"),
           side2)),
       h("div", { class: "foot" },
-        h("div", { class: "msg" }, h("span", {}, !ready ? "" : (left ? `${plural(left, "line")} left to review on this page` : "Nothing left to review on this page")),
+        h("div", { class: "msg" }, h("span", { class: "revcount" }, !ready && !sum.flags ? "" : [
+            ready ? (left ? h("b", { class: "amb" }, `${plural(left, "line")} to review on this page`) : "Nothing to review on this page") : null,
+            ready && sum.flags && sum.flags !== left ? " · " : null,
+            sum.flags && sum.flags !== left ? `${plural(sum.flags, "line")} in the document` : (!sum.flags && ready ? " · none in the document" : null)]),
           /* the bookmark of the open page: here, where there is always room for its name */
           page().bookmark
               ? h("span", { class: "bmk" }, svg("M4 2.5h8v11.5l-4-3-4 3z", 13),
@@ -2683,7 +2804,7 @@ async function viewReview(id, pageArg, tabArg) {
 // ---------------------------------------------------------------------------------------------- export
 async function viewExport(id, fmtArg) {
   const alive = guard();
-  const st = { fmt: fmtArg === "traslado" ? "traslado" : "docx", layout: "reflow", mark: true, images: false, plain: false, page: 1, prev: null, busy: false, saved: "" };
+  const st = { fmt: fmtArg === "traslado" ? "traslado" : "docx", layout: "reflow", mark: true, images: false, plain: false, page: 1, prev: null, busy: false, saved: "", layer: false };
   const FORMATS = [["docx", "Word", ".docx, editable"], ["pdf", "Searchable PDF", "The scan with the text behind it"], ["md", "Markdown", ".md, plain and portable"], ["txt", "Plain text", ".txt"],
                    ["traslado", "Traslado file", "Scans, text and history, for another Traslado user"]];
   async function load() { st.prev = await api("GET", `/api/docs/${id}/preview?layout=${st.layout}&page=${st.page}&plain=${st.plain ? 1 : 0}&all=1`); }
@@ -2739,11 +2860,25 @@ async function viewExport(id, fmtArg) {
     const pv = st.prev, pdf = st.fmt === "pdf", out = [];
     for (const sh of pv.sheets || []) {
       out.push(h("div", { class: "pbreak", "data-n": sh.n, role: "separator", "aria-label": `Page ${sh.n} begins` }, h("span", {}, `Page ${sh.n}`)));
-      if (pdf) out.push(h("img", { class: "pscan", src: img(id, sh.n), alt: `Scan of page ${sh.n}`, loading: "lazy", style: sh.w && sh.h ? `aspect-ratio:${sh.w}/${sh.h}` : "" }));
+      if (pdf) out.push(h("div", { class: "pframe", style: sh.w && sh.h ? `aspect-ratio:${sh.w}/${sh.h}` : "" },
+        h("img", { class: "pscan", src: img(id, sh.n), alt: `Scan of page ${sh.n}`, loading: "lazy" }),
+        st.layer ? textLayer(sh) : null));
       else if (!sh.blocks.length) out.push(h("p", { class: "hint" }, "No text on this page."));
       else out.push(sheet(sh.blocks));
     }
     return out;
+  }
+  function textLayer(sh) {
+    /* the PDF's hidden text, made visible: each line where the export puts it, stretched to the same width, over a
+       tint of the box it fills. Where it does not sit on its written line, the PDF's text does not either. */
+    const H = sh.w && sh.h ? 1000 * sh.h / sh.w : 1414;
+    return svgEl("svg", { class: "tlayer", viewBox: `0 0 1000 ${H.toFixed(1)}`, preserveAspectRatio: "none", "aria-label": `Text layer of page ${sh.n}` },
+      (sh.layer || []).map(ln => {
+        const t = H * ln.t / 1000, b = H * ln.b / 1000, size = Math.max(4, (b - t) * 0.8);
+        return svgEl("g", { class: ln.placed ? "" : "unplaced" },
+          svgEl("rect", { x: ln.l, y: t, width: Math.max(1, ln.r - ln.l), height: Math.max(1, b - t) }),
+          svgEl("text", { x: ln.l, y: t + (b - t) * 0.8, "font-size": size.toFixed(1), textLength: Math.max(1, ln.r - ln.l).toFixed(1), lengthAdjust: "spacingAndGlyphs" }, ln.text));
+      }));
   }
   function sheet(bl) {
     const out = [];
@@ -2774,7 +2909,10 @@ async function viewExport(id, fmtArg) {
             h("button", { class: "btn small", id: "pprev", disabled: st.page <= 1, onclick: () => toPage(st.page - 1, true) }, "Previous page"),
             h("button", { class: "btn small", id: "pnext", disabled: st.page >= pv.pages, onclick: () => toPage(st.page + 1, true) }, "Next page")),
           share ? h("div", { class: "hint", style: "font-size:13px;color:var(--ink2);max-width:660px" }, "A Traslado file is opened in Traslado, not read as a document. This is the transcription that travels in it, with the scans and the history.") : null,
-          pdf ? h("div", { class: "hint", style: "font-size:13px;color:var(--ink2);max-width:660px" }, "The PDF shows the scans themselves. The reviewed text sits invisibly on each written line, so the file can be searched and its text selected and copied.") : null,
+          pdf ? h("div", { class: "row", style: "gap:12px;align-items:flex-start;max-width:760px" },
+            h("div", { class: "hint grow", style: "font-size:13px;color:var(--ink2)" }, "The PDF shows the scans themselves. The reviewed text sits invisibly on each written line, so the file can be searched and its text selected and copied."),
+            h("button", { class: "btn small" + (st.layer ? " dark" : ""), "aria-pressed": String(st.layer), title: "Show the hidden text where the PDF puts it, to check that it sits on the written lines",
+                          onclick: () => { st.layer = !st.layer; draw(); } }, st.layer ? "Hide the text layer" : "Show the text layer")) : null,
           h("div", { class: "doc" + (pdf ? " scans" : "") }, body()),
           !pdf && !share && st.mark && pv.unreviewed ? h("div", { class: "hint", style: "font-size:13px;color:var(--ink2)" }, "Highlighted text is on lines you have not reviewed yet.") : null),
         h("div", { class: "panel exp" },

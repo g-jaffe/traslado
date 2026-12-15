@@ -72,6 +72,39 @@ def parse_devices(text):
     return out
 
 
+# Graphics that share the computer's ordinary memory (built into the processor), and software renderers. Through
+# Vulkan they report a large "memory" that is really the computer's own RAM, so on a laptop with an RTX 4060 the
+# Intel graphics could look like the bigger card and be chosen (seen on Windows: the card shown with the wrong size).
+INTEGRATED = re.compile(r"\b(UHD|Iris|HD Graphics|Intel\(R\) Graphics|Intel Graphics|Arc\(TM\) Graphics|Radeon\(TM\) Graphics|"
+                        r"Radeon Graphics|Radeon Vega|Vega \d+ Graphics|Radeon \d{3}M|llvmpipe|lavapipe|SwiftShader|Microsoft Basic)\b", re.I)
+
+
+def integrated(name):
+    return bool(INTEGRATED.search(name or ""))
+
+
+def gib(b):
+    """Bytes as the GB a person sees in Windows or macOS (1024 x 1024 x 1024): an 8 GB card is 8, not 8.6."""
+    v = (b or 0) / 2 ** 30
+    return f"{v:.0f} GB" if v >= 9.5 else f"{v:.1f} GB"
+
+
+def nvidia_smi():
+    """NVIDIA cards from nvidia-smi, when llama.cpp cannot be asked (no engine, or it gave no answer)."""
+    try:
+        extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if IS_WIN else {}
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL, **extra)
+        out = []
+        for k, row in enumerate((r.stdout or "").splitlines()):
+            parts = [x.strip() for x in row.split(",")]
+            if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                out.append({"id": f"CUDA{k}", "name": parts[0], "total": int(parts[1]) << 20, "free": int(parts[2]) << 20})
+        return out
+    except Exception:
+        return []
+
+
 _devices = {}
 
 
@@ -89,6 +122,8 @@ def devices(exe, fresh=False):
         found = parse_devices((r.stdout or "") + "\n" + (r.stderr or ""))
     except Exception:
         found = []
+    if not any(not integrated(g["name"]) for g in found) and not IS_MAC:
+        found = found + [g for g in nvidia_smi() if not any(f["name"] == g["name"] for f in found)]
     _devices[exe] = found
     return found
 
@@ -97,14 +132,15 @@ def machine(exe=None, fresh=False):
     """-> {ram, ram_free, gpus: [...], gpu, gpu_free, unified, kind}: what the model may use.
     kind: "mac" (one shared memory), "gpu" (a card with its own memory), "cpu" (none found)."""
     total, avail = ram()
-    gpus = [g for g in devices(exe, fresh) if g["total"] >= (1 << 30)]
+    gpus = [dict(g, integrated=integrated(g["name"])) for g in devices(exe, fresh) if g["total"] >= (1 << 30)]
     if IS_MAC:
         usable = int(total * MAC_SHARE)
         return {"ram": total, "ram_free": avail, "gpus": gpus, "gpu": usable, "gpu_free": min(usable, avail) if avail else usable,
                 "unified": True, "kind": "mac"}
-    best = max(gpus, key=lambda g: g["free"], default=None)
+    # the card with its own memory: the largest such card, never graphics that borrow the ordinary memory
+    best = max((g for g in gpus if not g["integrated"]), key=lambda g: g["total"], default=None)
     return {"ram": total, "ram_free": avail, "gpus": gpus, "gpu": best["total"] if best else 0, "gpu_free": best["free"] if best else 0,
-            "gpu_name": best["name"] if best else "", "unified": False, "kind": "gpu" if best else "cpu"}
+            "gpu_name": best["name"] if best else "", "gpu_id": best["id"] if best else "", "unified": False, "kind": "gpu" if best else "cpu"}
 
 
 # ------------------------------------------------------------------------------------------- a model file
@@ -202,7 +238,7 @@ def plan(need, mach, use="auto"):
     -> {mode: "gpu" | "shared" | "cpu" | "no", fits, on_gpu (share of the model on the card, 0..1), room, short,
         text (a sentence for the person), max_ctx, good_ctx}."""
     total = need["total"]
-    gb = lambda b: f"{b / 1e9:.0f} GB" if b >= 9.5e9 else f"{b / 1e9:.1f} GB"
+    gb = gib
     # free memory now, or what a computer of this size can free: whichever is more (caches are given up on demand)
     ram_room = int(max(mach["ram_free"] * RAM_SHARE, mach["ram"] * 0.6))
     known = bool(mach["ram"])

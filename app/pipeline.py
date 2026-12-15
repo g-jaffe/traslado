@@ -14,6 +14,7 @@ import uuid
 from . import detect, ingest, keychain, layout, models, outline, schemas, tags, thermal
 from .llama_runtime import ManagedServer, find_llama_server
 from . import hardware
+from . import regularise
 from . import llm as llm_fit
 from .llm import Client, LLMError
 from .store import new_event
@@ -279,6 +280,24 @@ class _Halt:
 
     def is_set(self):
         return self.stop.is_set() or self.cancel.is_set()
+
+
+# the model's words for which way the writing lies, as degrees to turn the picture anticlockwise to make it upright
+WAYS = {"upright": 0, "turned_right": 90, "upside_down": 180, "turned_left": 270}
+WAY_NAMES = {v: k for k, v in WAYS.items()}
+
+
+def survey_summary(pages):
+    """What the model's look over the document comes to, for the person: the most common answer to each question."""
+    seen = [v for v in pages.values() if isinstance(v, dict)]
+    if not seen:
+        return {}
+    most = lambda key: max(set(v.get(key) for v in seen), key=lambda x: sum(1 for v in seen if v.get(key) == x))
+    count = lambda fn: sum(1 for v in seen if fn(v))
+    return {"looked": len(seen), "writing": most("writing"), "two_pages": count(lambda v: v.get("pages") == 2),
+            "facing_strip": count(lambda v: v.get("facing_strip")), "turned": count(lambda v: v.get("way") not in (None, "upright")),
+            "columns": max(int(v.get("columns") or 1) for v in seen), "margin_notes": count(lambda v: v.get("margin_notes")),
+            "footnotes": count(lambda v: v.get("footnotes")), "pictures": count(lambda v: v.get("picture"))}
 
 
 class Engine:
@@ -679,8 +698,13 @@ class Engine:
             except Exception:
                 got = None
             if got is not None:
-                frags, w, _h = got
+                frags, w, h = got
                 if not any(found[0]["x0"] <= 1000.0 * (f["x0"] + f["x1"]) / (2.0 * w) <= found[0]["x1"] for f in frags):
+                    found = []
+                elif layout.text_crosses(fold, frags, w, h):
+                    # Lines of writing run across the line: it is the edge of a block of text (or a ruled line), not
+                    # a fold, and a mask there would cut the starts of real lines. Seen on a book photographed open
+                    # at both pages, whose left text edge was taken for the fold.
                     found = []
         added = {"yes": False}
 
@@ -698,10 +722,55 @@ class Engine:
             log.info("page %s: the facing page beyond the fold is masked", n)
         return added["yes"]
 
+    def _regularise(self, doc_id, n):
+        """Once per page, before it is first transcribed: turn it the right way up, and note whether it is a
+        picture rather than a page of writing (app/regularise.py). -> the page's "reg" record."""
+        doc = self.store.get(doc_id) or {"pages": []}
+        p = doc["pages"][n - 1]
+        if p.get("reg") is not None:
+            return p["reg"]
+        try:
+            r = regularise.look(self.store.page_path(doc_id, n))
+        except Exception:
+            log.exception("page %s: could not be looked over", n)
+            r = {"turn": 0, "vote": 0.0, "sure": False, "lines": 0, "across": True, "picture": False, "paper": 1.0}
+        turn, how = r["turn"], "detector"
+        if not r["sure"]:
+            # a weak vote: the model's look over the document, when it saw this page, and else the pages around it
+            seen = ((doc.get("survey") or {}).get("pages") or {}).get(str(n)) or {}
+            said = {"upright": 0, "upside_down": 180, "turned_left": 270, "turned_right": 90}.get(seen.get("way"))
+            if said is not None and said % 180 == r["turn"] % 180:
+                turn, how = said, "model"
+            else:
+                near = [(q["reg"]["turn"], q["reg"].get("sure")) for q in doc["pages"] if q.get("reg") and q["n"] != n and abs(q["n"] - n) <= 4]
+                turn, how = regularise.settle(r["turn"], r["vote"], near), "pages around"
+        reg = dict(r, turn=turn, how=how, by="auto")
+        if turn:
+            size = self.store.turn_page(doc_id, n, turn)
+            log.info("page %s: turned %d degrees anticlockwise to be upright (%s, vote %.2f)", n, turn, how, r["vote"])
+        else:
+            size = None
+
+        def save(d):
+            q = d["pages"][n - 1]
+            q["reg"] = reg
+            if size:
+                q["w"], q["h"] = size
+                q["masks"] = layout.turn_masks(q.get("masks") or [], turn)
+                q["boxes"], q["columns"] = None, []
+                for ln in q.get("lines") or []:              # their places were on the picture as it was
+                    for k in ("top", "bottom", "left", "right"):
+                        ln.pop(k, None)
+                d["history"].append(new_event("", "turned", page=n, rev=q.get("rev"), data={"deg": turn, "auto": True}))
+        self.store.mutate(doc_id, save)
+        return reg
+
     def _read(self, client, doc_id, n):
+        reg = self._regularise(doc_id, n)
+        picture = bool(reg.get("picture"))
         fold = ((self.store.get(doc_id) or {}).get("options") or {}).get("fold") or "auto"
         first = (self.store.get(doc_id) or {"pages": []})["pages"][n - 1]
-        if fold in ("on", "auto") and not first.get("masks") and not first.get("mask_keep"):
+        if fold in ("on", "auto") and not picture and not first.get("masks") and not first.get("mask_keep"):
             # before the page is transcribed: always when the document is set to look, and otherwise when the fold
             # is plain to see; a fainter one is left for the model to say whether this is a book
             self._auto_mask(doc_id, n, sure=fold == "auto")
@@ -712,7 +781,7 @@ class Engine:
         self.store.mutate(doc_id, lambda d: d["pages"][n - 1].update(state="reading", error=""))
         opts = doc.get("options") or {}
         cols = []
-        if (opts.get("columns") or "auto") == "auto":
+        if (opts.get("columns") or "auto") == "auto" and not picture:     # a cover or a map is not cut into columns
             # Two pages photographed together, or a page set in columns: each column is cut out and transcribed on
             # its own, left to right, so lines are never read across the gap between them.
             with ingest.masked(self.store.page_path(doc_id, n), doc["pages"][n - 1].get("masks")) as im:
@@ -744,7 +813,7 @@ class Engine:
                                                           bool(adv.get("short_keys")), 4096, self.halt,
                                                           on_text=lambda t: self._live(doc_id, n, t)))
         page_now = doc["pages"][n - 1]
-        if fold == "auto" and data.get("book") is True and not page_now.get("masks") and not page_now.get("mask_keep"):
+        if fold == "auto" and not picture and data.get("book") is True and not page_now.get("masks") and not page_now.get("mask_keep"):
             # The model says this is an open book. If the fold is found, the facing page is masked and the page is
             # read once more without it; this first reading is not kept.
             if self._auto_mask(doc_id, n):
@@ -931,6 +1000,66 @@ class Engine:
                 j.update(state="done", todo=[])
         update(step)
 
+    def _survey(self, client, doc_id, doc, job, update, adv):
+        """One step of "look over the document": the model describes one sample page, from a small picture (one
+        picture a call works with any vision model and any context). When all are done, what it said is used
+        where the detector was unsure (app/regularise.py), and summed up for the person."""
+        if job.get("todo") is None:
+            ns = [p["n"] for p in doc["pages"]]
+            want = max(1, min(len(ns), int(job.get("count") or 6)))
+            pick = sorted(set(ns[int(round(i * (len(ns) - 1) / max(1, want - 1)))] for i in range(want))) if want > 1 else ns[:1]
+            update(lambda d, j: j.update(state="working", todo=pick, total=len(pick), done=0))
+            return
+        n = job["todo"][0]
+        self._set("working", f"Looking over the document: page {n}", doc_id, n, "job")
+        jpeg = ingest.jpeg_for_model(self.store.page_path(doc_id, n), 1024)
+        data, info = self._call(lambda: client.structured("survey", schemas.SURVEY_SCHEMA, schemas.SURVEY_INSTRUCTION, jpeg, None, schemas.SYSTEM,
+                                                          bool(adv.get("short_keys")), 400, self.halt))
+        seen = {k: data.get(k) for k in schemas.SURVEY_SCHEMA["properties"]}
+        # what it says of the way round is about the picture as it is now: put it as it was when imported,
+        # so it can be compared with the detector's answer for the original picture
+        reg = doc["pages"][n - 1].get("reg") or {}
+        if reg.get("turn") and seen.get("way") in WAYS:
+            seen["way"] = WAY_NAMES[(WAYS[seen["way"]] + int(reg["turn"])) % 360]
+        last = len(job["todo"]) == 1
+
+        def step(d, j):
+            sv = d.setdefault("survey", {"pages": {}})
+            sv.setdefault("pages", {})[str(n)] = seen
+            j.update(todo=j["todo"][1:], done=j["done"] + 1)
+            if last:
+                sv.update(at=time.time(), summary=survey_summary(sv["pages"]))
+                j.update(state="done", todo=[])
+        update(step)
+        if last:
+            self._apply_survey(doc_id)
+
+    def _apply_survey(self, doc_id):
+        """Pages the detector was unsure of, already turned: turned round when the model saw them the other way."""
+        doc = self.store.get(doc_id) or {}
+        seen = (doc.get("survey") or {}).get("pages") or {}
+        for p in doc.get("pages") or []:
+            reg, said = p.get("reg"), (seen.get(str(p["n"])) or {}).get("way")
+            if not reg or reg.get("sure") or reg.get("by") == "you" or said not in WAYS or p.get("state") in ("reading", "checking"):
+                continue
+            want = WAYS[said]
+            if want % 180 == int(reg.get("turn") or 0) % 180 and want != int(reg.get("turn") or 0):
+                deg = (want - int(reg["turn"])) % 360
+                size = self.store.turn_page(doc_id, p["n"], deg)
+
+                def change(d, n=p["n"], deg=deg, size=size, want=want):
+                    q = d["pages"][n - 1]
+                    q["w"], q["h"] = size
+                    q["masks"] = layout.turn_masks(q.get("masks") or [], deg)
+                    q["boxes"], q["columns"] = None, []
+                    for ln in q.get("lines") or []:
+                        for k in ("top", "bottom", "left", "right"):
+                            ln.pop(k, None)
+                    q["reg"] = dict(q["reg"], turn=want, how="model")
+                    d["history"].append(new_event("", "turned", page=n, rev=q.get("rev"), data={"deg": deg, "auto": True}))
+                self.store.mutate(doc_id, change)
+                log.info("page %s: turned round, as the model saw it", p["n"])
+
     def _job(self, client, doc_id):
         """One step of the work the user asked for on a document's keywords: one part of the text for the list
         or a search, one group of pages for tagging. The engine comes back for the next step, so pages asked
@@ -959,6 +1088,9 @@ class Engine:
         try:
             if kind == "compare":
                 self._compare(doc_id, doc, job, update, adv)
+                return
+            if kind == "survey":
+                self._survey(client, doc_id, doc, job, update, adv)
                 return
             if job.get("todo") is None:                # first step: divide the work
                 if hasattr(client, "measure"):          # how long this text really is for this model

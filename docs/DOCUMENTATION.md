@@ -123,6 +123,68 @@ Orange means "to review" everywhere: the buttons, the suggested text, and the li
 - The Line by line list follows the same rule: its selected row is orange when the line is one to review (0.34.1).
 - With the status colours switched off, a selected line is blue whatever it is.
 
+## Before a page is transcribed: the right way up, and pictures (0.35.0)
+
+Just before a page is first transcribed, Traslado looks at it on this computer, without the language model
+(`app/regularise.py`):
+
+- **Which way the writing runs.** The text detector already used for line positions finds text whichever way it
+  lies; its boxes are wide for writing across the picture and tall for writing turned a quarter. That is reliable.
+- **Which way up.** PaddleOCR's text direction classifier (`app/models/text_cls.onnx`, 0.6 MB, Apache-2.0, from
+  the same project as the detector) says whether a line is upright or upside down. Up to 24 lines are cut out
+  (boxes holding two or three lines of small print are split at the light rows between them), the middle of each
+  is classified as it is and turned round, and the difference is averaged. A weak vote is settled by the pages
+  around it (pages photographed one after another are nearly always the same way round), or by the model's
+  look over the document when it has seen that page.
+- **Pictures.** When less than a third of the picture is paper (light, of little colour), the page is taken as a
+  picture: a cover, a photograph, a coloured map. It is still transcribed, but no fold is looked for and it is not
+  divided into columns.
+- The page's picture is turned in place, its masks with it. The scan says so ("Turned upright before
+  transcribing…"), and two buttons beside "Find fold" turn a page by hand.
+
+Tried on a photographed paperback (24 pictures: the cover, pages 9 to 24 turned a quarter, 13 to 24 two pages a
+picture, at about 1,350 pixels): every page comes out the right way up, and the cover is no longer masked.
+
+### Folds and two pages in one picture
+
+- A **fold** is now refused when lines of writing cross it: on a book photographed open at both pages, the left
+  edge of a block of text had been taken for a fold, and a mask there would have cut off the starts of real lines.
+- **Two pages in one picture** are found more often: a gap at the middle of the picture may be narrower (the
+  gutter of a book photographed open is often about 1% of the picture), one of the two pages may hold only a few
+  lines, and with no gap at all the picture is still divided where no line of writing crosses its middle and
+  there is writing on both sides. On the paperback, all 12 pictures with writing on both pages are divided.
+
+### The model's look over the document
+
+Transcription settings > Whole document > The pictures > "Have the model look over the document". The model is
+shown up to six pages spread over the document, one small picture (1,024 pixels) per call, so that it works with
+any vision model and any context size, and answers in fixed fields: handwritten or printed, which way up, how many
+pages in the picture, a strip of a facing page, columns, notes in the margins, footnotes, a picture rather than
+text. What it says is used where Traslado's own check was unsure of the way up (a page already turned is turned
+round), and summed up for you. It does not override what the detector was sure of: on small models the answers
+are less dependable than the measurements.
+
+### How layout is found, and the layout models
+
+Traslado finds where the lines are with a text detector (PP-OCRv4's DBNet) and matches the model's lines to its
+boxes; columns, the fold and marginal notes are worked out from those boxes. The libraries from the first weeks
+(Docling, Marker/Surya, MinerU, dots.ocr) include layout models that label regions of a page (text, title,
+picture, table, footnote, page header). They are trained mostly on modern printed documents, need PyTorch or
+large ONNX files (hundreds of MB), and do not detect a book's fold, a turned page or the gutter of a spread. The
+measured approach here is cheaper and does what Traslado needs; a layout model would help most with footnotes and
+running headers in printed books, which the vision model is already asked to mark. Worth revisiting if printed
+books become the main use.
+
+## A model left running after a crash (0.34.2)
+
+The app writes the process number of the llama-server it starts to `llama-server.pid` in its data folder. If the
+app crashes, that server can keep running and hold the graphics card's memory; the next start is meant to read
+the record and stop it. Until 0.34.2 the record was deleted just before it was read, so the leftover server was
+never stopped. Now the record is deleted only when it names a server the app has just stopped itself, and on
+Windows the check that the process really is a llama-server uses `tasklist` (it used `ps`, which Windows lacks).
+`test_managed_server` starts a pretend leftover server and checks it is stopped. The Windows path is checked
+only by the Windows build skipping that test, so it has not run.
+
 ## When the checking pass goes wrong (0.33.0)
 
 After a page is transcribed, the model reads it again against the scan and suggests corrections. A small model
@@ -266,6 +328,49 @@ refused it ("request (16448 tokens) exceeds the available context size (16384 to
   what is left again and repeats the call. A keyword or search step is taken in two halves;
 - a single page longer than the context is shown to the structure pass with shortened lines. If even the
   instructions do not fit, the message says to raise the context size in Settings, under Advanced.
+
+## Graphics cards and memory (0.35.0)
+
+- **The card used is the one with its own memory.** llama.cpp lists every graphics device it can use. On a laptop
+  that includes the graphics built into the processor, which through Vulkan reports a large share of ordinary
+  memory as its own. Traslado took the device with the most free memory, so on a laptop with an RTX 4060 it
+  chose the Intel graphics and showed its size. Built-in graphics (Intel UHD, Iris, Arc Graphics; AMD Radeon
+  Graphics; software renderers) are now never chosen, and llama.cpp is told to use only the chosen card
+  (`--device`), so it does not spread the model over both.
+- **nvidia-smi** is asked when llama.cpp gives no card.
+- **Memory is shown as the system shows it**: 8 GB, not 8.6 (1024 x 1024 x 1024 bytes to the GB), in every place.
+- Settings names the card used, and any built-in graphics it is not using.
+
+## Settings: the model (0.35.0)
+
+One card at the top: the model in use, where it runs, how it fits this computer, the context size and the
+graphics card. "Change model" opens the list under it, in four tabs: models on this computer (with "Use", and
+"Delete" for models Traslado downloaded), models to download (marked when one is already on the computer from LM
+Studio, say), model servers (Ollama or LM Studio here, or another computer) and the comparison on your checked
+pages. "Use" sends one sample image and switches only if the model reads it: there is no separate test step.
+The context slider's ticks no longer overlap: a general style for boxed notes was being applied to its
+"suggested" mark.
+
+## Uninstalling (0.35.0)
+
+Settings > Uninstall Traslado deletes what you choose of what Traslado keeps outside its program: the models it
+downloaded (ticked), settings, logs and working files with the saved access key (ticked), and your documents (not
+ticked; deleted for good when ticked). Models from LM Studio, Ollama or a file you chose are never touched. Then
+Traslado quits; on a Mac the app goes to the Trash, on Windows its uninstaller runs. Uninstalling from Windows'
+own list asks the same three questions (models: yes, settings and logs: yes, documents: no).
+Not tried on a real Mac or Windows machine; the Windows uninstaller's questions are written for Inno Setup and
+have not been run.
+
+## Toolbar and export (0.35.0)
+
+- The model's button in the toolbar reads "Model" with its state (Off, Ready, Starting, Working, Cooling, or in
+  amber "No model yet" or "Not reachable"), an animated mark for it, and a gear that turns on hover: it opens the
+  model settings.
+- The progress block carries a "Queue" label: a click opens the queue. While it shows, the three settings buttons
+  show only their icons, so everything fits.
+- How many lines are left to review is in the bottom bar, for the page and the document, not the top bar.
+- The searchable PDF's preview has "Show the text layer": the hidden text drawn where the PDF puts it (the same
+  placement code as the export), over a tint of each line's box, to check that it sits on the written lines.
 
 ## The checks see nothing of this computer
 

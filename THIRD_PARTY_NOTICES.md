@@ -12,6 +12,7 @@ The licence named for each package is the one the package declares. This list is
 | Part | Licence | From |
 |---|---|---|
 | `app/models/text_det.onnx`, the text detection network of PP-OCRv4, unchanged | Apache-2.0 | PaddleOCR (Baidu), in the ONNX form distributed with RapidOCR. See `app/models/NOTICE.txt` |
+| `app/models/text_cls.onnx`, the text direction classifier of PaddleOCR (mobile v2.0), unchanged | Apache-2.0 | PaddleOCR (Baidu), in the ONNX form distributed with RapidOCR. See `app/models/NOTICE.txt` |
 
 Nothing else by a third party is stored in the repository: no fonts and no JavaScript libraries.
 
