@@ -341,6 +341,14 @@ refused it ("request (16448 tokens) exceeds the available context size (16384 to
 - **Memory is shown as the system shows it**: 8 GB, not 8.6 (1024 x 1024 x 1024 bytes to the GB), in every place.
 - Settings names the card used, and any built-in graphics it is not using.
 
+## Asking for a page again on a slow computer (0.36.1)
+
+A page's fold and columns are found once for each picture of it and kept (until the page is turned or its masks
+change), so a page asked for again, or whose note changed, goes back to the model at once instead of being looked
+over again. Its columns are now found before it is marked as being read, and asking for it (or another page)
+during that step stops it before the model is called. On GitHub's Intel Mac the column split took long enough that
+a restart took 3.7 s and failed its check; with the split slowed to 2.5 s on purpose the check now passes.
+
 ## The model test, and what a model is used for (0.36.0)
 
 **Test** in the model card gives the model in use a few small tasks and shows each one: what was sent (the

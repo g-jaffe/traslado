@@ -4,6 +4,8 @@ pass, plus the connection test, the temperature limit and the speed estimate.
 Pass 1 reads a page into lines. Pass 2 sends the same image back with the draft and asks only for the lines that
 are wrong; those lines are flagged for the user with the suggested text. Nothing is changed without the user.
 """
+import copy
+import json
 import os
 import re
 import difflib
@@ -308,6 +310,7 @@ class Engine:
         self.stop = threading.Event()
         self.cancel = threading.Event()         # give up the call in progress (its page is to be read again)
         self.live = {"doc": None, "page": None, "lines": []}    # the transcription as the model writes it
+        self._seen = {}                                          # fold and columns found, by page picture
         self.clock = {"key": None, "t0": 0.0}                   # when work on the current page began
         self.halt = _Halt(self.stop, self.cancel)
         self.wake = threading.Event()
@@ -733,6 +736,30 @@ class Engine:
         Every transcription of a page with no mask looks again, unless the person took a mask off by hand
         (mask_keep). With sure, only a fold seen in nearly every strip of the picture counts."""
         path = self.store.page_path(doc_id, n)
+        key = ("fold", doc_id, n, self._picture_sig(path), sure)
+        if key in self._seen:
+            found = self._seen[key]
+        else:
+            found = self._fold_found(path, sure)
+            self._remember(key, found)
+        added = {"yes": False}
+        return self._save_fold(doc_id, n, found, added)
+
+    # Layout found on a page's picture is kept for as long as the picture is the same, so a page asked for again
+    # (its note changed, or read again) goes back to the model at once instead of being looked over again.
+    def _picture_sig(self, path):
+        try:
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _remember(self, key, value):
+        if len(self._seen) > 256:
+            self._seen.clear()
+        self._seen[key] = value
+
+    def _fold_found(self, path, sure):
         fold = layout.find_fold(path)
         found = layout.fold_mask(path) if fold and (not sure or fold["strips"] >= 8) else []
         if found:
@@ -752,7 +779,9 @@ class Engine:
                     # a fold, and a mask there would cut the starts of real lines. Seen on a book photographed open
                     # at both pages, whose left text edge was taken for the fold.
                     found = []
-        added = {"yes": False}
+        return found
+
+    def _save_fold(self, doc_id, n, found, added):
 
         def save(d):
             p = d["pages"][n - 1]
@@ -760,7 +789,7 @@ class Engine:
                 return
             p.setdefault("masks", [])
             if found:
-                p["masks"] = found
+                p["masks"] = copy.deepcopy(found)
                 added["yes"] = True
                 d["history"].append(new_event("", "masks", page=n, rev=p.get("rev"), data={"count": len(found), "auto": True}))
         self.store.mutate(doc_id, save)
@@ -823,17 +852,26 @@ class Engine:
             # is plain to see; a fainter one is left for the model to say whether this is a book
             self._auto_mask(doc_id, n, sure=fold == "auto")
         doc, adv, jpeg = self._inputs(doc_id, n)
-        self.clock = {"key": (doc_id, n), "t0": time.time()}
-        self.live = {"doc": doc_id, "page": n, "lines": []}
+        # The page's layout is found before the page is marked as with the model ("reading" means the model has
+        # it). The engine already says it is on this page, so asking for it again, or for another page, can stop it
+        # here: that is checked before the model is called.
         self._set("working", "", doc_id, n, "read")
-        self.store.mutate(doc_id, lambda d: d["pages"][n - 1].update(state="reading", error=""))
         opts = doc.get("options") or {}
         cols = []
         if (opts.get("columns") or "auto") == "auto" and not picture:     # a cover or a map is not cut into columns
             # Two pages photographed together, or a page set in columns: each column is cut out and transcribed on
             # its own, left to right, so lines are never read across the gap between them.
-            with ingest.masked(self.store.page_path(doc_id, n), doc["pages"][n - 1].get("masks")) as im:
-                cols = detect.columns(im)
+            path, masks = self.store.page_path(doc_id, n), doc["pages"][n - 1].get("masks")
+            key = ("cols", doc_id, n, self._picture_sig(path), json.dumps(masks or [], sort_keys=True))
+            if key not in self._seen:
+                with ingest.masked(path, masks) as im:
+                    self._remember(key, detect.columns(im))
+            cols = self._seen[key]
+        if self.cancel.is_set() or self.stop.is_set():
+            raise LLMError("stopped")
+        self.clock = {"key": (doc_id, n), "t0": time.time()}
+        self.live = {"doc": doc_id, "page": n, "lines": []}
+        self.store.mutate(doc_id, lambda d: d["pages"][n - 1].update(state="reading", error=""))
         if len(cols) >= 2:
             lines, info = [], None
             for k, (x0, x1) in enumerate(cols):
