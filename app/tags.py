@@ -620,22 +620,32 @@ TYPES_SCHEMA = {
     "properties": {"types": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 24}}},
     "required": ["types"],
 }
-TYPES_INSTRUCTION = """An editor is building an index of keywords and entities for a transcribed manuscript. Before any entry is listed, decide the TYPES OF ENTRY the index will have: the few broad categories every entry falls under (for example: person, place, institution, work, date, subject).
+TYPES_INSTRUCTION = """An editor is building an index of keywords and entities for a transcribed manuscript. Before any entry is listed, decide the TYPES OF ENTRY the index will have: the few broad categories every entry falls under.
 
-THE EDITOR'S NOTES ON WHAT THE INDEX IS FOR:
+{notes}{have}Read the part of the transcription below and give the categories. Each is a single common noun or a very short phrase, in lower case, none overlapping another. They are categories, not entries: "person", never a person's name."""
+# with notes from the editor: they decide, and the usual advice (how many, which kinds) is not given at all
+TYPES_NOTES = """THE EDITOR'S NOTES. These come before everything else below. They say what the categories are to be:
 {prompt}
 
-{have}Read the part of the transcription below and give the types this document calls for: four to eight of them as a rule, each a single common noun or a very short phrase, in lower case, in the editor's language, none overlapping another. They are categories, not entries: "person", never a person's name."""
+Follow them to the letter. If they name the categories, give exactly those: the same ones, in the editor's words and order, no more and no fewer, also when the text below seems to call for others. If they say how many, give that many. If they describe what the index is for, give only categories that serve that purpose. Do not add the usual ones (person, place, date...) unless the notes ask for them.
+
+"""
+TYPES_FREE = """The editor gave no notes, so this is a general index: four to eight categories as a rule, in the language of the document (for example: person, place, institution, work, date, subject).
+
+"""
 
 
 def types_step(client, part, prompt, so_far, keep, short_keys=False, stop=None):
     """One part of the text -> (types to add to so_far, call info)."""
+    prompt = " ".join(str(prompt or "").split())[:1200]
     have = ""
     if so_far:
-        have = ("TYPES ALREADY CHOSEN (keep them; give only types that are missing, or none):\n" if keep else
-                "TYPES FOUND SO FAR IN EARLIER PARTS (give only what is still missing, or none):\n") + ", ".join(so_far) + "\n\n"
-    instruction = TYPES_INSTRUCTION.format(prompt=(prompt or "(none given: a general index)")[:1200], have=have)
+        have = ("CATEGORIES ALREADY CHOSEN (keep them; give only ones that are missing, or none):\n" if keep else
+                "CATEGORIES FOUND SO FAR IN EARLIER PARTS (give only what is still missing" + (" and the editor's notes ask for" if prompt else "") + ", or none):\n") + ", ".join(so_far) + "\n\n"
+    instruction = TYPES_INSTRUCTION.format(notes=TYPES_NOTES.format(prompt=prompt) if prompt else TYPES_FREE, have=have)
     tail = "THE TEXT:\n" + "\n".join(f"=== PAGE {n} ===\n{t}" for n, t in part)
+    if prompt:                                             # said again after the text, where a model weighs it most
+        tail += "\n\nBEFORE YOU ANSWER, THE EDITOR'S NOTES AGAIN. The categories you give must be the ones they ask for:\n" + prompt
     data, info = client.structured("types", TYPES_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 200, stop)
     got = [t for t in clean_types(data.get("types")) if t not in so_far] if data.get("types") else []
     return got, info

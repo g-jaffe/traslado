@@ -12,6 +12,12 @@ model, so it is the same every time and costs nothing:
 
 A page that is mostly not paper (a cover, a coloured plate) is one picture, the whole page.
 
+Pages on a flat dark ground (an e-book shown light on black, a cover or a plate set on a black screen) are taken
+another way, since there the ground is not paper and the writing is not dark: whatever stands on the ground as a
+solid block is looked at by itself. A block that is not paper-like (a cover, a coloured map) is a picture. A block
+that is paper-like (a white panel) is looked into as a page of its own, with the steps above: a drawing in it is
+a picture, a panel that only holds lettering is not.
+
 The model is asked for nothing here; it writes a caption only where the page has none (pipeline).
 """
 import logging
@@ -76,7 +82,91 @@ def _page_area(paper):
     return y0, y1, x0, x1
 
 
-def find(image, frags=None, masks=None, cols=None):
+DARK = 70             # a flat ground darker than this (0-255) is a dark screen, not paper
+FLAT = 0.30           # ... when at least this share of the picture is that one colour
+
+
+def _dark_ground(a):
+    """Is the picture set on a flat dark ground? -> the mask of the ground, or None.
+    The ground is the commonest colour of the picture, when it is dark, without colour, and a good share of the
+    picture is that colour to within a few levels."""
+    np = _np()
+    q = (a // 16).astype(np.int32)
+    keys = q[:, :, 0] * 256 + q[:, :, 1] * 16 + q[:, :, 2]
+    vals, counts = np.unique(keys, return_counts=True)
+    top = int(vals[int(counts.argmax())])
+    centre = a[keys == top].mean(0)                         # the colour itself, not the middle of its bin
+    if float(centre.mean()) > DARK or float(centre.max() - centre.min()) > 14:
+        return None                                         # light, or coloured (dark leather, a dark photograph)
+    # flat: a screen's ground is one colour to within a few levels; a dark binding or a shadow is a texture
+    if float((np.abs(a - centre).max(2) <= 6).mean()) < FLAT:
+        return None
+    return np.abs(a - centre).max(2) <= 20
+
+
+def _blocks(ground):
+    """The solid blocks standing on a flat ground: [(x0, y0, x1, y1)] in pixels of the mask. A block is an area that
+    is nearly all not-ground and fills its own box, at least a seventeenth of the picture each way: a picture or
+    a panel. Lines of writing never are (the ground shows through them)."""
+    np = _np()
+    H, W = ground.shape
+    c = max(4, int(round(max(W, H) / 140.0)))
+    gh, gw = H // c, W // c
+    if gh < 4 or gw < 4:
+        return []
+    cells = (~ground)[:gh * c, :gw * c].reshape(gh, c, gw, c).mean((1, 3))
+    out = []
+    for comp in _components(cells > 0.6):
+        ys = [p[0] for p in comp]
+        xs = [p[1] for p in comp]
+        cy0, cy1, cx0, cx1 = min(ys), max(ys) + 1, min(xs), max(xs) + 1
+        bw, bh = cx1 - cx0, cy1 - cy0
+        if bw < 0.06 * gw or bh < 0.06 * gh or len(comp) < 0.8 * bw * bh:
+            continue
+        # the block's true edges: where the ground stops, within the cells at its border
+        x0, y0, x1, y1 = max(0, (cx0 - 1) * c), max(0, (cy0 - 1) * c), min(W, (cx1 + 1) * c), min(H, (cy1 + 1) * c)
+        part = ~ground[y0:y1, x0:x1]
+        rows, colsum = np.where(part.mean(1) > 0.5)[0], np.where(part.mean(0) > 0.5)[0]
+        if len(rows) and len(colsum):
+            x0, x1, y0, y1 = x0 + int(colsum[0]), x0 + int(colsum[-1]) + 1, y0 + int(rows[0]), y0 + int(rows[-1]) + 1
+        out.append((x0, y0, x1, y1))
+    return out
+
+
+def _on_dark(rgb, small, ground):
+    """The pictures of a page set on a flat dark ground (see the top of this file)."""
+    np = _np()
+    W, H = small.size
+    a = np.asarray(small, dtype=np.float32)
+    found = []
+    for x0, y0, x1, y1 in _blocks(ground):
+        box = {"x0": round(1000.0 * x0 / W), "y0": round(1000.0 * y0 / H), "x1": round(1000.0 * x1 / W), "y1": round(1000.0 * y1 / H)}
+        part = a[y0:y1, x0:x1]
+        mx, mn = part.max(2), part.min(2)
+        light = (part.mean(2) > 175) & ((mx - mn) / np.maximum(mx, 1.0) < 0.22)
+        if float(light.mean()) < 0.45:
+            found.append(dict(box, whole=False))               # a cover, a coloured plate, a photograph
+            continue
+        # a light panel: a page of its own. What is drawn in it is the picture; lettering alone is none.
+        sx, sy = rgb.width / float(W), rgb.height / float(H)
+        crop_box = (int(x0 * sx), int(y0 * sy), int(round(x1 * sx)), int(round(y1 * sy)))
+        if crop_box[2] - crop_box[0] < 24 or crop_box[3] - crop_box[1] < 24:
+            continue
+        inner = find(rgb.crop(crop_box), _nested=True)
+        bw, bh = box["x1"] - box["x0"], box["y1"] - box["y0"]
+        for f in inner:
+            if f.get("whole") or ((f["x1"] - f["x0"]) * (f["y1"] - f["y0"]) > 0.55 * 1e6):
+                found.append(dict(box, whole=False))           # it fills the panel: the panel is the picture
+                break
+            found.append({"x0": box["x0"] + round(f["x0"] * bw / 1000.0), "y0": box["y0"] + round(f["y0"] * bh / 1000.0),
+                          "x1": box["x0"] + round(f["x1"] * bw / 1000.0), "y1": box["y0"] + round(f["y1"] * bh / 1000.0), "whole": False})
+    for f in found:
+        if (f["x1"] - f["x0"]) * (f["y1"] - f["y0"]) > 0.85 * 1e6:
+            f.update(x0=0, y0=0, x1=1000, y1=1000, whole=True)
+    return sorted(found, key=lambda f: (f["y0"], f["x0"]))
+
+
+def find(image, frags=None, masks=None, cols=None, _nested=False):
     """-> [{x0, y0, x1, y1 (per mille of the page picture), "whole": bool}] of the pictures on a page.
     frags: detect.fragments(image), if already made (None: run it; no detector: no text is taken out).
     cols: the page's columns [(x0, x1) per mille] when it is two pages photographed together: a picture is
@@ -87,6 +177,12 @@ def find(image, frags=None, masks=None, cols=None):
     small.thumbnail((LONG, LONG))
     W, H = small.size
     a = np.asarray(small, dtype=np.float32)
+    if not _nested:
+        ground = _dark_ground(a)
+        if ground is not None:
+            for m in masks or []:                           # masked parts are not looked at: they count as ground
+                ground[int(m["y0"] * H / 1000.0):int(m["y1"] * H / 1000.0), int(m["x0"] * W / 1000.0):int(m["x1"] * W / 1000.0)] = True
+            return _on_dark(rgb, small, ground)
     g = a.mean(2)
     mx, mn = a.max(2), a.min(2)
     sat = (mx - mn) / np.maximum(mx, 1.0)

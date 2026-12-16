@@ -2502,7 +2502,6 @@ async function viewReview(id, pageArg, tabArg) {
                             ondblclick: e => { if (e.shiftKey || e.ctrlKey || e.metaKey || picking) return; selPages = new Set(); anchor = null; if (n !== q.n) goPage(q.n); setFold("scan", !hideScan); },
                             onmousemove: e => { if (!wall && cols === 1 && popFor !== q.n && !dragSel) { showPop(q, e.currentTarget); popFor = q.n; } }, onmouseleave: () => { if (popFor === q.n) hidePop(); } },
                 h("img", { src: img(id, q.n, true), alt: "", loading: "lazy", draggable: "false" }),
-                pv.why[q.n] && (wall || cols > 1) ? h("span", { class: "why" }, pv.why[q.n]) : null,
                 tg.length && (wall || cols > 1) && tagFiltering() ? h("span", { class: "tgs" }, tg.length) : null,
                 q.bookmark ? h("span", { class: "bkm", title: "Bookmarked: " + q.bookmark }) : null,
                 (q.masks || []).length ? h("span", { class: "mkd", title: `${plural(q.masks.length, "masked area")} on this page` }) : null,
@@ -2562,7 +2561,29 @@ async function viewReview(id, pageArg, tabArg) {
   // changed is worked out from it afterwards, line by line: a line whose words differ is an edit, a line that is
   // no longer there (or is empty) is removed. Saved when the cursor leaves a line, on Enter, and on leaving the text.
   let flowSkip = false, flowBusy = false, flowUndoAt = 0, flowT = 0, textSel = [];      // textSel: the lines a selection in the text runs over
-  const flowClass = l => { const bd = BADGE[l.status]; return "w" + (bd ? " st-" + l.status : "") + (l.id === sel ? " sel" : "") + (lineSel.has(l.id) || (textSel.length > 1 && textSel.includes(l.id)) ? " pick" : "") + (l.cap ? " capl" : "") + (l.fig ? " figt" : ""); };
+  const flowClass = l => { const bd = BADGE[l.status]; return "w" + (bd ? " st-" + l.status : "") + (l.id === sel ? " sel" : "") + (lineSel.has(l.id) || (textSel.length > 1 && textSel.includes(l.id)) ? " pick" : "") + (l.cap ? " capl" : "") + (l.fig ? " figt" : "") + (String(l.id) === hovLine ? " hov" : ""); };
+  /* Which line of the page text the pointer is on. A line's boxes are measured as the pointer moves (so a resized
+     window or a scrolled page needs nothing recalculated), each grown to meet the rows above and below it: the
+     highlight stays while the pointer is anywhere in a line's rows, also in the space between them. */
+  let hovLine = null, hovRaf = 0, hovAt = null;
+  function flowHover(e) {
+    hovAt = { x: e.clientX, y: e.clientY, flow: e.currentTarget };
+    if (hovRaf) return;
+    hovRaf = requestAnimationFrame(() => { hovRaf = 0; if (!hovAt) return;
+      const { x, y, flow } = hovAt, lh = parseFloat(getComputedStyle(flow).lineHeight) || 30;
+      const inside = w => [...w.getClientRects()].some(r => { const grow = Math.max(0, (lh - r.height) / 2) + 0.5; return x >= r.left - 3 && x <= r.right + 3 && y >= r.top - grow && y <= r.bottom + grow; });
+      const ws = [...flow.querySelectorAll(".w")], cur = hovLine != null ? ws.find(w => w.dataset.line === hovLine) : null;
+      const over = e.target && e.target.closest ? e.target.closest(".w") : null;
+      // the line the pointer is really on wins; in the space between rows the line already lit keeps it, else the nearest row's line takes it
+      const hit = (over && flow.contains(over) ? over : null) || (cur && inside(cur) ? cur : null) || ws.find(inside) || null;
+      flowHoverSet(flow, hit ? hit.dataset.line : null); });
+  }
+  function flowHoverSet(flow, lid) {
+    if (lid === hovLine) return;
+    hovLine = lid;
+    flow.querySelectorAll(".w.hov").forEach(w => w.classList.remove("hov"));
+    if (lid != null) flow.querySelectorAll(`.w[data-line="${lid}"]`).forEach(w => w.classList.add("hov"));
+  }
   const flowEl = () => root.querySelector(".flow[contenteditable]");
   let partSel = null, noteDrag = null;          // words selected inside one line; a note's number being dragged
   function textAt(span, node, off) {
@@ -2852,6 +2873,7 @@ async function viewReview(id, pageArg, tabArg) {
       return h("div", { class: "lines blockmode" }, viewSeg,
         h("div", { class: "flow", contenteditable: "plaintext-only", spellcheck: "false", role: "textbox", "aria-multiline": "true", "aria-label": `Transcription of page ${n}`,
                    onkeydown: flowKey, onblur: e => { if (flowSkip) { flowSkip = false; return; } flowSave(e.currentTarget); }, onmousedown: flowDown,
+                   onmousemove: flowHover, onmouseleave: e => { hovAt = null; flowHoverSet(e.currentTarget, null); },
                    ondragstart: e => e.preventDefault() }, blocks.map((b, k) => b.type === "sec"
           ? h("button", { class: "secchip l" + b.sec.level, contenteditable: "false", "data-k": "s" + b.sec.id, title: "Edit the structure", onclick: () => { sel = b.l.id; openStruct(); } },
               h("span", { class: "lv" }, "§".repeat(b.sec.level)), h("span", { class: "tt" }, b.sec.title), b.sec.locked ? h("span", { class: "lk" }, "locked") : null)
@@ -3010,7 +3032,9 @@ async function viewReview(id, pageArg, tabArg) {
     const working = mine() && engine.state === "working";
     const nowText = sum.active === 0 ? "" : (doc.paused ? `Paused at ${sum.ready} of ${sum.pages}`
       : (working && engine.page ? `${engine.step === "check" ? "Checking" : "Transcribing"} page ${engine.page} of ${sum.pages}`
-        : (engine.state === "cooling" ? "Paused to cool" : (engine.state === "nomodel" || engine.state === "waiting" ? "Waiting for the model" : "Loading model"))));
+        // (a pause to cool is told by the model widget; here the place in the document stays)
+        : (engine.state === "cooling" ? (mine() && engine.page ? `${engine.step === "check" ? "Checking" : "Transcribing"} page ${engine.page} of ${sum.pages}` : `${sum.ready} of ${sum.pages} pages done`)
+          : (engine.state === "nomodel" || engine.state === "waiting" ? "Waiting for the model" : "Loading model"))));
     mount(
       h("div", { class: "toolbar" }, h("a", { class: "back", href: "#/library" }, svg(ICON.back), "Library"),
         h("div", { class: "coverbox" },

@@ -1512,7 +1512,7 @@ class Engine:
                         raise LLMError("The list is too long for this model's context. Shorten it, or raise the context size in Settings.")
                 else:
                     fixed = (len(tags.VOCAB_INSTRUCTION) + len(job.get("prompt") or "") + 3400 if kind == "vocab"
-                             else len(tags.TYPES_INSTRUCTION) + len(job.get("prompt") or "") + 600 if kind == "types"
+                             else len(tags.TYPES_INSTRUCTION) + len(tags.TYPES_NOTES) + 2 * len(job.get("prompt") or "") + 600 if kind == "types"
                              else (len(tags.TITLE_INSTRUCTION) + len(tags.TITLE_MORE) + 900 if kind == "title" else len(tags.SEARCH_INSTRUCTION) + 500))
                     todo = [[n for n, _t in part] for part in tags.parts(tags.read_pages(doc), ctx, fixed, 1500 if kind == "vocab" else 2400 if kind == "search" else 900)]
                     if kind == "types" and len(todo) > 3:

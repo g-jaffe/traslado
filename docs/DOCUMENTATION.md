@@ -341,6 +341,30 @@ refused it ("request (16448 tokens) exceeds the available context size (16384 to
 - **Memory is shown as the system shows it**: 8 GB, not 8.6 (1024 x 1024 x 1024 bytes to the GB), in every place.
 - Settings names the card used, and any built-in graphics it is not using.
 
+## Figures on dark pages; hover, search and toolbar fixes (0.39.5)
+
+**Figures on a flat dark ground** (`app/figures.py`: `_dark_ground`, `_blocks`, `_on_dark`). E-book pages shown light
+on black, and covers or plates set on a black screen, were either one whole-page "picture" or nothing: the finder
+took the ground for a page that is all ink. Now, when the commonest colour of the picture is dark, without colour
+and flat (30 % of the picture within a few levels of it), what stands on it as a solid block is taken by itself: a
+block that is not paper-like (a cover, a coloured map) is a picture with exactly its own box; a light panel is looked
+into as a page of its own, so a drawing in it is a picture and a panel that only holds lettering (a title set as an
+image, a publisher's name) is not. A dark binding or a dark photograph is not flat and goes the old way.
+
+**Review screen.**
+- Hovering in the page text is worked out from the lines' boxes as the pointer moves (`flowHover`): a line stays lit
+  while the pointer is anywhere in its rows, also in the space between them. Nothing is cached, so resizing or
+  scrolling needs no recalculation.
+- The reasons are no longer written over the page cards during a search by meaning (they are in the list).
+- The status text in the top bar no longer says "Paused to cool" (the model widget does): it keeps showing the page
+  being transcribed, or how many pages are done.
+- The categories prompt (`tags.types_step`) treated the Notes to AI as background ("what the index is for"), after
+  a stock list of examples and a "four to eight" rule. With notes it now opens with them as binding (categories they
+  name are to be given exactly, in the editor's words and order), drops the examples and the count, and says the notes
+  again after the text; without notes the general advice stands. (As for entities since 0.38.7.)
+- A leftover style (`.mini`, 20 px wide) squeezed every small checkbox label: it made "Only these pages" sit on the
+  "Top" selector and "Review highlighting" run into the page's tags. Removed; the tags have their own row.
+
 ## Editing the index: a pane as wide as its lines, the same buttons as elsewhere (0.39.4)
 
 While the index (the structure) is edited, its pane is as wide as the longest line needs (`stWidth()`: at least 320 px,

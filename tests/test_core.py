@@ -892,6 +892,16 @@ def test_keywords_and_tags():
         cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "types", "prompt": "the garden", "keep": True})
         wait_for(lambda: job("types").get("state") == "done", "the types")
         assert "plant" in get()["doc"]["vocab"]["types"] and "person" in get()["doc"]["vocab"]["types"] and job("types")["result"]["added"] == ["plant"]
+        # the editor's notes lead the prompt as binding, without the stock examples, and are said again after the text
+        tp = st.types_calls[-1]
+        assert tp.index("THE EDITOR'S NOTES") < tp.index("THE TEXT:") < tp.index("THE EDITOR'S NOTES AGAIN") and tp.rstrip().endswith("the garden") and "four to eight" not in tp
+        class Seen:
+            def structured(self, name, schema, instruction, image, tail, *rest):
+                self.said = instruction + "\n" + tail
+                return {"types": ["person"]}, {}
+        seen = Seen()
+        tags.types_step(seen, [(1, "x")], "", [], False)
+        assert "four to eight" in seen.said and "EDITOR'S NOTES" not in seen.said
         # every entry has a definition, kept when the list is edited, and the export ends with an index
         its = get()["doc"]["vocab"]["items"]
         if its:
@@ -2192,6 +2202,26 @@ def test_figures_and_notes():
     mark a picture. Exports put the pictures inline or in an appendix; the pictures alone go out as files or a sheet,
     each with its caption and source in its metadata. Marginal notes: part of a line can be made a note, and a
     note's number can be put anywhere in a line. A turned page loses its automatic fold masks and is read again."""
+    # pages on a flat dark ground (an e-book shown light on black): a coloured block is a picture, exactly its own
+    # box; lines of light writing are none; a white panel holding a drawing gives the drawing, a bare panel nothing
+    from app import figures as F
+    from PIL import Image as _I, ImageDraw as _D
+    import random as _r
+    dark = _I.new("RGB", (1400, 800), (0, 0, 0)); dd = _D.Draw(dark); rr = _r.Random(3)
+    for yy in range(100, 700, 20):
+        for xx in range(200, 600, 20):
+            dd.rectangle([xx, yy, xx + 19, yy + 19], fill=(rr.randint(120, 230), rr.randint(60, 160), rr.randint(20, 90)))
+    for yy in range(60, 700, 26):
+        dd.rectangle([760, yy, 1300, yy + 2], fill=(190, 190, 190))                 # "writing": thin light lines
+    got = F.find(dark, frags=([], 1400, 800))
+    assert len(got) == 1 and not got[0]["whole"] and abs(got[0]["x0"] - 143) < 8 and abs(got[0]["x1"] - 429) < 8 and abs(got[0]["y0"] - 125) < 8 and abs(got[0]["y1"] - 875) < 8, got
+    panel = _I.new("RGB", (1400, 800), (0, 0, 0)); pd = _D.Draw(panel)
+    pd.rectangle([300, 100, 700, 500], fill=(255, 255, 255)); pd.rectangle([900, 100, 1300, 500], fill=(255, 255, 255))
+    pd.ellipse([400, 200, 600, 400], fill=(150, 150, 150))
+    got = F.find(panel, frags=([], 1400, 800))
+    assert len(got) == 1 and 214 <= got[0]["x0"] <= 300 and 400 <= got[0]["x1"] <= 500, got
+    assert F.find(_I.new("RGB", (1400, 800), (0, 0, 0)), frags=([], 1400, 800)) == []
+
     from app import figures, export as exporter, figexport
     from app.settings import Settings
     from app.store import Store
