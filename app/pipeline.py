@@ -197,7 +197,9 @@ def table_rows(lines):
     for ln in lines:
         text = ln.get("text") or ""
         if _NUMBER.match(text) and out and ln.get("role") != "heading":
-            placed = [q for q in out if q.get("role") not in ("margin",) and q.get("top", -1) >= 0 and ln.get("top", -1) >= 0
+            # (a line that could not be placed has no top and bottom at all: None, not a number)
+            at = lambda x: all(isinstance(x.get(k), (int, float)) and x.get(k) >= 0 for k in ("top", "bottom"))
+            placed = [q for q in out if q.get("role") not in ("margin",) and at(q) and at(ln)
                       and min(q["bottom"], ln["bottom"]) - max(q["top"], ln["top"]) > 0.5 * min(q["bottom"] - q["top"], ln["bottom"] - ln["top"])
                       and not _NUMBER.search(q["text"].split()[-1])]
             # without places, only a number the model called a marginal note goes to the line before it (a page's own
@@ -1408,8 +1410,12 @@ class Engine:
                         raise LLMError("The list is too long for this model's context. Shorten it, or raise the context size in Settings.")
                 else:
                     fixed = (len(tags.VOCAB_INSTRUCTION) + len(job.get("prompt") or "") + 3400 if kind == "vocab"
+                             else len(tags.TYPES_INSTRUCTION) + len(job.get("prompt") or "") + 600 if kind == "types"
                              else (len(tags.TITLE_INSTRUCTION) + len(tags.TITLE_MORE) + 900 if kind == "title" else len(tags.SEARCH_INSTRUCTION) + 500))
-                    todo = [[n for n, _t in part] for part in tags.parts(tags.read_pages(doc), ctx, fixed, 1500 if kind == "vocab" else 900)]
+                    todo = [[n for n, _t in part] for part in tags.parts(tags.read_pages(doc), ctx, fixed, 1500 if kind == "vocab" else 2400 if kind == "search" else 900)]
+                    if kind == "types" and len(todo) > 3:
+                        # the types are the broadest look at the document: its beginning, middle and end are enough
+                        todo = [todo[0], todo[len(todo) // 2], todo[-1]]
                 if not todo:
                     raise LLMError("No page has been transcribed yet.")
                 update(lambda d, j: j.update(state="working", todo=todo, total=len(todo), done=0, acc=[], npages=sum(len(g) for g in todo)))
@@ -1417,7 +1423,7 @@ class Engine:
             group = job["todo"][0]
             k, total = job["done"] + 1, job["total"]
             span = f"pages {group[0]}–{group[-1]}" if len(group) > 1 else f"page {group[0]}"
-            label = {"vocab": "Building the list", "tag": "Tagging", "search": "Searching", "title": "Finding a title"}[kind]
+            label = {"vocab": "Finding the entities", "tag": "Tagging", "search": "Searching", "title": "Finding a title", "types": "Choosing the categories"}[kind]
             self._set("working", f"{label}: {span}" + (f" (step {k} of {total})" if total > 1 else ""), doc_id, None, "job")
             update(lambda d, j: j.update(now=list(group)))
             part = tags.read_pages(doc, set(group))
@@ -1425,9 +1431,27 @@ class Engine:
                 so_far = [x["term"] for x in vocab["items"] if job.get("keep")] + [x["term"] for x in job["acc"]]
                 found, info = self._call(lambda: tags.vocab_step(client, part, job.get("prompt"), job["types"], so_far, len(doc["pages"]), short, self.halt))
                 update(lambda d, j: j.update(acc=j["acc"] + found, todo=j["todo"][1:], done=j["done"] + 1))
+            elif kind == "types":
+                so_far = [t for t in vocab["types"] if job.get("keep")] + list(job["acc"])
+                found, info = self._call(lambda: tags.types_step(client, part, job.get("prompt"), so_far, bool(job.get("keep")), short, self.halt))
+                update(lambda d, j: j.update(acc=j["acc"] + [t for t in found if t not in j["acc"]], todo=j["todo"][1:], done=j["done"] + 1))
             elif kind == "search":
                 found, info = self._call(lambda: tags.search_step(client, part, job.get("query"), short, self.halt))
-                update(lambda d, j: j.update(acc=j["acc"] + found, todo=j["todo"][1:], done=j["done"] + 1))
+                hits = job["acc"] + found
+                summary = None
+                if len(job["todo"]) == 1 and hits:
+                    # every page has been read: one more call writes the reply from the pages' notes and quotes
+                    self._set("working", "Searching: writing the answer", doc_id, None, "job")
+                    update(lambda d, j: j.update(now=[], writing=True))
+                    try:
+                        summary, more = self._call(lambda: tags.summary_step(client, job.get("query"), hits, ctx, short, self.halt))
+                        info = dict(info, **{k: (info.get(k) or 0) + (more.get(k) or 0) for k in ("out_tokens", "total_s", "write_s")})
+                    except LLMError as e:
+                        if str(e) == "stopped" or getattr(e, "retryable", False):
+                            raise
+                        log.warning("search: no closing answer (%s)", e)
+                        summary = {"kind": "find", "answer": "", "points": [], "failed": str(e)[:200]}
+                update(lambda d, j: j.update(acc=j["acc"] + found, todo=j["todo"][1:], done=j["done"] + 1, summary=summary, writing=False))
             elif kind == "title":
                 so_far = job["acc"][-1] if job["acc"] else None
                 got, info = self._call(lambda: tags.title_step(client, part, so_far, len(doc["pages"]), short, self.halt))
@@ -1444,7 +1468,7 @@ class Engine:
                     j.update(todo=j["todo"][1:], done=j["done"] + 1, fin=(j.get("fin") or []) + sorted(got), now=[])
                 update(save)
             finish(info)
-            if kind in ("search", "vocab", "title"):       # how fast this computer reads text: for the estimate shown before a search
+            if kind in ("search", "vocab", "title", "types"):       # how fast this computer reads text: for the estimate shown before a search
                 self._measure_text(sum(len(t) for _n, t in part), float(info.get("total_s") or 0))
 
             def close(d, j):
@@ -1453,7 +1477,7 @@ class Engine:
                 if kind == "vocab":
                     kept = [x for x in d["vocab"]["items"] if j.get("keep")]
                     have = {tags.norm(x["term"]) for x in kept}
-                    fresh = [{"id": uuid.uuid4().hex[:8], "term": x["term"], "type": x["type"], "by": "model", "count": 0}
+                    fresh = [{"id": uuid.uuid4().hex[:8], "term": x["term"], "type": x["type"], "about": x.get("about") or "", "by": "model", "count": 0}
                              for x in j["acc"] if tags.norm(x["term"]) not in have]
                     items = (kept + fresh)[:tags.MAX_ITEMS]
                     d["vocab"].update(prompt=j.get("prompt") or "", types=j["types"], items=tags.order(tags.count_terms(d, items)))
@@ -1463,11 +1487,24 @@ class Engine:
                             p["tags"] = [t for t in p["tags"] if t in live]
                     d["history"].append(new_event(j.get("who") or "", "vocab", data={"items": len(items), "source": "model"}))
                     j.update(result={"added": len(fresh)})
+                elif kind == "types":
+                    kept = [t for t in d["vocab"]["types"] if j.get("keep")]
+                    new = tags.clean_types(kept + [t for t in j["acc"] if t not in kept]) if (kept or j["acc"]) else d["vocab"]["types"]
+                    if any(x["type"] not in new for x in d["vocab"]["items"]):
+                        # entries of a type that is gone are not thrown away: they wait under "other" to be sorted
+                        new = (new[:11] + ["other"]) if "other" not in new else new
+                        for x in d["vocab"]["items"]:
+                            if x["type"] not in new:
+                                x["type"] = "other"
+                    added = [t for t in new if t not in d["vocab"]["types"]]
+                    d["vocab"].update(types=new, prompt=j.get("prompt") or d["vocab"].get("prompt") or "")
+                    d["history"].append(new_event(j.get("who") or "", "vocab", data={"types": len(new), "source": "model"}))
+                    j.update(result={"added": added, "types": new})
                 elif kind == "search":
-                    j.update(result={"query": j.get("query"), "hits": j["acc"]})
+                    j.update(result={"query": j.get("query"), "hits": j["acc"], "summary": j.get("summary")})
                     # a search by the model is slow: what it found is kept with the document, newest first
                     kept = [x for x in d.get("searches") or [] if x.get("query") != j.get("query")]
-                    d["searches"] = ([{"id": uuid.uuid4().hex[:10], "query": j.get("query") or "", "hits": list(j["acc"]), "t": round(time.time(), 1),
+                    d["searches"] = ([{"id": uuid.uuid4().hex[:10], "query": j.get("query") or "", "hits": list(j["acc"]), "summary": j.get("summary"), "t": round(time.time(), 1),
                                        "model": self.model_label()[:80], "pages": sum(1 for p in d["pages"] if p.get("lines"))}] + kept)[:40]
                 elif kind == "title":
                     title = (j["acc"][-1]["title"] if j["acc"] else "").strip()

@@ -1032,9 +1032,9 @@ def create_app(settings=None, store=None, engine=None):
         body = request.get_json(force=True) or {}
         kind = body.get("kind")
         who = settings.who
-        if kind not in ("vocab", "tag", "search", "title", "compare", "survey", "figures"):
+        if kind not in ("vocab", "tag", "search", "title", "compare", "survey", "figures", "types"):
             return jsonify(error="Unknown kind of work."), 400
-        need = {"vocab": "keywords", "tag": "keywords", "search": "ask"}.get(kind)
+        need = {"vocab": "keywords", "tag": "keywords", "types": "keywords", "search": "ask"}.get(kind)
         if need and not engine.task_on(need):
             return jsonify(error=f"“{engine.tasks()[need]['label']}” is turned off for this model: it did poorly at it in its test. "
                                  "Turn it on in Settings, under the model in use, to use it anyway."), 400
@@ -1042,6 +1042,8 @@ def create_app(settings=None, store=None, engine=None):
                "qat": time.time()}
         if kind == "vocab":
             job.update(prompt=" ".join(str(body.get("prompt") or "").split())[:1200], types=tags.clean_types(body.get("types")), keep=bool(body.get("keep")))
+        elif kind == "types":
+            job.update(prompt=" ".join(str(body.get("prompt") or "").split())[:1200], keep=bool(body.get("keep")))
         elif kind == "search":
             job["query"] = " ".join(str(body.get("query") or "").split())[:400]
             if not job["query"]:
@@ -1640,7 +1642,7 @@ def create_app(settings=None, store=None, engine=None):
                        period=bool((doc.get("options") or {}).get("period")),
                        ready=sum(1 for p in doc["pages"] if p.get("state") == "ready"),
                        changes=sum(1 for e in doc["history"] if e.get("kind") in ("line", "checked", "outline", "rename")),
-                       people=people, figures=[{"num": it["num"], "page": it["page"], "id": it["fig"]["id"], "caption": it["fig"].get("caption") or "",
+                       people=people, index=[{"type": exporter.type_title(t), "rows": rows} for t, rows in exporter.index_entries(doc)], figures=[{"num": it["num"], "page": it["page"], "id": it["fig"]["id"], "caption": it["fig"].get("caption") or "",
                                                 "from": it["fig"].get("caption_from") or ""} for it in figexport.doc_figures(doc)])
 
     @app.post("/api/docs/<doc_id>/export")
@@ -1658,7 +1660,7 @@ def create_app(settings=None, store=None, engine=None):
                 doc = store.get(doc_id)
             data, name, mime = exporter.export(doc, store, fmt, body.get("layout") or "reflow",
                                                bool(body.get("mark", True)), bool(body.get("images")),
-                                               bool(body.get("plain")), settings.who, source=source, figs=body.get("figs") or "inline")
+                                               bool(body.get("plain")), settings.who, source=source, figs=body.get("figs") or "inline", index=body.get("index", True) is not False)
         except Exception:
             log.exception("export failed")
             return jsonify(error="The export could not be written."), 500

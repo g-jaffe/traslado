@@ -341,6 +341,95 @@ refused it ("request (16448 tokens) exceeds the available context size (16384 to
 - **Memory is shown as the system shows it**: 8 GB, not 8.6 (1024 x 1024 x 1024 bytes to the GB), in every place.
 - Settings names the card used, and any built-in graphics it is not using.
 
+## Small changes (0.38.2)
+
+- In the bars of the categories, the number of pages is the bold figure; the number of entities stands before it,
+  small ("8 entities **38**").
+- The line to a panel's Close button no longer drops from the top of the panel. The piece that runs down the
+  panel's right side carries on to the height of the button, turns in to it from its right, and runs round it.
+
+## Entities panel: wording and the chart (0.38.1)
+
+- "Types of entry" are called **Categories** everywhere in the app, and the entries **Entities** (the stored
+  names, `types` and `items`, are unchanged, so documents and shared files are as they were).
+- The chart of all entities is on the app's light ground. Its labels stand above the bars as a staircase, the
+  tallest bar's label at the top left and each next one a row lower and further right, each joined to its bar by
+  a thin line that goes straight up and turns to the label; they cannot cover a bar or each other.
+- The two AI routines have no text under their names. The blue line from *Notes to AI* ends where it bends into
+  the second routine.
+
+## Ask the model: quotes, an answer, one widget (0.38.0)
+
+**What the model does.** For each part of the text it gives the pages that match, and for each page a note on what
+it says (up to 180 characters, twice what it was) and one to three **quotes**. A quote is not copied out: the
+model gives its first few words and its last few words ("start", "end") and the passage between is taken from the
+page, which costs few tokens and cannot be misquoted. Every quote is looked up in the page (`tags.find_quote`:
+letters must agree; spaces, line breaks, punctuation, capitals and accents need not; a word split over two lines
+is one word). A page none of whose quotes is there is asked about again on its own, with the quotes that failed,
+up to twice; if the model still gives none, the page is kept and marked as having no quote.
+
+When every page has been read, **one more call** gets the request, each matching page's note and its numbered
+quotes (as many pages as fit the context), and writes what the person sees first: `kind` ("answer" for a
+question; "find" for a request to find or list pages, where no summary is wanted), a direct `answer`, and up to
+eight `points`, each with references `{page, quote}` (quote 0: the page's note as a whole). References to a page
+or quote that does not exist are sent back to be corrected, once; what is still wrong after that is left out.
+For a "find" request the answer is a short sentence or empty and points lift out only what matters, often nothing.
+
+**The panel.** One answer is shown at a time: the request, the answer, its points with small reference chips
+("p. 12 “2"); a chip opens the quote or the page's note under the point, and a quote opens its page with the line
+it begins on selected. Under it, *Pages · n*: one row a page (its note, how many quotes), each opening its quotes.
+The heading of that list stays at the top of the panel while it is scrolled, and collapses the list from
+anywhere in it. *Earlier questions* is a short list; choosing one shows its answer.
+
+## Keywords and entities, reorganised (0.38.0)
+
+From top to bottom, by what the person is doing:
+
+1. **See.** (Only when there are entries.) A bar for each type of entry with its name inside it (entries · pages);
+   clicking one filters the chart below. Then every entry as a bar, tallest first, in the colour of its type, on a
+   dark ground; the top entry of each type, and the chosen entry, are labelled by a white line from the bar's top
+   to a label placed where it covers no bar and no other label.
+2. **Browse.** The entities: sorted by entry order, most pages or A–Z; all together or grouped by type. A row shows
+   the entry, its definition, its type and its pages; clicking it marks and labels its bar, and opens its
+   definition and "Show only its pages".
+3. **Change, by hand** (*Edit list*). The types of entry stand above the entities, since the entities fall under
+   them: rename, reorder, remove, add. Each entity: move up or down, name, type, definition, remove; add at the end.
+4. **Change, with the model** (*AI assisted*). *Notes to AI* is joined by a blue line to the two routines it
+   steers: **1 · Types of entry** (the model reads the beginning, middle and end of the text and proposes the
+   categories) and **2 · Entities** (it reads everything and lists the entries, each under a type and with a
+   one-sentence definition). Each has a quiet blue-outlined **Add** (keeps what there is) and a solid
+   rust-coloured **Rewrite** (replaces it), which must be clicked twice. Entries of a type a rewrite drops wait
+   under "other".
+5. **Tag** the pages, as before.
+
+**Definitions and the index.** Every entry the model finds has a definition (`about`, 160 characters); it can be
+written or changed by hand. Word, Markdown and text exports end with an **Index** when the document has entries
+(a checkbox, on): under each type, the entries in alphabetical order with their pages (the pages tagged with the
+entry; for one tagged nowhere, the pages where it stands in the text) and their definitions. In Word the pages
+stand at the right margin after a row of dots, the definition beneath in small italics.
+
+**The line from a settings button to its panel.** It now runs along the middle of the button's own border, with the
+button's own corner radius and thickness (it sat a pixel outside, with a fixed radius, so the corners did not
+match). It is thin round the button, becomes the thick line where it leaves it, runs across the top of the panel,
+then comes down to the panel's Close button and runs round that, thin again, where it stays.
+
+**A page that failed with "Something went wrong here (TypeError)".** Joining page numbers to their entries (0.37.2)
+compared the places of lines that had none, on pages read as two columns when the model gave a number as a line
+of its own. Whether it happened depended on what the model wrote, which is why a note to the model got round it.
+Fixed; lines without a place are left as they are.
+
+**Smaller changes.** "Delete this document" is gone from the document's settings (a document is deleted from
+the library). The "Never guess" choice is gone: an unreadable word is always marked [unclear].
+
+## Figures in the export, captions on the scan (0.37.3)
+
+- The export screen has one **Figures** format in place of two: *One file each* (the usual) or *On one sheet* is
+  chosen under it.
+- On the scan, a figure's caption (on hover) is anchored inside the figure at its bottom left. It was drawn above
+  or below it, and for a figure at the top of the page it fell outside the page and could not be read. The
+  caption's editor (on click) hangs under the figure, stands over a figure low on the page, and sits inside one
+  that fills the page.
+
 ## Contents pages, lists, folds and faults (0.37.2)
 
 - **A table of contents or index.** The model is told to give each entry with its page number as one line. Where it

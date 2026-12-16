@@ -111,9 +111,11 @@ def ask(c):
         return step
     pages = [h["page"] for h in hits]
     step["pages"] = pages
-    step.update(got=("; ".join(f"page {h['page']}: {h.get('why', '')}" for h in hits) or "(no page)"),
+    step["unquoted"] = any(h.get("unverified") for h in hits)        # it could not give a quote that is in the page
+    step.update(got=("; ".join(f"page {h['page']}: {h.get('why', '')}" + "".join(f" “{q}”" for q in h.get("quotes") or []) for h in hits) or "(no page)"),
                 ok=bool(pages) and pages[0] == ASK_WANT and 1 not in pages,
-                say="Found the right page, and only that one." if pages == [ASK_WANT]
+                say="Found the right page, but gave no quote that stands in it." if pages == [ASK_WANT] and step["unquoted"]
+                else "Found the right page, and only that one, with a quote from it." if pages == [ASK_WANT]
                 else "Found the right page first, and another as well." if pages and pages[0] == ASK_WANT
                 else "Did not find the page that answers the question.")
     return step
@@ -151,7 +153,7 @@ def grade(step):
     if k == "revise":
         return "good" if sc >= 0.9 else "fair" if not step["got"].startswith("(") else "poor"
     if k == "ask":
-        return "good" if step.get("pages") == [ASK_WANT] else "fair" if step.get("pages") and step["pages"][0] == ASK_WANT else "poor"
+        return "good" if step.get("pages") == [ASK_WANT] and not step.get("unquoted") else "fair" if step.get("pages") and step["pages"][0] == ASK_WANT else "poor"
     if k == "keywords":
         return "good" if sc >= 1 else "fair" if sc >= 0.5 else "poor"
     return "fair"

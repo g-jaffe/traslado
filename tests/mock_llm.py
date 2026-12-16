@@ -81,9 +81,35 @@ def answer(body, st):
         data = {top_key: "Una vista de la ciudad, grabada."}
     elif "Ágreda" in prompt and "Build a list of keywords and entities" in prompt:
         found = [] if weak or "keywords" in (weak_at or ()) else [("María de Jesús de Ágreda", "person"), ("Felipe IV", "person"), ("Ágreda", "place"), ("Cataluña", "place")]
-        data = {top_key: [dict(zip(item_keys, f)) for f in found]}
+        data = {top_key: [dict(zip(item_keys, list(f) + ["Nombrada en la carta."])) for f in found]}
+    elif "The quotes you gave for it are not in the page" in prompt:
+        # asked again for quotes that are really in the page: st.bad_quotes says how many more times to get it wrong
+        st.requotes = getattr(st, "requotes", 0) + 1
+        text = prompt.split("===\n", 1)[-1]
+        qk = list(((props.get(top_key) or {}).get("items") or {}).get("properties") or {})
+        words = text.split("\n")[0].split()
+        if getattr(st, "bad_quotes", 0) > 0:
+            st.bad_quotes -= 1
+            data = {top_key: [dict(zip(qk, ["words that are", "not on the page"]))]}
+        else:
+            data = {top_key: [dict(zip(qk, [" ".join(words[:3]), " ".join(words[-2:])]))]}
+    elif "From these alone, write what the editor is given first" in prompt:
+        st.summary_calls = getattr(st, "summary_calls", []) + [prompt]
+        pages = [int(x) for x in re.findall(r"^PAGE (\d+):", prompt, re.M)]
+        pk = list(((props.get("points") or props.get(list(props)[2])) .get("items") or {}).get("properties") or {})
+        rk = list((((props.get(list(props)[2]).get("items") or {}).get("properties") or {}).get(pk[1]) or {}).get("items", {}).get("properties") or {})
+        bad = getattr(st, "bad_refs", False) and "YOUR FIRST ANSWER HAD THESE FAULTS" not in prompt
+        find = "where " in prompt.split("THE EDITOR'S REQUEST:", 1)[1].split("\n", 1)[0].lower()
+        data = dict(zip(list(props), ["find" if find else "answer", "" if find else "The frost is expected until early April.",
+                                      [] if find else [dict(zip(pk, ["Frost is likely until the first week of April.", [dict(zip(rk, [999 if bad else pages[0], 1]))]]))]]))
+    elif "decide the TYPES OF ENTRY" in prompt:
+        st.types_calls = getattr(st, "types_calls", []) + [prompt]
+        have = prompt.split("Read the part", 1)[0]
+        data = {top_key: [t for t in ["person", "plant", "date"] if t not in have.split("TYPES", 2)[-1] or "TYPES ALREADY" not in have and "TYPES FOUND" not in have]}
     elif "a vision or mystical experience" in prompt:
-        data = {top_key: [dict(zip(item_keys, [1 if weak or "ask" in (weak_at or ()) else 2, "the vision of the Virgin"]))]}
+        qk = list((((props.get(top_key) or {}).get("items") or {}).get("properties") or {}).get(item_keys[2], {}).get("items", {}).get("properties") or {})
+        data = {top_key: [dict(zip(item_keys, [1 if weak or "ask" in (weak_at or ()) else 2, "the vision of the Virgin",
+                                               [dict(zip(qk, ["Cuentas del convento", "mes de marzo"] if weak or "ask" in (weak_at or ()) else ["vi a la Virgen", "no temiese."]))]]))]}
     elif "Check a transcription" in prompt and "the new mill" in prompt:
         data = {top_key: [] if weak else [dict(zip(item_keys, [1, "word", "Meet me at the old mill at 7"]))]}
     elif "Build a list of keywords and entities" in prompt:
@@ -97,7 +123,7 @@ def answer(body, st):
                 found.append((w, "person" if "bright" in w else "date"))
         if "beans" in text and "beans" not in known:
             found.append(("beans", "keyword"))
-        data = {top_key: [dict(zip(item_keys, f)) for f in found]}
+        data = {top_key: [dict(zip(item_keys, list(f) + [f"A {f[1]} named in the notebook."])) for f in found]}
     elif "with entries from the editor's list" in prompt:
         st.tag_calls.append(prompt)
         entries = {int(k): t for k, t in re.findall(r"^(\d+): (.+?) \(", prompt.split("THE LIST", 1)[1].split("Use only numbers", 1)[0], re.M)}
@@ -122,8 +148,16 @@ def answer(body, st):
         data = dict(zip(list(props), [data["title"], data["about"]]))
     elif "answer the editor's search" in prompt:
         st.search_calls.append(prompt)
-        pages = re.findall(r"=== PAGE (\d+) ===", prompt)
-        data = {top_key: [dict(zip(item_keys, [int(n), "mentions the frost"])) for n in pages if int(n) % 2 == 1]}
+        pages = re.findall(r"=== PAGE (\d+) ===\n(.*?)(?=\n\n=== PAGE|\Z)", prompt, re.S)
+        qk = list((((props.get(top_key) or {}).get("items") or {}).get("properties") or {}).get(item_keys[2], {}).get("items", {}).get("properties") or {})
+
+        def quote(text):
+            # the page's line about the frost, as its first and last words (st.bad_quotes: invented ones, to be asked again)
+            line = next((ln for ln in text.split("\n") if "frost" in ln), text.split("\n")[0]).split()
+            if getattr(st, "bad_quotes", 0) > 0:
+                return [dict(zip(qk, ["words that are", "not on the page"]))]
+            return [dict(zip(qk, [" ".join(line[:3]), " ".join(line[-2:])]))]
+        data = {top_key: [dict(zip(item_keys, [int(n), "mentions the frost", quote(t)])) for n, t in pages if int(n) % 2 == 1]}
     elif "red boxes drawn around" in prompt:
         n_boxes = int(re.search(r"There are (\d+) boxes", prompt).group(1))
         m = len(re.findall(r"^\d+: ", prompt.split("LINES:\n", 1)[-1], re.M))

@@ -15,6 +15,7 @@ Three passes, all over the transcription (no images), all with structured answer
 The work is cut into steps (one part, one group of pages) so the engine can do other things between them, stop
 at once, and wait for the machine to cool.
 """
+import re
 import unicodedata
 import uuid
 
@@ -24,12 +25,14 @@ DEFAULT_TYPES = ["person", "place", "institution", "work", "date", "keyword"]
 MAX_ITEMS = 400                   # entries on a list
 MAX_GROUP = 24                    # pages in one tagging call, at most
 
+ABOUT_LEN = 160                   # characters of an entry's definition
 VOCAB_SCHEMA = {
     "type": "object",
     "properties": {"items": {"type": "array", "maxItems": 40, "items": {
         "type": "object",
-        "properties": {"term": {"type": "string", "maxLength": 60}, "type": {"type": "string", "maxLength": 24}},
-        "required": ["term", "type"]}}},
+        "properties": {"term": {"type": "string", "maxLength": 60}, "type": {"type": "string", "maxLength": 24},
+                       "about": {"type": "string", "maxLength": ABOUT_LEN}},
+        "required": ["term", "type", "about"]}}},
     "required": ["items"],
 }
 TAG_SCHEMA = {
@@ -45,13 +48,39 @@ TAG_BATCH_SCHEMA = {
         "required": ["page", "tags"]}}},
     "required": ["pages"],
 }
+WHY_LEN = 180                     # characters of the model's note on a page (doubled in 0.38: 90 cut notes short)
+QUOTE = {"type": "object",
+         "properties": {"start": {"type": "string", "maxLength": 60}, "end": {"type": "string", "maxLength": 60}},
+         "required": ["start", "end"]}
 SEARCH_SCHEMA = {
     "type": "object",
     "properties": {"hits": {"type": "array", "maxItems": 40, "items": {
         "type": "object",
-        "properties": {"page": {"type": "integer"}, "why": {"type": "string", "maxLength": 90}},
-        "required": ["page", "why"]}}},
+        "properties": {"page": {"type": "integer"}, "why": {"type": "string", "maxLength": WHY_LEN},
+                       "quotes": {"type": "array", "minItems": 1, "maxItems": 3, "items": QUOTE}},
+        "required": ["page", "why", "quotes"]}}},
     "required": ["hits"],
+}
+REQUOTE_SCHEMA = {
+    "type": "object",
+    "properties": {"quotes": {"type": "array", "minItems": 1, "maxItems": 3, "items": QUOTE}},
+    "required": ["quotes"],
+}
+SUMMARY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "kind": {"type": "string", "enum": ["answer", "find"]},
+        "answer": {"type": "string", "maxLength": 700},
+        "points": {"type": "array", "maxItems": 8, "items": {
+            "type": "object",
+            "properties": {"text": {"type": "string", "maxLength": 260},
+                           "refs": {"type": "array", "minItems": 1, "maxItems": 6, "items": {
+                               "type": "object",
+                               "properties": {"page": {"type": "integer"}, "quote": {"type": "integer"}},
+                               "required": ["page", "quote"]}}},
+            "required": ["text", "refs"]}},
+    },
+    "required": ["kind", "answer", "points"],
 }
 
 SYSTEM = "You index documents for an editor and answer with one JSON object that follows the schema. No commentary."
@@ -66,6 +95,7 @@ TYPES OF ENTRY (give each entry exactly one of these as its type): {types}
 Read the part of the transcription below and give the entries it calls for:
 - term: the name or keyword in a short standard form (a person's name as the text gives it most fully; a keyword of one to three words). Keep the document's own language and spelling.
 - type: one of the types above.
+- about: a definition of the entry in one short sentence, as an index or glossary would give it: who or what it is in THIS document (for a person their role or relation to the writer, for a place what happens there, for a subject what the text says of it), in the editor's language. Say only what the text supports.
 Give only entries the text really supports, and only what the editor asked for. Do not repeat an entry that is already on the list, also not under a slightly different spelling. An empty list is a good answer for a part that adds nothing."""
 
 TAG_INSTRUCTION = """Tag {what} of a transcribed manuscript with entries from the editor's list.
@@ -81,7 +111,28 @@ SEARCH_INSTRUCTION = """Find the pages of a transcribed manuscript that answer t
 
 THE SEARCH: {query}
 
-Several pages follow, each under a line '=== PAGE n ==='. Give the pages that match what the editor is looking for by meaning, not only by the same words: a page can match in other words, in period spelling or by clearly being about it. For each give its page number and, in a few words, why (in the editor's language). Give only real matches, best first. No match is a good answer."""
+Several pages follow, each under a line '=== PAGE n ==='. Give the pages that match what the editor is looking for by meaning, not only by the same words: a page can match in other words, in period spelling or by clearly being about it. For each give:
+- page: its page number
+- why: in a sentence or two, what the page says that answers the search (in the editor's language)
+- quotes: one to three sentences or phrases of the page that support it. Do not copy a quote out in full: give only its first few words as "start" and its last few words as "end", each copied EXACTLY from the page, letter for letter, in the page's own spelling. The words between are taken from the page.
+Give only real matches, best first. No match is a good answer."""
+
+REQUOTE_INSTRUCTION = """An editor searched a transcribed manuscript, and you said this page matches. The quotes you gave for it are not in the page's text, so they cannot be shown.
+
+THE SEARCH: {query}
+WHAT YOU SAID OF THE PAGE: {why}
+{bad}
+Give one to three quotes that really stand in the page below and support what you said. For each, "start" is its first few words and "end" its last few words, copied EXACTLY from the page, letter for letter, with the page's own spelling and line breaks ignored. Do not correct or modernise anything."""
+
+SUMMARY_INSTRUCTION = """An editor asked something of a transcribed manuscript. The pages that match were found one by one; each has a note on what it says and numbered quotes from its text. From these alone, write what the editor is given first.
+
+THE EDITOR'S REQUEST: {query}
+
+First decide what kind of request it is:
+- "answer": a question, or a request to explain, compare or sum something up. Then "answer" is a direct, concise reply to it (one to four sentences, in the editor's language), and "points" are the few things from the pages that the reply rests on.
+- "find": a request to find or list pages or passages (for example "where she mentions her sister", "letters about money"). No summary is wanted then: "answer" is one short sentence saying what was found, or empty, and "points" lifts out only what is really important, often nothing at all. The pages themselves are listed for the editor anyway.
+
+Each point is one short statement with "refs" to where it comes from: {{"page": n, "quote": k}} for quote k of page n, or {{"page": n, "quote": 0}} for the page's note as a whole. Use only pages and quote numbers given below. Say nothing that the notes and quotes do not support, and do not repeat a page's note as a point unless it matters to the reply."""
 
 
 TITLE_SCHEMA = {
@@ -162,6 +213,7 @@ def clean_items(raw, types, old=None):
         out.append({"id": xid if (xid and xid.isalnum()) else uuid.uuid4().hex[:8], "term": term,
                     "type": typ if typ in types else types[-1],
                     "by": "model" if (x.get("by") == "model" and (before is None or (before["term"], before["type"]) == (term, typ))) else "user",
+                    "about": " ".join(str(x.get("about") if x.get("about") is not None else (before or {}).get("about") or "").split())[:ABOUT_LEN],
                     "count": 0})
         if len(out) >= MAX_ITEMS:
             break
@@ -261,7 +313,7 @@ def vocab_step(client, part, prompt, types, so_far, total_pages, short_keys=Fals
         typ = " ".join(str(x.get("type") or "").split()).lower()
         if term and norm(term) not in have:
             have.add(norm(term))
-            out.append({"term": term, "type": typ if typ in types else types[-1]})
+            out.append({"term": term, "type": typ if typ in types else types[-1], "about": " ".join(str(x.get("about") or "").split())[:ABOUT_LEN]})
     return out, info
 
 
@@ -315,19 +367,190 @@ def tag_step(client, doc, group, items, short_keys=False, stop=None):
     return out, info_sum
 
 
+def _letters(text):
+    """Text for finding a quote in: letters and digits only, lower case, no accents -> (that text, for each of its
+    characters its place in the original)."""
+    out, at = [], []
+    for i, ch in enumerate(text):
+        for c in unicodedata.normalize("NFD", ch.casefold()):
+            if c.isalnum():
+                out.append(c)
+                at.append(i)
+    return "".join(out), at
+
+
+def find_quote(text, start, end="", most=420):
+    """The passage of the page that begins with the words of start and ends with the words of end, as it stands in the
+    page -> that passage, or None when it is not there. Spaces, line breaks, punctuation, capitals and accents do
+    not have to agree; the letters do. A model may also give the whole quote, or "first words ... last words", as
+    start alone."""
+    start, end = str(start or ""), str(end or "")
+    if not end.strip():
+        for dots in ("...", "…", "[…]"):
+            if dots in start:
+                start, end = start.split(dots, 1)[0], start.rsplit(dots, 1)[1]
+                break
+    flat, at = _letters(text)
+    a, _ = _letters(start)
+    b, _ = _letters(end)
+    if len(a) < 4:
+        return None
+    i = flat.find(a)
+    if i < 0:
+        return None
+    j = i + len(a)
+    if b and not a.endswith(b):
+        k = flat.find(b, max(i, j - len(b)))
+        if k < 0 or at[k + len(b) - 1] - at[i] > most:
+            return None                                # its end is not there, or far off: not one passage of the page
+        j = k + len(b)
+    first, last = at[i], at[j - 1] + 1
+    while last < len(text) and text[last] in ".,;:!?)»”’\"'":      # the closing punctuation belongs to it
+        last += 1
+    return " ".join(re.sub(r"(?<=\w)-[ \t]*\n[ \t]*(?=\w)", "", text[first:last]).split())     # a word split over two lines is one word
+
+
+def check_quotes(text, quotes):
+    """The model's quotes for a page -> (the passages found in the page, those that are not there as "start … end")."""
+    good, bad = [], []
+    for q in (quotes or [])[:3]:
+        if not isinstance(q, dict):
+            continue
+        got = find_quote(text, q.get("start"), q.get("end"))
+        if got and got not in good:
+            good.append(got)
+        elif not got:
+            bad.append(f"{str(q.get('start') or '').strip()} … {str(q.get('end') or '').strip()}".strip(" …"))
+    return good, bad
+
+
+REQUOTES = 2                      # times a page's quotes are asked for again when none of them is in the page
+
+
 def search_step(client, part, query, short_keys=False, stop=None):
-    """One part of the transcription -> ([{page, why}], call info)."""
-    instruction = SEARCH_INSTRUCTION.format(query=" ".join(str(query or "").split())[:400])
+    """One part of the transcription -> ([{page, why, quotes: [passages of the page], unverified?}], call info).
+    Every quote is looked up in the page. A page none of whose quotes is there is asked about again, on its own,
+    until the model gives one that is (REQUOTES times at most; then the page is kept, marked as without a quote)."""
+    query = " ".join(str(query or "").split())[:400]
+    instruction = SEARCH_INSTRUCTION.format(query=query)
     tail = "\n\n".join(f"=== PAGE {n} ===\n{t}" for n, t in part)
-    data, info = client.structured("search", SEARCH_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 900, stop)
-    inside = {n for n, _t in part}
+    data, info = client.structured("search", SEARCH_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 400 + 260 * min(len(part), 8), stop)
+    texts = dict(part)
     out, seen = [], set()
     for x in data.get("hits") or []:
         try:
             n = int(x.get("page"))
         except (TypeError, ValueError):
             continue
-        if n in inside and n not in seen:
-            seen.add(n)
-            out.append({"page": n, "why": " ".join(str(x.get("why") or "").split())[:90]})
+        if n not in texts or n in seen:
+            continue
+        seen.add(n)
+        hit = {"page": n, "why": " ".join(str(x.get("why") or "").split())[:WHY_LEN]}
+        good, bad = check_quotes(texts[n], x.get("quotes"))
+        tries = 0
+        while not good and tries < REQUOTES:
+            tries += 1
+            said = ("QUOTES YOU GAVE THAT ARE NOT IN THE PAGE: " + "; ".join(f"“{b}”" for b in bad[:3]) + "\n") if bad else ""
+            again, more = client.structured("requote", REQUOTE_SCHEMA, REQUOTE_INSTRUCTION.format(query=query, why=hit["why"], bad=said), None,
+                                            f"=== PAGE {n} ===\n{texts[n]}", SYSTEM, short_keys, 300, stop)
+            for k in ("out_tokens", "total_s", "write_s", "read_s"):
+                info[k] = (info.get(k) or 0) + (more.get(k) or 0)
+            good, bad = check_quotes(texts[n], again.get("quotes"))
+        hit["quotes"] = good
+        if not good:
+            hit["unverified"] = True
+        if tries:
+            hit["asked_again"] = tries
+        out.append(hit)
     return out, info
+
+
+def summary_listing(hits, room):
+    """The matching pages for the closing call, as much as fits: each page's note and its numbered quotes."""
+    out, used, left = [], 0, 0
+    for h in hits:
+        piece = f"PAGE {h['page']}: {h['why']}" + "".join(f"\n  quote {k + 1}: “{q}”" for k, q in enumerate(h.get("quotes") or []))
+        if out and used + len(piece) > room:
+            left += 1
+            continue
+        out.append(piece)
+        used += len(piece) + 2
+    return "\n\n".join(out) + (f"\n\n({left} more matching pages are not listed here for want of room.)" if left else "")
+
+
+def check_summary(data, hits):
+    """The model's closing answer -> (it, cleaned: only points whose references exist; what was wrong, as text for the
+    model, or "")."""
+    quotes = {h["page"]: len(h.get("quotes") or []) for h in hits}
+    wrong, points = [], []
+    for pt in (data.get("points") or [])[:8]:
+        text = " ".join(str((pt or {}).get("text") or "").split())[:260]
+        refs = []
+        for r in (pt or {}).get("refs") or []:
+            try:
+                n, k = int(r.get("page")), int(r.get("quote") or 0)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if n not in quotes:
+                wrong.append(f"page {n} is not one of the pages given")
+            elif not 0 <= k <= quotes[n]:
+                wrong.append(f"page {n} has no quote {k} (it has {quotes[n]})")
+            elif {"page": n, "quote": k} not in refs:
+                refs.append({"page": n, "quote": k})
+        if text and refs:
+            points.append({"text": text, "refs": refs})
+        elif text:
+            wrong.append(f"the point “{text[:60]}” has no reference that exists")
+    kind = data.get("kind") if data.get("kind") in ("answer", "find") else "answer"
+    answer = " ".join(str(data.get("answer") or "").split())[:700]
+    if kind == "answer" and not answer:
+        wrong.append("the request is a question, but \"answer\" is empty")
+    return {"kind": kind, "answer": answer, "points": points}, "; ".join(dict.fromkeys(wrong))
+
+
+def summary_step(client, query, hits, n_ctx, short_keys=False, stop=None):
+    """The closing call of a search: the request, every matching page's note and quotes -> ({kind, answer, points},
+    call info). References to pages or quotes that do not exist are sent back to be corrected, once; what is still
+    wrong after that is left out."""
+    query = " ".join(str(query or "").split())[:400]
+    instruction = SUMMARY_INSTRUCTION.format(query=query)
+    tail = "THE MATCHING PAGES:\n\n" + summary_listing(hits, max(1500, _room(n_ctx, len(instruction) + 600, 900)))
+    data, info = client.structured("summary", SUMMARY_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 900, stop)
+    got, wrong = check_summary(data, hits)
+    if wrong:
+        again, more = client.structured("summary", SUMMARY_SCHEMA, instruction, None,
+                                        tail + "\n\nYOUR FIRST ANSWER HAD THESE FAULTS, WHICH MUST BE PUT RIGHT: " + wrong[:600], SYSTEM, short_keys, 900, stop)
+        for k in ("out_tokens", "total_s", "write_s", "read_s"):
+            info[k] = (info.get(k) or 0) + (more.get(k) or 0)
+        better, still = check_summary(again, hits)
+        if len(still) <= len(wrong):
+            got = better
+        got["corrected"] = True
+    return got, info
+
+
+# ---- the types of entry (the categories everything on the list falls under)
+TYPES_SCHEMA = {
+    "type": "object",
+    "properties": {"types": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 24}}},
+    "required": ["types"],
+}
+TYPES_INSTRUCTION = """An editor is building an index of keywords and entities for a transcribed manuscript. Before any entry is listed, decide the TYPES OF ENTRY the index will have: the few broad categories every entry falls under (for example: person, place, institution, work, date, subject).
+
+THE EDITOR'S NOTES ON WHAT THE INDEX IS FOR:
+{prompt}
+
+{have}Read the part of the transcription below and give the types this document calls for: four to eight of them as a rule, each a single common noun or a very short phrase, in lower case, in the editor's language, none overlapping another. They are categories, not entries: "person", never a person's name."""
+
+
+def types_step(client, part, prompt, so_far, keep, short_keys=False, stop=None):
+    """One part of the text -> (types to add to so_far, call info)."""
+    have = ""
+    if so_far:
+        have = ("TYPES ALREADY CHOSEN (keep them; give only types that are missing, or none):\n" if keep else
+                "TYPES FOUND SO FAR IN EARLIER PARTS (give only what is still missing, or none):\n") + ", ".join(so_far) + "\n\n"
+    instruction = TYPES_INSTRUCTION.format(prompt=(prompt or "(none given: a general index)")[:1200], have=have)
+    tail = "THE TEXT:\n" + "\n".join(f"=== PAGE {n} ===\n{t}" for n, t in part)
+    data, info = client.structured("types", TYPES_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 200, stop)
+    got = [t for t in clean_types(data.get("types")) if t not in so_far] if data.get("types") else []
+    return got, info

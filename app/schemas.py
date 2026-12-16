@@ -195,7 +195,7 @@ def doc_context(options):
 
 
 def guess_line(options):
-    return GUESS_NEVER if (options or {}).get("never_guess", True) else GUESS_BEST
+    return GUESS_NEVER            # always: an unreadable word is marked [unclear], never guessed (the choice was taken out in 0.38)
 
 
 def draft_listing(lines):

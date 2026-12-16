@@ -194,6 +194,54 @@ def document_blocks(doc, layout="reflow", plain=False, note_mark="[{}]", figs="o
     return out
 
 
+def page_ranges(ns):
+    """[3, 5, 6, 7, 12] -> "3, 5–7, 12" """
+    out, ns = [], sorted(set(ns))
+    i = 0
+    while i < len(ns):
+        j = i
+        while j + 1 < len(ns) and ns[j + 1] == ns[j] + 1:
+            j += 1
+        out.append(str(ns[i]) if j == i else (f"{ns[i]}–{ns[j]}" if j > i + 1 else f"{ns[i]}, {ns[j]}"))
+        i = j + 1
+    return ", ".join(out)
+
+
+def index_entries(doc):
+    """The index of a document from its list of keywords and entities -> [(type, [{term, about, pages: "3, 5–7"}])],
+    the types in the list's order, the entries of each in alphabetical order. An entry's pages are the pages tagged
+    with it; for an entry no page is tagged with, the pages where it stands in the text as written. Entries found on
+    no page are left out; so is a type with none left."""
+    from . import tags
+    v = doc.get("vocab") or {}
+    items = v.get("items") or []
+    if not items:
+        return []
+    texts = {p["n"]: tags.norm(tags.page_text(p)) for p in doc.get("pages") or []}
+    out = []
+    for typ in list(v.get("types") or []) + sorted({x["type"] for x in items} - set(v.get("types") or [])):
+        rows = []
+        for x in sorted((x for x in items if x["type"] == typ), key=lambda x: tags.norm(x["term"])):
+            pages = [p["n"] for p in doc.get("pages") or [] if x["id"] in (p.get("tags") or [])]
+            if not pages:
+                key = tags.norm(x["term"])
+                pages = [n for n, t in texts.items() if key and key in t]
+            if pages:
+                rows.append({"term": x["term"], "about": x.get("about") or "", "pages": page_ranges(pages)})
+        if rows:
+            out.append((typ, rows))
+    return out
+
+
+def type_title(typ):
+    """A type of entry as a heading of the index: "person" -> "Persons" (as given, with a capital, when already plural)."""
+    t = str(typ or "").strip()
+    if not t:
+        return "Other"
+    t = t[0].upper() + t[1:]
+    return t if t.endswith("s") or " " in t or t.lower() in ("other",) else t + "s"
+
+
 def fig_label(b):
     return f"Figure {b['num']}"
 
@@ -219,7 +267,7 @@ def _flat(parts, mark=None):
 
 
 # -- Markdown and plain text
-def to_markdown(doc, layout="reflow", mark=True, plain=False, figs="off"):
+def to_markdown(doc, layout="reflow", mark=True, plain=False, figs="off", index=False):
     esc = lambda t: re.sub(r"^(\s*)([#>+*-]|\d+[.)])(\s)", r"\1\\\2\3", t)       # a line that would turn into a list or heading
     m = (lambda t: f"<mark>{t}</mark>") if mark else None
     structured = bool((doc.get("outline") or {}).get("sections"))
@@ -264,10 +312,17 @@ def to_markdown(doc, layout="reflow", mark=True, plain=False, figs="off"):
         out += ["## Figures", ""]
         for it in appendix(doc):
             out += [f"**Figure {it['num']}** (page {it['page']}). {it['fig'].get('caption') or ''}".rstrip(), ""]
+    if index and index_entries(doc):
+        out += ["## Index", "", "*The numbers are pages of this document.*", ""]
+        for typ, rows in index_entries(doc):
+            out += [f"### {type_title(typ)}", ""]
+            for r in rows:
+                out.append(f"- **{r['term']}**, {r['pages']}" + (f"  \n  *{r['about']}*" if r["about"] else ""))
+            out.append("")
     return "\n".join(out).rstrip() + "\n"
 
 
-def to_text(doc, layout="reflow", mark=True, plain=False, figs="off"):
+def to_text(doc, layout="reflow", mark=True, plain=False, figs="off", index=False):
     m = (lambda t: f"[?] {t}") if mark else None
     out = [doc.get("name") or "Untitled", ""]
     for pg in document_blocks(doc, layout, plain, "[{}]", figs):
@@ -301,11 +356,21 @@ def to_text(doc, layout="reflow", mark=True, plain=False, figs="off"):
         out += ["FIGURES", ""]
         for it in appendix(doc):
             out += [f"Figure {it['num']} (page {it['page']}). {it['fig'].get('caption') or ''}".rstrip(), ""]
+    if index and index_entries(doc):
+        out += ["", "INDEX", "(the numbers are pages of this document)", ""]
+        for typ, rows in index_entries(doc):
+            out += [type_title(typ).upper(), ""]
+            for r in rows:
+                lead = max(2, 66 - len(r["term"]) - len(r["pages"]))
+                out.append(f"{r['term']} {'.' * lead} {r['pages']}")
+                if r["about"]:
+                    out.append(f"    {r['about']}")
+            out.append("")
     return "\n".join(out).rstrip() + "\n"
 
 
 # -- Word
-def to_docx(doc, store, layout="reflow", mark=True, images=False, plain=False, figs="off"):
+def to_docx(doc, store, layout="reflow", mark=True, images=False, plain=False, figs="off", index=False):
     import docx
     from docx.enum.text import WD_BREAK, WD_COLOR_INDEX
     from docx.shared import Inches, Pt
@@ -391,6 +456,47 @@ def to_docx(doc, store, layout="reflow", mark=True, images=False, plain=False, f
         d.add_heading("Figures", level=2)
         for it in appendix(doc):
             picture(it["page"], it["fig"], it["num"], (it["fig"].get("caption") or "") + f" (page {it['page']})")
+    if index and index_entries(doc):
+        # The index, set as in a printed book: under each type its entries in alphabetical order, the pages at the
+        # right margin after a row of dots, the definition beneath in small italics.
+        from docx.enum.text import WD_TAB_ALIGNMENT, WD_TAB_LEADER
+        from docx.shared import RGBColor
+        d.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+        d.add_heading("Index", level=2)
+        note = d.add_paragraph()
+        r = note.add_run("The numbers are pages of this document.")
+        r.italic = True
+        r.font.size = Pt(9)
+        sec = d.sections[-1]
+        right = sec.page_width - sec.left_margin - sec.right_margin
+        for typ, rows in index_entries(doc):
+            head = d.add_paragraph()
+            head.paragraph_format.space_before = Pt(14)
+            head.paragraph_format.space_after = Pt(4)
+            head.paragraph_format.keep_with_next = True
+            hr = head.add_run(type_title(typ).upper())
+            hr.bold = True
+            hr.font.size = Pt(9)
+            hr.font.color.rgb = RGBColor(0x55, 0x55, 0x60)
+            for row in rows:
+                par = d.add_paragraph()
+                par.paragraph_format.space_after = Pt(0 if row["about"] else 4)
+                par.paragraph_format.keep_with_next = bool(row["about"])
+                par.paragraph_format.tab_stops.add_tab_stop(right, WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
+                t = par.add_run(row["term"])
+                t.bold = True
+                t.font.size = Pt(10.5)
+                pg = par.add_run("\t" + row["pages"])
+                pg.font.size = Pt(10)
+                if row["about"]:
+                    about = d.add_paragraph()
+                    about.paragraph_format.left_indent = Pt(14)
+                    about.paragraph_format.right_indent = Pt(60)
+                    about.paragraph_format.space_after = Pt(5)
+                    ar = about.add_run(row["about"])
+                    ar.italic = True
+                    ar.font.size = Pt(9)
+                    ar.font.color.rgb = RGBColor(0x44, 0x44, 0x4F)
     buf = io.BytesIO()
     d.save(buf)
     return buf.getvalue()
@@ -464,14 +570,14 @@ def to_pdf(doc, store, plain=False):
     return bytes(pdf.output())
 
 
-def export(doc, store, fmt, layout="reflow", mark=True, images=False, plain=False, who="", source=False, figs="inline"):
+def export(doc, store, fmt, layout="reflow", mark=True, images=False, plain=False, who="", source=False, figs="inline", index=True):
     """-> (bytes, file name, mime type). With source, the export is put inside a Traslado file, which also
     holds the scans, the transcription and its history."""
     fmt = fmt if fmt in MIME else "md"
     base = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", doc.get("name") or "Untitled").strip()[:80] or "Untitled"
     if source and fmt != "traslado":
         from . import package
-        data, name, _mime = export(doc, store, fmt, layout, mark, images, plain, who, figs=figs)
+        data, name, _mime = export(doc, store, fmt, layout, mark, images, plain, who, figs=figs, index=index)
         return package.pack(doc, store, who, extra=(name, data)), base + package.EXT, MIME["traslado"]
     if fmt == "traslado":
         from . import package
@@ -484,11 +590,11 @@ def export(doc, store, fmt, layout="reflow", mark=True, images=False, plain=Fals
         from . import figexport
         return figexport.to_grid(doc, store), f"{base} - figures.jpg", MIME[fmt]
     if fmt == "md":
-        data = to_markdown(doc, layout, mark, plain, figs).encode("utf-8")
+        data = to_markdown(doc, layout, mark, plain, figs, index).encode("utf-8")
     elif fmt == "txt":
-        data = to_text(doc, layout, mark, plain, figs).encode("utf-8")
+        data = to_text(doc, layout, mark, plain, figs, index).encode("utf-8")
     elif fmt == "docx":
-        data = to_docx(doc, store, layout, mark, images, plain, figs)
+        data = to_docx(doc, store, layout, mark, images, plain, figs, index)
     else:
         data = to_pdf(doc, store, plain)
     return data, f"{base}.{fmt}", MIME[fmt]

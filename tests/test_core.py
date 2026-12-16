@@ -849,10 +849,37 @@ def test_keywords_and_tags():
         assert all(gone not in p["tags"] for p in r["doc"]["pages"])
 
         # search by meaning
+        # a quote is "first words … last words", looked up in the page; what is not there is not a quote
+        page_txt = "Doy àla España en estas Cartas lo mismo que me diò ella\nquando arrivé à esta Corte. Ella me las diò en lenguas es-\ntrangeras, y yo selas buelvo enla propia."
+        assert tags.find_quote(page_txt, "Ella me las dio", "buelvo en la propia") == "Ella me las diò en lenguas estrangeras, y yo selas buelvo enla propia."
+        assert tags.find_quote(page_txt, "Doy a la Espana ... esta Corte") == "Doy àla España en estas Cartas lo mismo que me diò ella quando arrivé à esta Corte."
+        assert tags.find_quote(page_txt, "Ella me las dio", "que no existe") is None and tags.find_quote(page_txt, "nothing like this", "x") is None
+        got, wrong = tags.check_summary({"kind": "answer", "answer": "Yes.", "points": [{"text": "a", "refs": [{"page": 1, "quote": 1}, {"page": 9, "quote": 0}]}, {"text": "b", "refs": [{"page": 1, "quote": 4}]}]},
+                                        [{"page": 1, "why": "w", "quotes": ["q"]}])
+        assert got["points"] == [{"text": "a", "refs": [{"page": 1, "quote": 1}]}] and "page 9 is not" in wrong and "no quote 4" in wrong
+        # the search: each page's quotes are checked (and asked for again when invented), then one call writes the answer
+        st.bad_quotes, st.bad_refs = 1, True
         cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "search", "query": "when is it too cold to plant?"})
         wait_for(lambda: job("search").get("state") == "done", "the search")
         res = job("search")["result"]
         assert [h["page"] for h in res["hits"]] == [1, 3] and res["hits"][0]["why"] == "mentions the frost" and "too cold to plant" in st.search_calls[0]
+        assert all(h["quotes"] and not h.get("unverified") for h in res["hits"]) and res["hits"][0].get("asked_again") and st.requotes >= 2, res["hits"]
+        assert all(q in " ".join(l["text"] for l in get()["doc"]["pages"][h["page"] - 1]["lines"]) for h in res["hits"] for q in h["quotes"]), "every quote stands in its page"
+        sm = res["summary"]
+        assert sm["kind"] == "answer" and sm["answer"] and sm["corrected"] and sm["points"][0]["refs"] == [{"page": 1, "quote": 1}] and len(st.summary_calls) == 2, sm
+        assert "quote 1: “" in st.summary_calls[0] and "page 999 is not one of the pages given" in st.summary_calls[1]
+        assert get()["doc"]["searches"][0]["summary"]["answer"] == sm["answer"]
+        # the types of entry, chosen by the model; entries of a type that goes wait under "other"
+        cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "types", "prompt": "the garden", "keep": True})
+        wait_for(lambda: job("types").get("state") == "done", "the types")
+        assert "plant" in get()["doc"]["vocab"]["types"] and "person" in get()["doc"]["vocab"]["types"] and job("types")["result"]["added"] == ["plant"]
+        # every entry has a definition, kept when the list is edited, and the export ends with an index
+        its = get()["doc"]["vocab"]["items"]
+        if its:
+            assert all("about" in x for x in its)
+            md = cl.post(f"/api/docs/{doc_id}/export", headers=H, json={"format": "md"}).get_data(as_text=True)
+            assert "## Index" in md and f"**{sorted(its, key=lambda x: x['term'].lower())[0]['term']}**" in md
+            assert "## Index" not in cl.post(f"/api/docs/{doc_id}/export", headers=H, json={"format": "md", "index": False}).get_data(as_text=True)
         cl.delete(f"/api/docs/{doc_id}/jobs/search", headers=H)
         assert "search" not in get()["doc"]["jobs"]
         # a title from the text: applied as the document's name, and in the history as the model's
@@ -1522,7 +1549,7 @@ def test_context_fit():
         get = lambda: cl.get(f"/api/docs/{doc_id}", headers=H).get_json()
         wait_for(lambda: get()["summary"]["ready"] == 12 and get()["doc"]["outline"].get("state") in ("ready", "error"), "twelve pages to be transcribed", 120)
         chars = sum(len(l["text"]) for p in get()["doc"]["pages"] for l in p["lines"])
-        st.ctx_limit, st.real_cpt = int(chars / 1.2 * 0.75) + 1200, 1.2      # the whole text at once cannot fit
+        st.ctx_limit, st.real_cpt = int(chars / 1.2 * 0.3) + 1200, 1.2      # the whole text at once cannot fit
         app.engine.client = None
         assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
         cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "search", "query": "when is it too cold to plant?"})
