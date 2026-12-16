@@ -341,6 +341,90 @@ refused it ("request (16448 tokens) exceeds the available context size (16384 to
 - **Memory is shown as the system shows it**: 8 GB, not 8.6 (1024 x 1024 x 1024 bytes to the GB), in every place.
 - Settings names the card used, and any built-in graphics it is not using.
 
+## Screenshots (0.37.1)
+
+`python tools/screenshots.py F11909.pdf Comedia.pdf` makes the four pictures in `docs/images` again from the
+running app, for when a screen has changed. The two documents are not in the repository (`*.pdf` is ignored) and
+are given as paths. No model runs: the stand-in server of the checks answers with transcriptions written out in
+the script, prepared by hand for the pictures, with one wrong first reading on page 5 so the review screen has a
+suggestion to show. Blank pages are added to the second document so the library shows a long one not yet started.
+
+## Figures (0.37.0)
+
+**Finding them.** After a page is transcribed, the pictures on it (engravings, woodcuts, maps, drawings,
+photographs) are found on its picture without a model (`app/figures.py`), so it is the same every time and free:
+the paper is found, and around it what is not the page (the table, a dark gutter); what is not paper is ink; the
+lines of writing the text detector finds are taken out (a detector box that is mostly ink, laid over hatching, is
+kept); the ink left is gathered on a coarse grid and closed up so the strokes of an engraving join; an area is a
+picture when it is big enough, filled, and not a thin rule or a frame round a title. An area that is mostly the
+colour of skin (a finger holding the book) is not a picture. On two pages photographed together the search never
+crosses the gap between the columns, so a picture on one page is not joined to the other across the dark fold.
+A page that is mostly not paper (a cover, a coloured plate) is one picture.
+
+Tried on photographs of a printed paperback (24 pictures): its cover, a fold-out map, and on one spread a map on
+the left page and a chapter-head drawing on the right, as two figures. No fingers, and nothing on the pages of
+plain text. Not found: a framed title (a thin frame round lettering, taken as a frame). On a manuscript
+photographed on a black backdrop, the backdrop showing at the corners was first taken for pictures: a nearly
+black area at the picture's edge is now left out.
+
+**Captions.** A caption printed with the picture is used as it is: the lines just under it when they are a short
+block (at most three lines, then a gap or the end of the page), or a line just under or over it that begins
+with a word such as Fig., Figura, Lám., Lámina, Estampa, Grabado, Mapa, Plate, Retrato. Those lines are marked as
+the caption (in italics in the page text). Otherwise the model writes a caption from the picture, cut out, and
+the text of its page and the pages before it, as much as fits in the context (newest first). Captions the person
+writes stand; the model's are kept when the page is transcribed again.
+
+**On the scan** each figure has a light blue frame, with its caption on hover. Click it to edit the caption, ask
+the model for another, or say it is not a picture (then it is not found again on that page). A box dragged on the
+scan can be marked as a figure ("It is a figure"). **In the page text** a figure is a small "Figure n" reference
+where it stands (after the last line above it); click it to go to the frame.
+
+**Pages transcribed before 0.37** have no figures yet: Whole document › Figures › "Find the figures" looks for
+them on every transcribed page and writes the missing captions (a job in the queue).
+
+**Export.** Word, Markdown and plain text have a *Pictures* choice: *In place* (Word: the picture with
+"Figure n." and its caption; Markdown and text, which cannot hold pictures: a reference with the caption),
+*In an appendix* (a reference where each stood, the pictures with their captions at the end), or *Leave out*
+(the printed captions then stay in the text). Two more formats export the pictures themselves:
+
+- *Pictures, one file each*: a zip of JPEGs, `figure-003-p12-caption.jpg`, with `figures.json` and
+  `figures.csv` listing them all.
+- *Pictures on one sheet*: one JPEG with every picture, its number, page and caption.
+
+Each file carries its caption and source in its metadata: XMP (dc:title "Figure n", dc:description the
+caption, dc:source "document, page n", xmp:CreatorTool, and in Traslado's namespace the page, the area on the
+page in per mille, where the caption came from and who found the picture) and EXIF (ImageDescription and
+DocumentName in UTF-8, Software, a UserComment with the same provenance, and the Windows title and comment
+fields). The sheet's metadata lists every picture on it.
+
+## Transcribing all text (0.37.0)
+
+The instructions no longer say the page is handwriting. They ask for all the text on the page, handwritten or
+printed: title pages, headings, printed text, indexes and tables of contents, page numbers and running heads,
+captions, stamps and notes ("a printed page is transcribed just like a handwritten one"). Before, the model was
+told to leave out printed matter and to give nothing when there was no handwriting, so it refused title pages
+and indexes. The check, the structure pass and the period rules say "document, manuscript or printed" too.
+
+## A turned page and its masks (0.37.0)
+
+Turning a page (by hand, before it is first transcribed, or after the model's look over the document) now drops
+the masks found automatically, such as a book's fold: they were found on the picture the wrong way round, and
+turned with it they cover the wrong part (a fold mask turned a quarter becomes a band across the page). The fold
+is looked for again before the page is next transcribed. Masks the person drew are turned with the page.
+A page already transcribed is transcribed again after a turn, since its text came from the picture the wrong
+way up, unless the person has already accepted, kept or edited lines on it (then the text stays, and the toast
+offers to transcribe again).
+
+## Marginal notes (0.37.0)
+
+- **Their numbers can be moved.** In the page text, drag a note's number to where the note belongs, anywhere in
+  a line. Exports put the number there. Undo puts it back.
+- **Part of a line can be a note.** Select words inside one line and choose "Make the selected words a note":
+  they become a note of their own, its number standing where they were; the words before and after stay in the
+  line (one line, or two). Punctuation left over stays with its line.
+- **Several notes back into the text at once.** Select across note lines (in the notes under the text): the
+  button is "Move these n lines into the text".
+
 ## Asking for a page again on a slow computer (0.36.1)
 
 A page's fold and columns are found once for each picture of it and kept (until the page is turned or its masks
@@ -385,7 +469,7 @@ pieces agree well (a t value of 2.5 over at least 12 pieces). Handwriting gives 
 right way: on photographed handwritten pages the vote was 0.07 but the pieces agreed with t 2.6 to 7.8. Only a
 page whose pieces barely agree (t under 1.5) is settled by the pages around it, or by the model's look over the
 document. Before, a weak vote was always settled by the pages around, so one page upside down among upright ones
-was turned back the wrong way. Tested: every WoK page and two handwritten photographs, in all four turns (104
+was turned back the wrong way. Tested: every page of a photographed paperback and two handwritten photographs, in all four turns (104
 cases): all right but a cover photograph turned a quarter, which has no writing to go by.
 
 A turned page's picture is fetched again on every screen (a counter on the page goes up with every turn, and

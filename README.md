@@ -1,6 +1,6 @@
 # Traslado
 
-Traslado turns handwritten pages into text you can edit, search and export. It runs on your own computer, on a
+Traslado turns handwritten and printed pages into text you can edit, search and export. It runs on your own computer, on a
 Mac or a Windows PC, with a language model that also runs on your computer: your documents are not sent anywhere.
 
 Drop in scans, phone photos or PDFs. The model transcribes each page, then checks its own transcription against
@@ -8,13 +8,15 @@ the image and marks the lines it is unsure of. You review those lines with the o
 export to Word, searchable PDF, Markdown or plain text.
 
 It was made for 17th and 18th century Spanish manuscripts, and has a setting for that hand (period spelling
-kept, abbreviations expanded in brackets). It reads other handwriting too. The name: in Golden Age Spanish a
+kept, abbreviations expanded in brackets). It reads other handwriting and printed books too, and finds the pictures on the pages with their captions. The name: in Golden Age Spanish a
 *traslado* is a copy taken from an original.
 
 ![Reviewing a page: the scan on the left, the transcription on the right, and the model's suggestion for one line](docs/images/review.png)
 
 > **Early version.** Traslado is new and has had little use on real manuscripts. Expect rough edges, and check
-> its transcriptions against the page. The screenshots here use a made-up test page, not a real manuscript.
+> its transcriptions against the page. The screenshots here show a real manuscript (the translator's prologue to a
+> 1792 Spanish translation of Graffigny's *Cartas de una Peruana*), but the transcription in them was prepared by
+> hand for the pictures: it is not a model's output.
 
 ## What you need
 
@@ -71,7 +73,7 @@ and uses the largest. If that one is too big for the computer, the library says 
 document. Nothing is sent to the model yet: open the document and press **Transcribe all pages**, or **Only page
 1** to try one page first.
 
-![The library with one document](docs/images/library.png)
+![The library with two documents](docs/images/library.png)
 
 **2. Review.** Open the document. Pages with lines to review are marked. Press **Next flag** to go to the next
 line the model doubts: you see what it transcribed and what it suggests, and choose **Accept suggestion**,

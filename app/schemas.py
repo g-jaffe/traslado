@@ -1,9 +1,9 @@
 """The two structured answers the app asks for, and the prompts that go with them.
 
-Pass 1 (read): every handwritten line of a page, in order, with where it sits and what kind of line it is.
+Pass 1 (read): every line of text on a page (handwritten or printed), in order, with where it sits and what kind of line it is.
 Pass 2 (check): the model sees the image and its own draft together and returns only the lines it would change.
 
-The schemas are kept small on purpose: every key is written once per line of handwriting, so a long key name or
+The schemas are kept small on purpose: every key is written once per line of text, so a long key name or
 an extra field costs tokens on every line. Limits (maxLength, maxItems) bound the worst-case answer; within the
 Squeezer's bounds they become hard limits in the grammar.
 """
@@ -70,34 +70,34 @@ FIX_REASONS = {
 }
 
 DOC_KINDS = {
-    "letters": "a handwritten letter (it may have a date, a greeting, a body and a sign-off)",
-    "notebook": "a page from a handwritten notebook or journal",
-    "form": "a form with handwritten entries (give each entry on its own line, as 'label: entry' where a label is printed)",
-    "lists": "handwritten lists or tables (give each row or entry on its own line)",
-    "other": "a handwritten page",
+    "letters": "a letter (it may have a date, a greeting, a body and a sign-off)",
+    "notebook": "a page from a notebook or journal",
+    "form": "a form with entries filled in (give each entry on its own line, as 'label: entry' where a label is printed)",
+    "lists": "lists or tables (give each row or entry on its own line)",
+    "other": "a page of a document, handwritten or printed",
 }
 
-SYSTEM = "You read handwriting and answer with one JSON object that follows the schema. No commentary."
+SYSTEM = "You transcribe documents, handwritten and printed, and answer with one JSON object that follows the schema. No commentary."
 
 READ_INSTRUCTION = """Transcribe this page exactly as it is written.
 
-Go from the top of the page to the bottom and give every line of handwriting as one entry, in reading order:
+Go from the top of the page to the bottom and give every line of text as one entry, in reading order. Transcribe ALL the text on the page, handwritten or printed: title pages, headings, printed text, indexes and tables of contents, page numbers and running heads, captions, stamps and notes. A printed page is transcribed just like a handwritten one.
 - top, bottom: where the line sits on the page, on a scale from 0 (top edge) to 1000 (bottom edge)
 - role: "heading" for a title or a date standing on its own, "para" for the first line of a new paragraph, "item" for an entry in a list, "margin" for a note written in the margin beside the text (give it where it stands, as its own entry, not inside the line it is next to), "text" for a line that continues the paragraph above it
 - text: the words of that one line, exactly as written
 
 Keep the writer's own spelling, punctuation, capitals and abbreviations. Do not correct, complete, translate or tidy anything, and do not join or split lines.
 {guess}
-Leave out printed letterhead, ruled lines and marks that are not writing. If there is no handwriting, give an empty list.
+Leave out ruled lines, decorations, pictures and marks that are not letters or numbers (a picture's caption is text: give it). If there is no text at all, give an empty list.
 
 Transcribe one page only. If the picture is of an open book or bound volume and part of the facing page shows beyond the fold, leave that other page's words out, and set "book" to true. Set "book" to true as well whenever the picture is a photograph or scan of an open book with its fold or binding visible; false for a loose sheet."""
 
 GUESS_NEVER = "If a word cannot be read, write [unclear] in its place. Never guess a word."
 GUESS_BEST = "If a word is hard to read, give your best reading of it."
 
-CHECK_INSTRUCTION = """Check a transcription of this handwritten page against the page image.
+CHECK_INSTRUCTION = """Check a transcription of this page against the page image. The text may be handwritten, printed or both: all of it is transcribed.
 
-The draft is at the end, one numbered line for each line of handwriting. Compare every line with the image. Look hardest at names, numbers, dates and short words, which are the easiest to misread.
+The draft is at the end, one numbered line for each line of text. Compare every line with the image. Look hardest at names, numbers, dates and short words, which are the easiest to misread.
 
 Give ONLY the lines that are wrong:
 - line: the number of the draft line
@@ -108,7 +108,7 @@ Leave out every line that is already right. If the whole draft is right, give an
 {guess}"""
 
 
-PERIOD_RULES = """This is an early modern Spanish manuscript (17th or 18th century). Transcribe it the way a palaeographer would:
+PERIOD_RULES = """This is an early modern Spanish document, manuscript or printed (17th or 18th century). Transcribe it the way a palaeographer would:
 - Keep the period spelling exactly as written: u and v, i, j and y, b and v, c, \u00e7 and z, x where modern Spanish has j, ss, ph, th, double letters, an h that is missing or added, missing or unusual accents. Words run together or split apart stay as they are. Never modernise or regularise.
 - Write the long s as an ordinary s, and keep \u00e7 and \u00f1.
 - The letter r is often written in a shape that looks like an x: two crossed strokes, most of all inside a word and at its end. Read that shape as r wherever r makes the Spanish word: what looks like "pox" is por, "hechax" is hechar, "mixa" is mira, "caxtas" is cartas, "histoxica" is historica. A true x is uncommon: expect it only where the period spelling has one (dixo, baxo, exemplo, execucion, Mexico).
@@ -188,7 +188,7 @@ def doc_context(options):
         out.append(f"It is written in {lang[:60]}.")
     hints = " ".join((options.get("hints") or "").split())
     if hints:
-        out.append("Names and words that may appear (use them only where the handwriting matches): " + hints[:600])
+        out.append("Names and words that may appear (use them only where the writing matches): " + hints[:600])
     return "\n".join(out)
 
 
@@ -229,3 +229,15 @@ SURVEY_INSTRUCTION = """Look at this picture of a document page and describe its
 - margin_notes: true if there are notes written or printed in the margins.
 - footnotes: true if there are footnotes at the foot of the page.
 - picture: true if the picture is mostly an illustration, map, photograph or cover rather than a page of text."""
+
+
+CAPTION_SCHEMA = {
+    "type": "object",
+    "properties": {"caption": {"type": "string", "maxLength": 300}},
+    "required": ["caption"],
+}
+
+CAPTION_INSTRUCTION = """The image is a picture cut out of a page of a document: an engraving, a woodcut, a map, a drawing, a photograph or an ornament.
+Write a caption for it, of one or two short sentences, the way an editor would under a figure in an edition of the document.
+Say what it shows. Where the text of the document (given below, when there is any) names what the picture is or what it illustrates, use those names. Do not invent names, dates or places that are neither in the picture nor in the text.
+Write the caption in the language of the document's text (in English if there is no text)."""

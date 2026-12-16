@@ -1037,6 +1037,24 @@ async function viewReview(id, pageArg, tabArg) {
     const en = from.pop();
     if (!en) { toast(`Nothing to ${word}.`); return; }
     const setLines = part => api("POST", `/api/docs/${id}/pages/${part.page}/lines`, { rid: part.rid, changes: part.ch.map(c => { const v = dir < 0 ? c.a : c.b; return { id: c.id, action: "set", text: v.text, status: v.status, role: v.role, indent: v.indent }; }) });
+    if (en.carve) {                                          // words made a note: put back in their line, or made a note again
+      try {
+        if (dir < 0) { take(await api("POST", `/api/docs/${id}/pages/${en.page}/lines/remove`, { ids: en.carve.made }));
+          take(await api("POST", `/api/docs/${id}/pages/${en.page}/lines`, { changes: [Object.assign({ action: "set" }, en.carve.was)] })); }
+        else { const r = await api("POST", `/api/docs/${id}/pages/${en.page}/lines/${en.carve.was.id}/carve`, { start: en.carve.start, end: en.carve.end }); take(r); en.carve.made = r.made; }
+      } catch (e) { toast(e.message); draw(); return; }
+      to.push(en); toast(dir < 0 ? "The words are back in their line." : "Made a note again."); editing = null; lineHist = null;
+      if (en.page !== n) { goPage(en.page); return; }
+      sel = en.carve.was.id; draw(); return;
+    }
+    if (en.anchor) {                                         // a note's number moved: back where it was, or moved again
+      const a = dir < 0 ? en.anchor.was : en.anchor.now;
+      try { take(await api("POST", `/api/docs/${id}/pages/${en.page}/lines/${en.anchor.note}`, { action: "anchor", line: a ? a.line : null, at: a ? a.at : null })); }
+      catch (e) { toast(e.message); draw(); return; }
+      to.push(en); toast(dir < 0 ? "The note's number is back where it was." : "The note's number moved again.");
+      if (en.page !== n) { goPage(en.page); return; }
+      draw(); return;
+    }
     if (en.split) {                                          // a line break typed inside a line: joined again, or broken again
       try {
         if (dir < 0) { take(await api("POST", `/api/docs/${id}/pages/${en.page}/lines/remove`, { ids: [en.split.made] }));
@@ -1259,6 +1277,51 @@ async function viewReview(id, pageArg, tabArg) {
     const a = editPts[i], b = editPts[(i + 1) % editPts.length]; editPts.splice(i + 1, 0, [Math.round((a[0] + b[0]) / 2), Math.round((a[1] + b[1]) / 2)]); nodeDrag = { i: i + 1, moved: true }; draw(); };
   function removeNode(i) { if (!editPts || editPts.length <= 3) { toast("A mask keeps at least three corners. Remove the whole mask with its ×."); return; } editPts.splice(i, 1); saveEdit(); }
   const regSeen = {};
+  // ---- figures: pictures found on the pages, each with its caption
+  function figNums() {
+    /* {figure id: its number in the document}, in page order */
+    const out = {}; let k = 0;
+    doc.pages.forEach(q => (q.figures || []).slice().sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0).forEach(f => { out[f.id] = ++k; }));
+    return out;
+  }
+  let figSel = null, figDraft = null;
+  async function figAct(body, pn) {
+    try { take(await api("POST", `/api/docs/${id}/pages/${pn || n}/figures`, body)); } catch (e) { toast(e.message); return false; }
+    draw(); return true;
+  }
+  const CAPFROM = { page: "Printed with it on the page", model: "Written by the model", you: "Written by you" };
+  function figLayer(p) {
+    const nums = figNums();
+    return (p.figures || []).map(f => {
+      const on = figSel === f.id, wide = f.x1 - f.x0, below = f.y1 < 760;
+      return h("div", { class: "figbox" + (on ? " on" : "") + (f.whole ? " whole" : ""), "data-k": "g" + f.id, style: `left:${f.x0 / 10}%;top:${f.y0 / 10}%;width:${wide / 10}%;height:${(f.y1 - f.y0) / 10}%`,
+                        onpointerdown: e => e.stopPropagation(), onclick: e => { e.stopPropagation(); figSel = on ? null : f.id; figDraft = null; draw(); } },
+        h("span", { class: "figlab" }, `Figure ${nums[f.id]}`),
+        h("div", { class: "figtip" + (below ? " below" : " above"), role: "tooltip" }, f.caption || (f.caption_from === "" ? "No caption yet: the model writes one when it is free." : "No caption")),
+        on ? h("div", { class: "figpop" + (below ? " below" : " above"), onclick: e => e.stopPropagation(), onpointerdown: e => e.stopPropagation() },
+          h("div", { class: "caps" }, `Figure ${nums[f.id]} · caption`),
+          h("textarea", { id: "figcap", rows: 3, maxlength: 300, value: figDraft != null ? figDraft : (f.caption || ""), placeholder: "What the picture shows",
+                          oninput: e => { figDraft = e.target.value; } }),
+          h("div", { class: "hint" }, CAPFROM[f.caption_from] || "No caption yet"),
+          h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
+            h("button", { class: "btn small primary", onclick: async () => { const v = (root.querySelector("#figcap") || {}).value || ""; if (await figAct({ action: "caption", id: f.id, caption: v })) { figDraft = null; toast(v.trim() ? "Caption saved." : "The model will write a caption."); } } }, "Save"),
+            h("button", { class: "btn small", title: "The model writes a caption from the picture and the text of this page and the ones before it", onclick: () => { figDraft = null; figAct({ action: "ask", id: f.id }).then(ok => ok && toast("The model will write a caption.")); } }, "Ask the model"),
+            h("span", { class: "grow" }),
+            h("button", { class: "btn small danger", title: "Not a picture: it is taken off and not found again", onclick: () => { figSel = null; figAct({ action: "remove", id: f.id }); } }, "Not a picture"))) : null);
+    });
+  }
+  function figuresField() {
+    const nums = figNums(), total = Object.keys(nums).length, j = (doc.jobs || {}).figures, going = j && (j.state === "queued" || j.state === "working");
+    const ready = doc.pages.filter(q => q.state === "ready").length;
+    return h("div", { class: "field" }, h("div", { class: "label" }, "Figures"),
+      h("div", { class: "hint" }, total ? `${plural(total, "figure")} found: engravings, maps, drawings and the like, each framed on the scan with its caption.`
+        : "Engravings, maps, drawings and photographs on the pages are found as each page is transcribed, and framed on the scan with their captions."),
+      h("div", { class: "hint" }, "A caption printed with a picture is used as it is. Otherwise the model writes one from the picture and the text of its page and the pages before it."),
+      h("div", { class: "row", style: "gap:8px" },
+        h("button", { class: "btn small", disabled: going || !ready, title: "Look for pictures on every transcribed page (pages transcribed before figures were looked for have none yet)",
+                      onclick: () => startJob({ kind: "figures" }) }, going ? (j.total ? `Finding: ${j.done} of ${j.total} pages…` : "In line…") : (total ? "Find them again" : "Find the figures")),
+        j && j.state === "error" ? h("span", { class: "hint", style: "color:var(--red-ink)" }, j.error) : null));
+  }
   function surveyField() {
     /* The model looks at a few sample pages and says what kind of document this is. Before each page is first
        transcribed, Traslado itself turns it upright and notes picture pages; what the model says settles the pages
@@ -1282,7 +1345,8 @@ async function viewReview(id, pageArg, tabArg) {
     try { take(await api("POST", `/api/docs/${id}/pages/${n}/turn`, { deg })); } catch (e) { toast(e.message); return; }
     const p = page();
     draw();
-    if (p.lines && p.lines.length) toast("Turned. Transcribe the page again to place its lines on the turned picture.", { label: "Transcribe again", run: reread });
+    if (p.state === "waiting") toast("Turned. The page will be transcribed again the right way up.");
+    else if (p.lines && p.lines.length) toast("Turned. Lines you worked on are kept; transcribe the page again to place them on the turned picture.", { label: "Transcribe again", run: reread });
   }
   async function findFold() {
     try {
@@ -1422,6 +1486,8 @@ async function viewReview(id, pageArg, tabArg) {
                  ? h("button", { class: "btn", disabled: region.busy, onclick: readRegion }, "Transcribe it again")
                  : h("button", { class: "btn primary", disabled: region.busy, onclick: readRegion }, "Transcribe this area"),
                h("button", { class: "btn", disabled: region.busy, title: "Paint this area over, so nothing in it is transcribed", onclick: () => setMasks((p.masks || []).concat([Object.assign({}, region.box, { by: "user" })])) }, "Mask this area"),
+               h("button", { class: "btn", disabled: region.busy || waiting, title: "This area is a picture: it is framed, given a caption (the one printed with it, else one from the model) and exported with the text",
+                             onclick: async () => { const b = region.box; if (await figAct({ action: "add", box: b })) { region = null; toast("Marked as a figure."); draw(); } } }, "It is a figure"),
                h("button", { class: "btn link small", onclick: () => { region = null; draw(); } }, "Clear the box"))]),
       h("div", { class: "field" }, h("div", { class: "caps" }, "Line positions only"),
         h("div", { class: "row" }, h("span", { class: "grow hint" }, "Finds where each line sits on the scan again, with the text as it is now. The text detector only: nothing is transcribed again and the model is not asked."),
@@ -2043,7 +2109,7 @@ async function viewReview(id, pageArg, tabArg) {
     const words = (t, k) => { const w = t.split(/\s+/); return w.slice(0, k).join(" ") + (w.length > k ? "…" : ""); };
     const l = pageLabel(q);
     const text = q.lines.length ? q.lines.slice(0, 5).map(x => h("div", { class: x.role === "heading" ? "hd" : "" }, words(x.text, 6)))
-      : [h("div", { class: "hd" }, q.state === "ready" ? "No handwriting found" : l.text)];
+      : [h("div", { class: "hd" }, q.state === "ready" ? "No text found" : l.text)];
     const pop = h("div", { class: "ppop", role: "tooltip" },
       h("img", { src: img(id, q.n, true), alt: "" }),
       h("div", { class: "txt" }, h("div", { class: "pg" }, `Page ${q.n} · ${l.text}`), text, q.lines.length > 5 ? h("div", { class: "more" }, `and ${q.lines.length - 5} more lines`) : null));
@@ -2229,8 +2295,58 @@ async function viewReview(id, pageArg, tabArg) {
   // changed is worked out from it afterwards, line by line: a line whose words differ is an edit, a line that is
   // no longer there (or is empty) is removed. Saved when the cursor leaves a line, on Enter, and on leaving the text.
   let flowSkip = false, flowBusy = false, flowUndoAt = 0, flowT = 0, textSel = [];      // textSel: the lines a selection in the text runs over
-  const flowClass = l => { const bd = BADGE[l.status]; return "w" + (bd ? " st-" + l.status : "") + (l.id === sel ? " sel" : "") + (lineSel.has(l.id) || (textSel.length > 1 && textSel.includes(l.id)) ? " pick" : ""); };
+  const flowClass = l => { const bd = BADGE[l.status]; return "w" + (bd ? " st-" + l.status : "") + (l.id === sel ? " sel" : "") + (lineSel.has(l.id) || (textSel.length > 1 && textSel.includes(l.id)) ? " pick" : "") + (l.cap ? " capl" : ""); };
   const flowEl = () => root.querySelector(".flow[contenteditable]");
+  let partSel = null, noteDrag = null;          // words selected inside one line; a note's number being dragged
+  function textAt(span, node, off) {
+    /* a place in the page text -> the same place as characters of the line's own text (numbers of notes left out) */
+    let k = 0;
+    const walk = document.createTreeWalker(span, NodeFilter.SHOW_TEXT);
+    for (let t = walk.nextNode(); t; t = walk.nextNode()) {
+      if (t.parentElement.closest('[contenteditable="false"]')) continue;
+      if (t === node) return k + off;
+      if (node.nodeType === 1 && node.contains(t) && [...node.childNodes].indexOf(t) >= off) return k;
+      k += t.data.length;
+    }
+    return k;
+  }
+  async function carve(part) {
+    const p = page(), at0 = n, was = snap(p, [part.line])[0];
+    let r;
+    try { r = await api("POST", `/api/docs/${id}/pages/${at0}/lines/${part.line}/carve`, { start: part.start, end: part.end }); take(r); } catch (e) { toast(e.message); return; }
+    undone.push({ page: at0, rid: p.rid || "", carve: { was, made: r.made, start: part.start, end: part.end } }); redone.length = 0;
+    partSel = null; textSel = [];
+    toast("The selected words are a marginal note now. Drag its number to move it.", { label: "Undo", run: () => step(-1) });
+    flowPut(part.line, part.start);
+  }
+  function markDown(e, note) {
+    /* a note's number dragged to another place in the text: where it is let go is where it stands */
+    if (e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation();
+    const ghost = document.createElement("div");
+    ghost.className = "fnghost"; ghost.textContent = e.currentTarget.textContent; document.body.appendChild(ghost);
+    noteDrag = { note, ghost, moved: false, x: e.clientX, y: e.clientY };
+    e.currentTarget.classList.add("dragging");
+    const move = ev => { const dx = ev.clientX - noteDrag.x, dy = ev.clientY - noteDrag.y; if (Math.abs(dx) + Math.abs(dy) > 3) noteDrag.moved = true;
+      ghost.style.left = ev.clientX + 6 + "px"; ghost.style.top = ev.clientY - 18 + "px"; };
+    const up = async ev => {
+      window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
+      const d = noteDrag; noteDrag = null; ghost.remove();
+      if (!d || !d.moved) { draw(); return; }
+      let node = null, off = 0;
+      if (document.caretRangeFromPoint) { const rg = document.caretRangeFromPoint(ev.clientX, ev.clientY); if (rg) { node = rg.startContainer; off = rg.startOffset; } }
+      else if (document.caretPositionFromPoint) { const cp = document.caretPositionFromPoint(ev.clientX, ev.clientY); if (cp) { node = cp.offsetNode; off = cp.offset; } }
+      const el = node && (node.nodeType === 1 ? node : node.parentElement), sp = el && el.closest(".flow [data-line]");
+      const l = sp && page().lines.find(x => x.id === +sp.getAttribute("data-line"));
+      if (!l || l.role === "margin") { toast("Let go of the number inside a line of the text."); draw(); return; }
+      const at = textAt(sp, node, off), nl = page().lines.find(x => x.id === d.note), was = nl && nl.anchor ? Object.assign({}, nl.anchor) : null, now = { line: l.id, at };
+      try { take(await api("POST", `/api/docs/${id}/pages/${n}/lines/${d.note}`, { action: "anchor", line: l.id, at })); } catch (x) { toast(x.message); draw(); return; }
+      undone.push({ page: n, rid: page().rid || "", anchor: { note: d.note, was, now } }); redone.length = 0;
+      const fe = flowEl(); if (fe && document.activeElement === fe) { flowSkip = true; fe.blur(); }
+      draw();
+    };
+    window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+  }
   function flowRead(el) {
     /* what the text says now -> { line id: its words }. Words typed between two lines belong to the line before them. */
     const got = {}; let last = null, lead = "";
@@ -2271,7 +2387,17 @@ async function viewReview(id, pageArg, tabArg) {
     const fn = s0.focusNode, fe = fn && (fn.nodeType === 1 ? fn : fn.parentElement), on = fe && fe.closest("[data-line]");
     const cur = on ? +on.getAttribute("data-line") : (over.length ? over[over.length - 1] : sel);
     const same = over.length === textSel.length && over.every((v, k) => v === textSel[k]);
-    if (cur === sel && same) return;
+    // words selected inside one line: they can be made a note of their own
+    let part = null;
+    if (!s0.isCollapsed && over.length <= 1) {
+      const sp = spans.find(x => x.contains(r.startContainer)), ep = spans.find(x => x.contains(r.endContainer));
+      if (sp && sp === ep) { const a = textAt(sp, r.startContainer, r.startOffset), b = textAt(sp, r.endContainer, r.endOffset);
+        const lid = +sp.getAttribute("data-line"), l = page().lines.find(x => x.id === lid);
+        if (l && b > a && sp.textContent.slice(a, b).trim() && sp.textContent.slice(a, b).trim().length < l.text.trim().length) part = { line: lid, start: a, end: b }; }
+    }
+    const partSame = JSON.stringify(part) === JSON.stringify(partSel);
+    partSel = part;
+    if (cur === sel && same) { if (!partSame) draw(); return; }
     const moved = cur !== sel;
     textSel = over; sel = cur; editing = null; if (lineSel.size) lineSel = new Set();
     // the line just left is saved, once the cursor has settled (the text's own undo moves it about for a moment)
@@ -2362,6 +2488,7 @@ async function viewReview(id, pageArg, tabArg) {
     /* marginal notes -> { note id: id of the line of text it stands beside } (the same rule the exports use) */
     const main = lines.filter(l => l.role !== "margin" && l.text.trim()), out = {};
     lines.forEach((l, k) => { if (l.role !== "margin") return;
+      if (l.anchor && main.some(m => m.id === l.anchor.line)) { out[l.id] = l.anchor.line; return; }     // placed by the person
       const placed = main.filter(m => m.top != null && m.bottom != null);
       if (l.top != null && l.bottom != null && placed.length) { const mid = (l.top + l.bottom) / 2; out[l.id] = placed.reduce((a, m) => Math.abs((m.top + m.bottom) / 2 - mid) < Math.abs((a.top + a.bottom) / 2 - mid) ? m : a).id; return; }
       const before = lines.slice(0, k).filter(m => main.includes(m)), after = lines.slice(k + 1).filter(m => main.includes(m));
@@ -2382,7 +2509,7 @@ async function viewReview(id, pageArg, tabArg) {
     if (!ready && !(p.state === "checking" && p.lines.length)) return p.state === "error"
       ? h("div", { class: "note" }, h("b", {}, "This page could not be transcribed."), h("div", {}, p.error), h("button", { class: "btn primary", onclick: reread }, "Transcribe it again"))
       : h("div", { class: "lines livepage blank", "aria-label": "The transcription appears here as it is written" });      // blank until the text comes
-    if (!p.lines.length) return h("div", { class: "note" }, h("b", {}, "No handwriting was found on this page."), h("button", { class: "btn", onclick: reread }, "Transcribe it again"));
+    if (!p.lines.length) return h("div", { class: "note" }, h("b", {}, "No text was found on this page."), h("button", { class: "btn", onclick: reread }, "Transcribe it again"));
     const starts = {};
     sections().filter(s => s.page === n).forEach(s => { starts[s.line] = s; });
     [...lineSel].forEach(i => { if (!p.lines.some(l => l.id === i)) lineSel.delete(i); });
@@ -2408,7 +2535,7 @@ async function viewReview(id, pageArg, tabArg) {
       const blocks = []; let cur = null;
       // marginal notes stand apart from the text: a small number where each belongs, the notes themselves underneath
       const notes = noteGroups(p.lines), marksAt = {}, anchors = noteAnchors(p.lines);      // a note may run over several lines
-      notes.forEach((g, k) => { const a = anchors[g[0].id]; if (a != null) (marksAt[a] = marksAt[a] || []).push(k + 1); });
+      notes.forEach((g, k) => { const a = anchors[g[0].id]; if (a != null) (marksAt[a] = marksAt[a] || []).push({ k: k + 1, note: g[0].id, at: g[0].anchor && g[0].anchor.line === a && g[0].anchor.at != null ? g[0].anchor.at : null }); });
       p.lines.forEach(l => {
         if (l.role === "margin") return;
         if (starts[l.id]) { blocks.push({ type: "sec", sec: starts[l.id], l }); cur = null; }
@@ -2417,10 +2544,20 @@ async function viewReview(id, pageArg, tabArg) {
         else if (l.role === "para" || !cur || cur.type === "h") { cur = { type: "p", lines: [l] }; blocks.push(cur); }
         else cur.lines.push(l);
       });
-      const piece = (l, last) => { const split = !last && /[A-Za-zÀ-ÿ]-$/.test(l.text);
+      const fnm = (m, l) => h("sup", { class: "fnm mv", contenteditable: "false", "data-k": "f" + l.id + "." + m.k, "data-note": m.note,
+        title: `Marginal note ${m.k}. Drag it to where the note belongs in the text.`, onpointerdown: e => markDown(e, m.note) }, m.k);
+      const piece = (l, last) => { const split = !last && /[A-Za-zÀ-ÿ]-$/.test(l.text), ms = marksAt[l.id] || [], len = l.text.length;
+        // a note's number stands where the person put it in the line, or at its end
+        const inside = ms.filter(m => m.at != null && m.at < len).sort((a, b) => a.at - b.at), ends = ms.filter(m => !(m.at != null && m.at < len));
+        let body = [l.text];
+        if (inside.length) { body = []; let from = 0; inside.forEach(m => { body.push(l.text.slice(from, m.at), fnm(m, l)); from = m.at; }); body.push(l.text.slice(from)); }
         return [l.indent ? h("span", { class: "ind", contenteditable: "false", "data-k": "i" + l.id, style: `width:${2 * l.indent}em` }) : null,
-                h("span", { class: flowClass(l), "data-k": l.id, "data-line": l.id }, l.text),
-                (marksAt[l.id] || []).map(k => h("sup", { class: "fnm", contenteditable: "false", "data-k": "f" + l.id + "." + k, title: "Marginal note " + k }, k)), split ? "" : " "]; };
+                h("span", { class: flowClass(l), "data-k": l.id, "data-line": l.id }, body),
+                ends.map(m => fnm(m, l)), split ? "" : " "]; };
+      const fnums = figNums(), figAfter = {};
+      (p.figures || []).forEach(f => { (figAfter[f.after == null ? "top" : f.after] = figAfter[f.after == null ? "top" : f.after] || []).push(f); });
+      const figChip = f => h("button", { class: "figref", contenteditable: "false", "data-k": "fig" + f.id, title: f.caption || "No caption yet",
+        onmousedown: e => e.preventDefault(), onclick: () => { figSel = f.id; figDraft = null; draw(); reveal("scan"); } }, svg("M2.5 3.5h11v9h-11zM2.5 10.5l3.5-3 3 2.5 2-1.5 2.5 2", 13), `Figure ${fnums[f.id]}`);
       const cl = p.lines.find(l => l.id === sel), bd = cl && BADGE[cl.status];
       return h("div", { class: "lines blockmode" }, viewSeg,
         h("div", { class: "flow", contenteditable: "plaintext-only", spellcheck: "false", role: "textbox", "aria-multiline": "true", "aria-label": `Transcription of page ${n}`,
@@ -2428,16 +2565,23 @@ async function viewReview(id, pageArg, tabArg) {
                    ondragstart: e => e.preventDefault() }, blocks.map((b, k) => b.type === "sec"
           ? h("button", { class: "secchip l" + b.sec.level, contenteditable: "false", "data-k": "s" + b.sec.id, title: "Edit the structure", onclick: () => { sel = b.l.id; openStruct(); } },
               h("span", { class: "lv" }, "§".repeat(b.sec.level)), h("span", { class: "tt" }, b.sec.title), b.sec.locked ? h("span", { class: "lk" }, "locked") : null)
-          : h(b.type === "h" ? "h3" : "p", { class: b.type === "li" ? "li" : "", "data-k": "b" + b.lines[0].id }, b.lines.map((l, q) => piece(l, q === b.lines.length - 1)))),
+          : [k === 0 && figAfter.top ? h("p", { class: "figrow", contenteditable: "false", "data-k": "figtop" }, figAfter.top.map(figChip)) : null,
+             h(b.type === "h" ? "h3" : "p", { class: b.type === "li" ? "li" : "", "data-k": "b" + b.lines[0].id }, b.lines.map((l, q) => piece(l, q === b.lines.length - 1))),
+             b.lines.some(l => figAfter[l.id]) ? h("p", { class: "figrow", contenteditable: "false", "data-k": "figs" + b.lines[0].id }, b.lines.flatMap(l => (figAfter[l.id] || []).map(figChip))) : null]),
           notes.length ? h("div", { class: "fnotes", "data-k": "fnotes" }, h("div", { class: "caps", contenteditable: "false" }, "Marginal notes"),
             notes.map((g, k) => h("p", { class: "fn", "data-k": "b" + g[0].id }, h("sup", { class: "fnm", contenteditable: "false" }, k + 1), " ",
               g.map((l, q) => [h("span", { class: flowClass(l), "data-k": l.id, "data-line": l.id }, l.text), q < g.length - 1 && !/[A-Za-zÀ-ÿ]-$/.test(l.text) ? " " : ""])))) : null),
         pickBar || (cl ? h("div", { class: "tray" },
           h("div", { class: "row", style: "gap:8px" }, h("span", { class: "caps" }, `Line ${lineNo(cl)}`), bd ? h("span", { class: "pill " + bd[1] }, bd[0]) : null,
             h("span", { class: "grow" }),
-            (() => { const ids = textSel.length > 1 ? textSel.slice() : [cl.id], many = ids.length > 1, toText = !many && cl.role === "margin";
-              return h("button", { class: "btn link small", title: toText ? "This line belongs in the running text, not in the margin" : "A note written in the margin: kept out of the text and shown as a footnote. Select several lines in the text first to make them one note.",
-                onmousedown: e => e.preventDefault(), onclick: () => setNote(ids, !toText) }, toText ? "Move into the text" : (many ? `Make these ${ids.length} lines a marginal note` : "Make it a marginal note")); })(),
+            (() => { const ids = textSel.length > 1 ? textSel.slice() : [cl.id], many = ids.length > 1, byId = {};
+              p.lines.forEach(l => { byId[l.id] = l; });
+              const toText = ids.every(i => byId[i] && byId[i].role === "margin");          // all of them notes: back into the text, all at once
+              const part = partSel && partSel.line === cl.id && cl.role !== "margin" ? partSel : null;
+              return [part ? h("button", { class: "btn link small", title: "The selected words become a marginal note of their own; its number stands where they were",
+                  onmousedown: e => e.preventDefault(), onclick: () => carve(part) }, "Make the selected words a note") : null,
+                h("button", { class: "btn link small", title: toText ? "These lines belong in the running text, not in the margin" : "A note written in the margin: kept out of the text and shown as a footnote. Select several lines in the text first to make them one note.",
+                onmousedown: e => e.preventDefault(), onclick: () => setNote(ids, !toText) }, toText ? (many ? `Move these ${ids.length} lines into the text` : "Move into the text") : (many ? `Make these ${ids.length} lines a marginal note` : "Make it a marginal note"))]; })(),
             cl.status !== "flag" ? h("button", { class: "btn link small danger", onclick: () => deleteLines([cl.id]) }, "Delete line") : null),
           lineDetail(cl)) : null));
     }
@@ -2525,6 +2669,7 @@ async function viewReview(id, pageArg, tabArg) {
               h("option", { value: "off", selected: o.check === "off" }, "Transcribe only: no automatic check")),
             h("div", { class: "hint" }, "After transcribing a page, the model reads it again against the scan and suggests corrections for you to accept or reject. That doubles the time a page takes. A small model can do this badly, suggesting changes to lines that were right: turn the check off for such a model. Pages can still be checked on request (Check again).")),
           surveyField(),
+          figuresField(),
           h("div", { class: "field" }, h("label", { for: "colsopt" }, "Two pages or columns in one picture"),
             h("select", { id: "colsopt", onchange: async e => { await opt("columns", e.target.value); draw(); } },
               h("option", { value: "auto", selected: (o.columns || "auto") === "auto" }, "Transcribe each column on its own, left to right"),
@@ -2650,6 +2795,7 @@ async function viewReview(id, pageArg, tabArg) {
             h("img", { src: img(id, n), alt: `Scan of page ${n}`, draggable: "false" }),
             (p.columns || []).slice(1).map((c, k) => h("i", { class: "coldiv", "data-k": "c" + k, title: `Transcribed as ${p.columns.length} columns, left to right`, style: `left:${c[0] / 10}%` })),
             maskLayer(p),
+            marking ? null : figLayer(p),
             h("div", { class: "selbox" + (region && region.busy ? " busy" : ""), hidden: !box,
                        style: box ? `left:${box.x0 / 10}%;top:${box.y0 / 10}%;width:${(box.x1 - box.x0) / 10}%;height:${(box.y1 - box.y0) / 10}%` : "" },
               box && !region.busy ? h("button", { class: "mx", "aria-label": "Remove this box", title: "Remove this box (Esc)",
@@ -2820,8 +2966,8 @@ async function viewReview(id, pageArg, tabArg) {
     const ae = document.activeElement;
     const typing = ae && ((["INPUT", "SELECT", "TEXTAREA"].includes(ae.tagName) && ae.type !== "checkbox") || ae.isContentEditable);
     const jobsOn = Object.values(doc.jobs || {}).some(j => j.state === "queued" || j.state === "working");
-    if (editing != null || typing || drag || poly || nodeDrag || dragSel || sizing || renaming || (region && region.busy) || !(sum.active > 0 || page().state !== "ready" || busy || jobsOn || groupRun)) return;
-    const sig = () => JSON.stringify([doc.pages.map(q => [q.state, q.lines.length]), doc.outline.state, doc.outline.sections.length, engine && engine.state, engine && engine.message, engine && engine.live, doc.jobs, doc.vocab, doc.pages.map(q => [q.tags, q.masks, q.img || 0]), doc.options, doc.name, doc.cover, sum.ready, sum.flags, doc.paused]);
+    if (editing != null || typing || drag || poly || nodeDrag || noteDrag || dragSel || sizing || renaming || (region && region.busy) || !(sum.active > 0 || page().state !== "ready" || busy || jobsOn || groupRun)) return;
+    const sig = () => JSON.stringify([doc.pages.map(q => [q.state, q.lines.length]), doc.outline.state, doc.outline.sections.length, engine && engine.state, engine && engine.message, engine && engine.live, doc.jobs, doc.vocab, doc.pages.map(q => [q.tags, q.masks, q.img || 0, q.figures]), doc.options, doc.name, doc.cover, sum.ready, sum.flags, doc.paused]);
     try { const before = sig(); await load();
       if (!(sum.active > 0) && follow !== followPref) follow = followPref;      // the run is over: back to the document's setting for the next one
       if (follow && engine && engine.doc === id && engine.page && engine.page !== n && engine.state === "working") { byModel = true; goPage(engine.page); byModel = false; return; }
@@ -2851,10 +2997,13 @@ async function viewReview(id, pageArg, tabArg) {
 // ---------------------------------------------------------------------------------------------- export
 async function viewExport(id, fmtArg) {
   const alive = guard();
-  const st = { fmt: fmtArg === "traslado" ? "traslado" : "docx", layout: "reflow", mark: true, images: false, plain: false, page: 1, prev: null, busy: false, saved: "", layer: false };
+  const st = { fmt: fmtArg === "traslado" ? "traslado" : "docx", layout: "reflow", mark: true, images: false, plain: false, page: 1, prev: null, busy: false, saved: "", layer: false,
+               figs: S.expFigs || "inline" };
   const FORMATS = [["docx", "Word", ".docx, editable"], ["pdf", "Searchable PDF", "The scan with the text behind it"], ["md", "Markdown", ".md, plain and portable"], ["txt", "Plain text", ".txt"],
-                   ["traslado", "Traslado file", "Scans, text and history, for another Traslado user"]];
-  async function load() { st.prev = await api("GET", `/api/docs/${id}/preview?layout=${st.layout}&page=${st.page}&plain=${st.plain ? 1 : 0}&all=1`); }
+                   ["traslado", "Traslado file", "Scans, text and history, for another Traslado user"],
+                   ["figzip", "Pictures, one file each", "JPEGs in a zip, each with its caption and source in its metadata"],
+                   ["figgrid", "Pictures on one sheet", "A collage of every picture with its caption"]];
+  async function load() { st.prev = await api("GET", `/api/docs/${id}/preview?layout=${st.layout}&page=${st.page}&plain=${st.plain ? 1 : 0}&all=1&figs=${st.figs}`); }
   async function set(patch) { Object.assign(st, patch); st.saved = ""; try { await load(); } catch (e) { toast(e.message); } draw(); toPage(st.page); }
   /* The preview is the whole document in one scrolling column, a marked break before each page. The number at
      the top follows the scrolling, and typing one there (or Previous / Next) scrolls to that page. */
@@ -2891,7 +3040,7 @@ async function viewExport(id, fmtArg) {
   async function run() {
     st.busy = true; st.saved = ""; draw();
     try {
-      const r = await api("POST", `/api/docs/${id}/export`, { format: st.fmt, layout: st.layout, mark: st.mark, images: st.images, plain: st.plain });
+      const r = await api("POST", `/api/docs/${id}/export`, { format: st.fmt, layout: st.layout, mark: st.mark, images: st.images, plain: st.plain, figs: st.figs });
       if (r instanceof Response) {
         const blob = await r.blob(), cd = r.headers.get("content-disposition") || "";
         const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
@@ -2903,8 +3052,17 @@ async function viewExport(id, fmtArg) {
     st.busy = false; draw();
   }
   function part(pt) { return [pt.glue, st.mark && pt.unreviewed ? h("mark", {}, pt.text) : pt.text]; }
+  const figSrc = (n, fid, small) => `/api/docs/${id}/pages/${n}/figures/${fid}.jpg?t=${encodeURIComponent(T)}${small ? "&small=1" : ""}`;
   function body() {
     const pv = st.prev, pdf = st.fmt === "pdf", out = [];
+    if (st.fmt === "figzip" || st.fmt === "figgrid") {
+      // the pictures themselves, as they will be written out
+      if (!pv.figures.length) return [h("p", { class: "hint" }, "No pictures have been found in this document. In the review, “Find the pictures” (Whole document) looks for them on every transcribed page.")];
+      return [h("div", { class: "figgrid" + (st.fmt === "figgrid" ? " sheet" : "") }, pv.figures.map(f => h("figure", { "data-k": f.id },
+        h("img", { src: figSrc(f.page, f.id, true), alt: f.caption || `Figure ${f.num}`, loading: "lazy" }),
+        h("figcaption", {}, h("div", {}, h("b", {}, `Figure ${f.num}`), ` · page ${f.page}`), h("div", {}, f.caption || h("i", {}, "No caption")),
+          st.fmt === "figzip" ? h("small", {}, `figure-${String(f.num).padStart(3, "0")}-p${f.page}….jpg · caption ${({ page: "printed on the page", model: "written by the model", you: "written by you" })[f.from] || "none"}`) : null))))];
+    }
     for (const sh of pv.sheets || []) {
       out.push(h("div", { class: "pbreak", "data-n": sh.n, role: "separator", "aria-label": `Page ${sh.n} begins` }, h("span", {}, `Page ${sh.n}`)));
       if (pdf) out.push(h("div", { class: "pframe", style: sh.w && sh.h ? `aspect-ratio:${sh.w}/${sh.h}` : "" },
@@ -2912,6 +3070,11 @@ async function viewExport(id, fmtArg) {
         st.layer ? textLayer(sh) : null));
       else if (!sh.blocks.length) out.push(h("p", { class: "hint" }, "No text on this page."));
       else out.push(sheet(sh.blocks));
+    }
+    if (!pdf && st.fmt !== "traslado" && st.figs === "appendix" && pv.figures.length) {
+      out.push(h("h3", { class: "sec l1" }, "Figures"));
+      pv.figures.forEach(f => out.push(h("figure", { class: "pfig" }, h("img", { src: figSrc(f.page, f.id, true), alt: f.caption || `Figure ${f.num}`, loading: "lazy" }),
+        h("figcaption", {}, h("b", {}, `Figure ${f.num}. `), f.caption ? h("i", {}, f.caption) : null, ` (page ${f.page})`))));
     }
     return out;
   }
@@ -2934,13 +3097,16 @@ async function viewExport(id, fmtArg) {
       if (b.type === "item") { if (!list) { list = h("ul", {}); out.push(list); } list.append(h("li", {}, b.parts.map(part))); continue; }
       list = null;
       if (b.type === "note") { out.push(h("p", { class: "fnp" }, h("sup", {}, b.n), " ", b.parts.map(part))); continue; }
+      if (b.type === "figure") { out.push(h("figure", { class: "pfig" }, h("img", { src: figSrc(b.page, b.fig.id, true), alt: b.caption || `Figure ${b.num}`, loading: "lazy" }),
+        h("figcaption", {}, h("b", {}, `Figure ${b.num}. `), b.caption ? h("i", {}, b.caption) : null))); continue; }
+      if (b.type === "figref") { out.push(h("p", { class: "pfref" }, `[Figure ${b.num}, see the appendix]`)); continue; }
       out.push(b.type === "section" ? h("h3", { class: "sec l" + b.level }, b.parts.map(part)) : (b.type === "heading" ? h("h3", {}, b.parts.map(part)) : h("p", { class: b.type === "line" ? "l" : "" }, b.parts.map(part))));
     }
     return out;
   }
   function draw() {
     if (!alive()) return;                                  // another screen is open now
-    const pv = st.prev, pdf = st.fmt === "pdf", share = st.fmt === "traslado", plain = st.fmt === "md" || st.fmt === "txt";
+    const pv = st.prev, pdf = st.fmt === "pdf", share = st.fmt === "traslado", plain = st.fmt === "md" || st.fmt === "txt", pics = st.fmt === "figzip" || st.fmt === "figgrid";
     mount(
       h("div", { class: "toolbar" }, h("a", { class: "back", href: `#/review/${id}/${st.page}` }, svg(ICON.back), "Back to review"),
         h("div", { class: "title" }, h("h1", {}, share ? "Share " : "Export ", pv.name))),
@@ -2961,33 +3127,39 @@ async function viewExport(id, fmtArg) {
             h("button", { class: "btn small" + (st.layer ? " dark" : ""), "aria-pressed": String(st.layer), title: "Show the hidden text where the PDF puts it, to check that it sits on the written lines",
                           onclick: () => { st.layer = !st.layer; draw(); } }, st.layer ? "Hide the text layer" : "Show the text layer")) : null,
           h("div", { class: "doc" + (pdf ? " scans" : "") }, body()),
-          !pdf && !share && st.mark && pv.unreviewed ? h("div", { class: "hint", style: "font-size:13px;color:var(--ink2)" }, "Highlighted text is on lines you have not reviewed yet.") : null),
+          !pdf && !share && !pics && st.mark && pv.unreviewed ? h("div", { class: "hint", style: "font-size:13px;color:var(--ink2)" }, "Highlighted text is on lines you have not reviewed yet.") : null),
         h("div", { class: "panel exp" },
           h("div", { class: "field" }, h("div", { class: "label", id: "fmt" }, "Format"),
-            h("div", { class: "fmts", role: "radiogroup", "aria-labelledby": "fmt" }, FORMATS.map(([k, name, note]) =>
+            h("div", { class: "fmts", role: "radiogroup", "aria-labelledby": "fmt" }, FORMATS.filter(([k]) => !(k === "figzip" || k === "figgrid") || pv.figures.length).map(([k, name, note]) =>
               h("button", { class: "opt", role: "radio", "aria-checked": String(st.fmt === k), onclick: () => set({ fmt: k }) }, h("b", {}, name), h("span", {}, note))))),
-          pdf || share ? null : h("div", { class: "field" }, h("div", { class: "label", id: "lay" }, "Layout"),
+          pdf || share || pics || !pv.figures.length ? null : h("div", { class: "field" }, h("div", { class: "label", id: "pics" }, `Pictures (${pv.figures.length})`),
+            h("div", { role: "radiogroup", "aria-labelledby": "pics", class: "segrow" }, [["inline", "In place"], ["appendix", "In an appendix"], ["off", "Leave out"]].map(([k, t]) =>
+              h("button", { class: "opt slim", role: "radio", "aria-checked": String(st.figs === k), onclick: () => { S.expFigs = k; set({ figs: k }); } }, h("b", {}, t)))),
+            h("div", { class: "hint" }, st.figs === "inline" ? "Each picture with its caption where it stands in the document." : st.figs === "appendix"
+              ? "A reference where each picture stands, and the pictures with their captions at the end." : "No pictures. Their printed captions stay in the text."),
+            plain && st.figs !== "off" ? h("div", { class: "hint" }, "A text file cannot hold pictures: it gets a reference with the caption. Export the pictures themselves with “Pictures, one file each”.") : null),
+          pdf || share || pics ? null : h("div", { class: "field" }, h("div", { class: "label", id: "lay" }, "Layout"),
             h("div", { role: "radiogroup", "aria-labelledby": "lay", style: "display:flex;flex-direction:column;gap:8px" },
               h("button", { class: "opt", role: "radio", "aria-checked": String(st.layout === "reflow"), onclick: () => set({ layout: "reflow" }) },
                 h("b", {}, "Clean paragraphs"), h("span", {}, "Joins lines into paragraphs, headings and lists, under the document's section titles. The words are never changed.")),
               h("button", { class: "opt", role: "radio", "aria-checked": String(st.layout === "lines"), onclick: () => set({ layout: "lines" }) },
                 h("b", {}, "Line for line"), h("span", {}, "Keeps every line break exactly as written on the page.")))),
-          pdf || share ? null : h("div", { class: "field", style: "gap:0" }, h("div", { class: "label" }, "Include"),
+          pdf || share || pics ? null : h("div", { class: "field", style: "gap:0" }, h("div", { class: "label" }, "Include"),
             h("label", { class: "check" }, h("input", { type: "checkbox", checked: st.mark, onchange: e => set({ mark: e.target.checked }) }),
               h("span", {}, "Mark lines that were not reviewed", plain ? h("div", { class: "hint" }, st.fmt === "md" ? "Wrapped in <mark> tags." : "Prefixed with [?].") : null)),
             st.fmt === "docx" ? h("label", { class: "check" }, h("input", { type: "checkbox", checked: st.images, onchange: e => set({ images: e.target.checked }) }),
               h("span", {}, "The original page image above each page's text")) : null),
-          pv.period && !share ? h("label", { class: "check" }, h("input", { type: "checkbox", checked: st.plain, onchange: e => set({ plain: e.target.checked }) }),
+          pv.period && !share && !pics ? h("label", { class: "check" }, h("input", { type: "checkbox", checked: st.plain, onchange: e => set({ plain: e.target.checked }) }),
             h("span", {}, "Write expanded abbreviations without brackets", h("div", { class: "hint" }, pdf ? "q[ue] is stored as que in the hidden text, so searches find it." : "q[ue] is written que."))) : null,
           share ? h("div", { class: "field", style: "gap:6px" }, h("div", { class: "label" }, "What is in it"),
             h("div", { class: "hint" }, `The ${plural(pv.pages, "scan")}, the transcription with its structure, the keyword list, the bookmarks and the history of ${plural(pv.changes, "change")}${pv.people.length ? " by " + pv.people.join(", ") : ""}.`),
             h("div", { class: "hint" }, "Another Traslado user opens it by dropping it on their library, and can review and edit it. When they send theirs back, drop it on your library: the two copies are merged, each line taking the latest decision, with every change kept under its author. Avoid both of you having a model transcribe the same page separately; only one of the two can be kept.")) : null,
-          pv.unreviewed && !share ? h("div", { class: "warn" }, h("b", {}, `${plural(pv.unreviewed, "line is", "lines are")} still waiting for review`),
+          pv.unreviewed && !share && !pics ? h("div", { class: "warn" }, h("b", {}, `${plural(pv.unreviewed, "line is", "lines are")} still waiting for review`),
             h("p", {}, "You can export now. Those lines use the first transcription."), h("a", { href: `#/review/${id}/1`, style: "font-weight:600" }, "Review them first")) : null,
           h("div", { class: "stick" },
             st.saved ? h("div", { class: "good" }, st.saved === "Downloaded." ? "Downloaded." : ["Saved to ", st.saved, " ",
               S.app.native ? h("button", { class: "btn link small", onclick: () => api("POST", "/api/reveal", { path: st.saved }) }, S.app.mac ? "Show in Finder" : "Show in folder") : null]) : null,
-            h("button", { class: "btn primary big", disabled: st.busy, onclick: run }, st.busy ? "Saving…" : share ? "Save a Traslado file…" : `Export as ${FORMATS.find(f => f[0] === st.fmt)[1]}…`)))));
+            h("button", { class: "btn primary big", disabled: st.busy, onclick: run }, st.busy ? "Saving…" : share ? "Save a Traslado file…" : st.fmt === "figzip" ? `Export ${plural(pv.figures.length, "picture")}…` : st.fmt === "figgrid" ? "Export the sheet of pictures…" : `Export as ${FORMATS.find(f => f[0] === st.fmt)[1]}…`)))));
   }
   await load();
   draw();

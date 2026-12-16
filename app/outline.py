@@ -35,7 +35,7 @@ SCHEMA = {
 
 SYSTEM = "You work out the structure of documents and answer with one JSON object that follows the schema. No commentary."
 
-INSTRUCTION = """Work out the structure of a handwritten document from its transcription.
+INSTRUCTION = """Work out the structure of a document (handwritten, printed or both) from its transcription.
 
 The text is given page by page. Each line starts with its place, written page.line (3.12 is line 12 of page 3).
 

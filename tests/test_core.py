@@ -279,7 +279,7 @@ def test_app_flow():
         doc = got["doc"]
         assert doc["options"]["period"] is True, "the early modern Spanish rules are on for a new document"
         heads = read_heads(st)
-        assert len(heads) == 6 and all("early modern Spanish manuscript" in t and "d[ic]ho" in t and "Never modernise" in t for t in heads)
+        assert len(heads) == 6 and all("early modern Spanish document, manuscript or printed" in t and "d[ic]ho" in t and "Never modernise" in t for t in heads)
         p1 = doc["pages"][0]
         assert [ln["status"] for ln in p1["lines"]] == ["ok", "ok", "flag", "ok", "flag", "ok", "flag", "ok"], p1["lines"]
         assert p1["lines"][2]["suggest"] == {"text": "spacing about 6 inches apart.", "kind": "number"}
@@ -353,7 +353,7 @@ def test_app_flow():
         cl.patch(f"/api/docs/{doc_id}", headers=H, json={"paused": False})
         wait_for(lambda: get_doc(doc_id)["summary"]["ready"] == 3, "page 3 after resume")
         heads = read_heads(st)
-        assert len(heads) == 2 and all("handwritten letter" in t and "Albright, Thursday" in t for t in heads), "document settings reach the prompt"
+        assert len(heads) == 2 and all("a letter (it may have a date" in t and "Albright, Thursday" in t for t in heads), "document settings reach the prompt"
         assert not any("early modern Spanish" in t for t in heads), "the period rules can be switched off for a document"
         cl.patch(f"/api/docs/{doc_id}", headers=H, json={"options": {"period": True, "abbrev": "keep"}})
         assert "do not expand them" in schemas.doc_context(get_doc(doc_id)["doc"]["options"])
@@ -2026,7 +2026,8 @@ def test_regularise():
         with Image.open(app.store.page_path(d["id"], 2)) as im:
             assert im.width < im.height, "the stored picture itself was turned"
         assert p3["reg"]["turn"] == 0 and p2["lines"], "an upright page is left as it is"
-        # turned by hand, with a mask on it: the mask turns too, the lines keep their text and lose their places
+        # turned by hand, with a mask on it: the mask turns too; lines the person worked on keep their text and lose their places
+        app.store.mutate(d["id"], lambda doc: [ln.update(status="edited") for ln in doc["pages"][2]["lines"]])
         cl.put(f"/api/docs/{d['id']}/pages/3/masks", headers=H, json={"masks": [{"x0": 800, "y0": 0, "x1": 1000, "y1": 200}]})
         r = cl.post(f"/api/docs/{d['id']}/pages/3/turn", headers=H, json={"deg": 90}).get_json()["doc"]["pages"][2]
         assert r["reg"]["by"] == "you" and r["reg"]["turn"] == 90 and r["w"] > r["h"], r["reg"]
@@ -2102,6 +2103,144 @@ def test_model_tasks():
     ok("model test: tasks graded, poor ones off for that model, a choice by hand kept; a refused JSON answer tried again")
 
 
+def engraving(img, box=(200, 1380, 1000, 1700)):
+    """A dense cross-hatched block, like an engraving, drawn on a page picture."""
+    d = ImageDraw.Draw(img)
+    x0, y0, x1, y1 = box
+    for k in range(x0 - (y1 - y0), x1, 7):
+        d.line([(k, y1), (k + (y1 - y0), y0)], fill=(45, 38, 30), width=2)
+    for k in range(x0, x1 + (y1 - y0), 11):
+        d.line([(k, y0), (k - (y1 - y0), y1)], fill=(60, 50, 40), width=1)
+    d.rectangle([x1 + 1, y0 - 4, img.width, y1 + 4], fill="#FBF8EF")
+    d.rectangle([0, y0 - 4, x0 - 1, y1 + 4], fill="#FBF8EF")
+    d.rectangle([x0, y0, x1, y1], outline=(30, 25, 20), width=4)
+    return img
+
+
+def test_figures_and_notes():
+    """Pictures on a page are found as it is transcribed, framed with a caption: the one printed with it, else one
+    the model writes from the picture and the text before it. The person can caption, remove (it stays removed) or
+    mark a picture. Exports put the pictures inline or in an appendix; the pictures alone go out as files or a sheet,
+    each with its caption and source in its metadata. Marginal notes: part of a line can be made a note, and a
+    note's number can be put anywhere in a line. A turned page loses its automatic fold masks and is read again."""
+    from app import figures, export as exporter, figexport
+    from app.settings import Settings
+    from app.store import Store
+    import zipfile
+    # caption matching: a short block just under the picture, or a line starting "Fig." over it
+    fig = {"x0": 200, "y0": 300, "x1": 800, "y1": 600}
+    lines = [{"id": 1, "text": "Texto de arriba", "top": 200, "bottom": 230, "left": 100, "right": 900},
+             {"id": 2, "text": "Vista de la ciudad", "top": 612, "bottom": 640, "left": 300, "right": 700},
+             {"id": 3, "text": "Sigue el texto", "top": 700, "bottom": 730, "left": 100, "right": 900},
+             {"id": 4, "text": "y continúa", "top": 740, "bottom": 770, "left": 100, "right": 900}]
+    assert figures.match_caption(fig, lines) == ("Vista de la ciudad", [2])
+    long_block = lines[:1] + [dict(l, top=612 + 38 * k, bottom=640 + 38 * k, id=10 + k, text=f"línea {k}") for k, l in enumerate([lines[1]] * 6)]
+    assert figures.match_caption(fig, long_block) == ("", []), "a paragraph running on under a picture is not its caption"
+    above = [{"id": 1, "text": "Lám. 3. Retrato del autor", "top": 260, "bottom": 290}, {"id": 2, "text": "Un párrafo", "top": 700, "bottom": 730}]
+    assert figures.match_caption(fig, above)[0] == "Lám. 3. Retrato del autor"
+    assert figures.after_line(fig, lines) == 1
+    # the finder: one engraving, no false pictures in plain text
+    img = engraving(page_image())
+    found = figures.find(img)
+    assert len(found) == 1 and abs(found[0]["y0"] - 787) < 40 and abs(found[0]["y1"] - 969) < 40, found
+    assert figures.find(page_image()) == [], "a page of writing has no pictures"
+    # note numbers placed in a line
+    assert exporter.with_marks("con licencia de los superiores", [(13, 1), (None, 2)]) == "con licencia [1]de los superiores[2]"
+
+    srv, st, url = mock_llm.start(delay=0.0)
+    tmp = tempfile.mkdtemp(prefix="traslado-figs-")
+    app = create_app(Settings(os.path.join(tmp, "settings.json")), Store(os.path.join(tmp, "docs")), manual=True)
+    app.engine.start()
+    cl, H = app.test_client(), {"X-Traslado-Token": app.token}
+    get = lambda i: cl.get(f"/api/docs/{i}", headers=H).get_json()["doc"]
+    try:
+        assert cl.post("/api/backend/test", headers=H, json={"mode": "remote", "url": url + "/v1"}).get_json()["ok"]
+        d = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(as_bytes(engraving(page_image()))), "Grabado.jpg")]},
+                    content_type="multipart/form-data").get_json()["doc"]
+        assert cl.post(f"/api/docs/{d['id']}/reread", headers=H, json={"pages": [1]}).status_code == 200
+        wait_for(lambda: get(d["id"])["pages"][0]["state"] == "ready" and all(f.get("caption") for f in get(d["id"])["pages"][0].get("figures") or [None]),
+                 "the page, its figure and its caption", 60)
+        p = get(d["id"])["pages"][0]
+        f = p["figures"][0]
+        assert len(p["figures"]) == 1 and f["caption_from"] == "model" and f["caption"] == "Una vista de la ciudad, grabada.", p["figures"]
+        assert "Sowed 24 rows" in st.caption_calls[-1], "the model is given the page's text with the picture"
+        assert f["after"] == p["lines"][-1]["id"], "it stands after the last line above it"
+        r = cl.get(f"/api/docs/{d['id']}/pages/1/figures/{f['id']}.jpg?t={app.token}", headers=H)
+        assert r.status_code == 200 and r.data[:2] == b"\xff\xd8"
+        # the person's caption stands; a figure taken off is not found again
+        cl.post(f"/api/docs/{d['id']}/pages/1/figures", headers=H, json={"action": "caption", "id": f["id"], "caption": "Vista de Toledo"})
+        assert get(d["id"])["pages"][0]["figures"][0]["caption_from"] == "you"
+        # exports: inline, appendix, off; pictures as files and as one sheet, with their metadata
+        md = cl.post(f"/api/docs/{d['id']}/export", headers=H, json={"format": "md", "figs": "inline"}).get_data(as_text=True)
+        assert "*[Figure 1: Vista de Toledo]*" in md and md.index("long-handled hoe") < md.index("Figure 1"), md
+        md = cl.post(f"/api/docs/{d['id']}/export", headers=H, json={"format": "md", "figs": "appendix"}).get_data(as_text=True)
+        assert "(see the appendix)" in md and "## Figures" in md and "**Figure 1** (page 1). Vista de Toledo" in md
+        assert "Figure" not in cl.post(f"/api/docs/{d['id']}/export", headers=H, json={"format": "txt", "figs": "off"}).get_data(as_text=True)
+        dx = cl.post(f"/api/docs/{d['id']}/export", headers=H, json={"format": "docx", "figs": "inline"}).data
+        with zipfile.ZipFile(io.BytesIO(dx)) as z:
+            assert any(n.startswith("word/media/") for n in z.namelist()) and "Vista de Toledo" in z.read("word/document.xml").decode()
+        fz = cl.post(f"/api/docs/{d['id']}/export", headers=H, json={"format": "figzip"}).data
+        with zipfile.ZipFile(io.BytesIO(fz)) as z:
+            names = z.namelist()
+            jpg = [n for n in names if n.endswith(".jpg")]
+            assert len(jpg) == 1 and "figures.json" in names and "figures.csv" in names, names
+            pic = Image.open(io.BytesIO(z.read(jpg[0])))
+            xmp = pic.info.get("xmp") or b""
+            xmp = xmp if isinstance(xmp, bytes) else xmp.encode()
+            assert b"Vista de Toledo" in xmp and b"Grabado, page 1" in xmp and b"written by the editor" in xmp, xmp[:400]
+            assert pic.getexif().get(0x010E).encode("latin-1").decode("utf-8") == "Vista de Toledo"
+            assert json.loads(z.read("figures.json"))[0]["page"] == 1
+        sheet = Image.open(io.BytesIO(cl.post(f"/api/docs/{d['id']}/export", headers=H, json={"format": "figgrid"}).data))
+        sx = sheet.info.get("xmp") or b""
+        assert sheet.format == "JPEG" and b"Vista de Toledo" in (sx if isinstance(sx, bytes) else sx.encode())
+        pv = cl.get(f"/api/docs/{d['id']}/preview?all=1&figs=inline", headers=H).get_json()
+        assert any(b["type"] == "figure" for b in pv["sheets"][0]["blocks"]) and pv["figures"][0]["caption"] == "Vista de Toledo"
+        cl.post(f"/api/docs/{d['id']}/pages/1/figures", headers=H, json={"action": "remove", "id": f["id"]})
+        cl.post(f"/api/docs/{d['id']}/jobs", headers=H, json={"kind": "figures"})
+        wait_for(lambda: (get(d["id"]).get("jobs") or {}).get("figures", {}).get("state") == "done", "finding the figures again", 30)
+        assert not get(d["id"])["pages"][0].get("figures"), "a picture taken off is not found again"
+        # an area marked as a picture by the person: framed, and captioned by the model
+        r = cl.post(f"/api/docs/{d['id']}/pages/1/figures", headers=H, json={"action": "add", "box": {"x0": 150, "y0": 780, "x1": 850, "y1": 975}})
+        assert r.status_code == 200
+        wait_for(lambda: (get(d["id"])["pages"][0].get("figures") or [{}])[0].get("caption"), "the marked figure's caption", 30)
+        assert get(d["id"])["pages"][0]["figures"][0]["by"] == "you"
+        # marginal notes: part of a line made a note, its number where the words were; then moved
+        lid = p["lines"][1]["id"]                        # "Sowed 24 rows of the heirloom beans,"
+        text = get(d["id"])["pages"][0]["lines"][1]["text"]
+        a = text.index("of the heirloom")
+        r = cl.post(f"/api/docs/{d['id']}/pages/1/lines/{lid}/carve", headers=H, json={"start": a, "end": len(text) - 1}).get_json()
+        lines = r["doc"]["pages"][0]["lines"]
+        note = next(l for l in lines if l["id"] == r["made"][0])
+        assert note["role"] == "margin" and note["text"] == "of the heirloom beans" and note["anchor"] == {"line": lid, "at": a - 1}, note
+        left = next(l for l in lines if l["id"] == lid)
+        assert left["text"] == "Sowed 24 rows," and len(r["made"]) == 1, "the comma left over stays with its line"
+        md = cl.post(f"/api/docs/{d['id']}/export", headers=H, json={"format": "md", "figs": "off"}).get_data(as_text=True)
+        assert "Sowed 24 rows[^1]," in md and "[^1]: of the heirloom beans" in md, md
+        target = lines[0]["id"]
+        cl.post(f"/api/docs/{d['id']}/pages/1/lines/{note['id']}", headers=H, json={"action": "anchor", "line": target, "at": 5})
+        md = cl.post(f"/api/docs/{d['id']}/export", headers=H, json={"format": "md", "figs": "off"}).get_data(as_text=True)
+        assert "March[^1] 14" in md, md
+        # several note lines back into the text at once
+        two = [note["id"], lines[2]["id"]]
+        cl.post(f"/api/docs/{d['id']}/pages/1/lines", headers=H, json={"changes": [{"id": two[1], "action": "format", "role": "margin", "grp": "g1"}]})
+        cl.post(f"/api/docs/{d['id']}/pages/1/lines", headers=H, json={"changes": [{"id": i, "action": "format", "role": "text"} for i in two]})
+        back = {l["id"]: l for l in get(d["id"])["pages"][0]["lines"]}
+        assert all(back[i]["role"] == "text" and "anchor" not in back[i] for i in two)
+        # turned: an automatic fold mask is dropped, the person's is turned with the page, and the page is read again
+        app.store.mutate(d["id"], lambda doc: doc["pages"][0].update(masks=[{"x0": 0, "y0": 0, "x1": 80, "y1": 1000, "pts": [[0, 0], [80, 0], [80, 1000], [0, 1000]], "by": "auto"},
+                                                                          {"x0": 900, "y0": 0, "x1": 1000, "y1": 100, "pts": [[900, 0], [1000, 0], [1000, 100], [900, 100]], "by": "user"}]))
+        app.store.mutate(d["id"], lambda doc: [ln.update(status="ok") for ln in doc["pages"][0]["lines"]])
+        r = cl.post(f"/api/docs/{d['id']}/pages/1/turn", headers=H, json={"deg": 180}).get_json()
+        q = r["doc"]["pages"][0]
+        assert [m["by"] for m in q["masks"]] == ["user"] and q["masks"][0]["x1"] <= 100 and q["masks"][0]["y0"] >= 900, q["masks"]
+        assert q["state"] == "waiting" and not q.get("figures"), "transcribed the wrong way up: read again, pictures looked for again"
+        ok("figures: found, captioned from the page or by the model, edited, exported inline or in an appendix, and as files with their metadata; "
+           "notes cut from part of a line and placed anywhere; a turned page drops its automatic masks and is read again")
+    finally:
+        app.engine.shutdown()
+        srv.shutdown()
+
+
 if __name__ == "__main__":
     # Checks that cannot run on Windows as written. The code they cover is the same on every system and is
     # checked by the Mac builds; what is NOT checked on Windows is starting and stopping the real llama-server there.
@@ -2110,7 +2249,7 @@ if __name__ == "__main__":
     skipped = []
     for fn in (test_squeezer, test_client_modes, test_free_mode_parse, test_line_logic, test_line_boxes, test_reflow_rules,
                test_structure_in_parts, test_temperature_limit, test_no_model_yet, test_runaway_recovery, test_app_flow,
-               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all, test_delete_models_and_uninstall, test_regularise, test_model_tasks):
+               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all, test_delete_models_and_uninstall, test_regularise, test_model_tasks, test_figures_and_notes):
         if os.name == "nt" and fn in POSIX_ONLY:
             # said out loud, never silently: this check is not run on Windows, and the reason
             skipped.append(fn.__name__)

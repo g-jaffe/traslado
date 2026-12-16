@@ -1092,3 +1092,45 @@ body.sizing { cursor: col-resize; user-select: none; -webkit-user-select: none; 
 .taskrow.off b { color: var(--ink3, #888); }
 .switch { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
 .taskrow.off .switch span { color: var(--red-ink); }
+
+/* marginal notes' numbers in the page text can be dragged to where the note belongs */
+.flow .fnm.mv { cursor: grab; border-radius: 3px; touch-action: none; }
+.flow .fnm.mv:hover { background: #EDE4FD; }
+.flow .fnm.dragging { opacity: .35; }
+.fnghost { position: fixed; z-index: 100; pointer-events: none; font: 700 12px/1 var(--sans, sans-serif); color: #fff; background: #7C3AED;
+  border-radius: 9px; padding: 3px 6px; box-shadow: 0 2px 8px rgba(0,0,0,.25); }
+
+/* pictures in the export preview */
+.segrow { display: flex; gap: 6px; }
+.opt.slim { padding: 7px 4px; flex: 1 1 0; min-width: 0; text-align: center; white-space: nowrap; }
+.opt.slim b { font-size: 12.5px; }
+.pfig { margin: 14px 0; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.pfig img { max-width: 80%; max-height: 360px; border: 1px solid var(--line2); }
+.pfig figcaption { font-size: 13px; color: var(--ink2); text-align: center; max-width: 80%; }
+.pfref { font-size: 13px; font-style: italic; color: var(--ink3); }
+.figgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 16px; }
+.figgrid figure { margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.figgrid img { width: 100%; aspect-ratio: 1; object-fit: contain; background: var(--bar); border: 1px solid var(--line2); border-radius: 6px; }
+.figgrid figcaption { font-size: 12.5px; color: var(--ink2); display: flex; flex-direction: column; gap: 2px; }
+.figgrid figcaption small { color: var(--ink3); font-size: 11px; word-break: break-all; }
+.figgrid.sheet { background: #fff; padding: 16px; border: 1px solid var(--line2); }
+
+/* figures: a light frame on the scan, the caption on hover, a reference in the page text */
+.figbox { position: absolute; border: 1.5px solid rgba(37, 99, 235, .45); border-radius: 3px; background: rgba(37, 99, 235, .035); cursor: pointer; z-index: 3; }
+.figbox:hover, .figbox.on { border-color: rgba(37, 99, 235, .85); background: rgba(37, 99, 235, .07); }
+.figbox.whole { inset: 4px; }
+.figlab { position: absolute; left: 4px; top: 4px; font: 600 11px/1 var(--sans, sans-serif); color: #1e40af; background: rgba(255,255,255,.88); border-radius: 4px; padding: 3px 5px; pointer-events: none; }
+.figtip { position: absolute; left: 0; min-width: 180px; max-width: min(380px, 90vw); background: #1d1d1f; color: #fff; font-size: 12.5px; line-height: 1.4;
+  padding: 7px 9px; border-radius: 7px; box-shadow: 0 4px 14px rgba(0,0,0,.22); opacity: 0; pointer-events: none; transition: opacity .12s; z-index: 5; }
+.figtip.below { top: calc(100% + 6px); } .figtip.above { bottom: calc(100% + 6px); }
+.figbox:hover .figtip { opacity: 1; }
+.figbox.on .figtip { display: none; }
+.figpop { position: absolute; left: 0; width: min(340px, 90vw); background: var(--bg); border: 1px solid var(--line2); border-radius: 10px; padding: 10px;
+  box-shadow: 0 8px 24px rgba(0,0,0,.16); display: flex; flex-direction: column; gap: 8px; cursor: default; z-index: 6; }
+.figpop.below { top: calc(100% + 6px); } .figpop.above { bottom: calc(100% + 6px); }
+.figpop textarea { width: 100%; font: inherit; font-size: 13.5px; resize: vertical; }
+.flow .figrow { margin: 6px 0; user-select: none; -webkit-user-select: none; }
+.figref { display: inline-flex; align-items: center; gap: 5px; font: 600 12px/1 var(--sans, sans-serif); color: #1e40af; background: #EEF3FE; border: 1px solid #C9D8FB;
+  border-radius: 6px; padding: 5px 8px; margin-right: 6px; cursor: pointer; }
+.figref:hover { background: #E1EAFD; }
+.flow .capl { font-style: italic; color: var(--ink2); }

@@ -19,6 +19,9 @@ from . import download
 from . import embed
 from . import hardware
 from . import layout
+from . import pipeline
+from . import figures as figures_mod
+from . import figexport
 from .llama_runtime import find_llama_server
 from . import update
 import webbrowser
@@ -702,6 +705,98 @@ def create_app(settings=None, store=None, engine=None):
         store.mutate(doc_id, change)
         return send_doc(doc_id)
 
+    @app.get("/api/docs/<doc_id>/pages/<int:n>/figures/<fid>.jpg")
+    def figure_image(doc_id, n, fid):
+        """One picture cut out of its page."""
+        doc = store.get(doc_id)
+        if doc is None or not 1 <= n <= len(doc["pages"]):
+            abort(404)
+        fig = next((f for f in doc["pages"][n - 1].get("figures") or [] if f["id"] == fid), None)
+        if fig is None:
+            abort(404)
+        from PIL import Image
+        with Image.open(store.page_path(doc_id, n)) as im:
+            cut = figures_mod.crop(im, fig)
+        if request.args.get("small"):
+            cut.thumbnail((480, 480))
+        buf = io.BytesIO()
+        cut.save(buf, "JPEG", quality=90)
+        r = send_file(io.BytesIO(buf.getvalue()), mimetype="image/jpeg")
+        r.headers["Cache-Control"] = "no-cache"
+        return r
+
+    @app.post("/api/docs/<doc_id>/pages/<int:n>/figures")
+    def figure_change(doc_id, n):
+        """A picture on a page: its caption written by the person ("caption"), taken off as not a picture ("remove";
+        it is not found again), an area marked as a picture ("add", with box), or a caption asked of the model
+        again ("ask")."""
+        body = request.get_json(force=True) or {}
+        action, fid, who = body.get("action"), body.get("id"), settings.who
+        out = {}
+
+        def change(d):
+            q = d["pages"][n - 1]
+            figs = q.setdefault("figures", [])
+            fig = next((f for f in figs if f["id"] == fid), None)
+            if action == "add":
+                b = body.get("box") or {}
+                try:
+                    box = {k: max(0, min(1000, int(b[k]))) for k in ("x0", "y0", "x1", "y1")}
+                except (KeyError, TypeError, ValueError):
+                    return "Draw the area of the picture."
+                if box["x1"] - box["x0"] < 10 or box["y1"] - box["y0"] < 10:
+                    return "Draw the area of the picture."
+                q["fig_drop"] = [x for x in q.get("fig_drop") or [] if figures_mod.overlap(x, box) <= 0.5]
+                figs[:] = [f for f in figs if figures_mod.overlap(f, box) <= 0.6]
+                new = dict(box, id="f" + secrets.token_hex(3), whole=False, by="you")
+                lines = q.get("lines") or []
+                text, ids = figures_mod.match_caption(new, lines, len(figs) + 1)
+                new.update(caption=text, caption_from="page" if text else "", cap_lines=ids, after=figures_mod.after_line(new, lines))
+                for ln in lines:
+                    if ln["id"] in ids:
+                        ln["cap"] = new["id"]
+                figs.append(new)
+                figs.sort(key=lambda f: (f["y0"], f["x0"]))
+                out["id"], out["ask"] = new["id"], not text
+            elif fig is None:
+                return "That picture is no longer on the page."
+            elif action == "caption":
+                text = " ".join(str(body.get("caption") or "").split())[:300]
+                fig.update(caption=text, caption_from="you" if text else "")
+                out["ask"] = not text
+            elif action == "remove":
+                if fig.get("by") != "you":
+                    q.setdefault("fig_drop", []).append({k: fig[k] for k in ("x0", "y0", "x1", "y1")})
+                figs.remove(fig)
+                for ln in q.get("lines") or []:
+                    if ln.get("cap") == fid:
+                        ln.pop("cap", None)
+            elif action == "ask":
+                fig.update(caption="", caption_from="")
+                out["ask"] = True
+            else:
+                return "Unknown change."
+            d["history"].append(new_event(who, "figure", page=n, rev=q.get("rev"), data={"action": action, "id": out.get("id") or fid,
+                                                                                          "caption": body.get("caption")}))
+        problem = store.mutate(doc_id, change)
+        if problem:
+            return jsonify(error=problem), 400
+        if out.get("ask"):
+            # the model writes the caption: a small job for this page, in line with the rest of the work
+            def queue(d):
+                jobs = d.setdefault("jobs", {})
+                j = jobs.get("figures")
+                if j and j.get("state") in ("queued", "working"):
+                    if n not in (j.get("todo") or []):
+                        j["todo"] = (j.get("todo") or []) + [n]
+                        j["total"] = int(j.get("total") or 0) + 1
+                    return
+                jobs["figures"] = {"id": secrets.token_hex(4), "kind": "figures", "state": "queued", "who": who, "error": "", "done": 0,
+                                   "total": 1, "todo": [n], "acc": [], "qat": time.time()}
+            store.mutate(doc_id, queue)
+            engine.poke()
+        return send_doc(doc_id)
+
     @app.get("/api/docs/<doc_id>/pages/<int:n>/image")
     def page_image(doc_id, n):
         p = store.page_path(doc_id, n, thumb=bool(request.args.get("thumb")))
@@ -754,20 +849,22 @@ def create_app(settings=None, store=None, engine=None):
         size = store.turn_page(doc_id, n, deg)
         who = settings.who
 
+        again = {"yes": False}
+
         def change(d):
             q = d["pages"][n - 1]
-            q["img"] = int(q.get("img") or 0) + 1
-            q["w"], q["h"] = size
-            q["masks"] = layout.turn_masks(q.get("masks") or [], deg)
-            q["boxes"], q["columns"] = None, []
-            for ln in q.get("lines") or []:
-                for k in ("top", "bottom", "left", "right"):
-                    ln.pop(k, None)
+            worked = pipeline.turned(q, deg, size)
+            if q.get("state") in ("ready", "error") and q.get("lines") and not worked:
+                # its text was read from the picture the wrong way round: read again; text the person worked on stays
+                requeue(q)
+                again["yes"] = True
             reg = dict(q.get("reg") or {"picture": False}, by="you")
             reg["turn"] = (int(reg.get("turn") or 0) + deg) % 360
             q["reg"] = reg
             d["history"].append(new_event(who, "turned", page=n, rev=q.get("rev"), data={"deg": deg}))
         store.mutate(doc_id, change)
+        if again["yes"]:
+            engine.poke()
         return send_doc(doc_id)
 
     @app.post("/api/docs/<doc_id>/pages/<int:n>/bookmark")
@@ -925,7 +1022,7 @@ def create_app(settings=None, store=None, engine=None):
         body = request.get_json(force=True) or {}
         kind = body.get("kind")
         who = settings.who
-        if kind not in ("vocab", "tag", "search", "title", "compare", "survey"):
+        if kind not in ("vocab", "tag", "search", "title", "compare", "survey", "figures"):
             return jsonify(error="Unknown kind of work."), 400
         need = {"vocab": "keywords", "tag": "keywords", "search": "ask"}.get(kind)
         if need and not engine.task_on(need):
@@ -941,6 +1038,10 @@ def create_app(settings=None, store=None, engine=None):
                 return jsonify(error="Type what to look for."), 400
         elif kind == "survey":
             job.update(count=max(1, min(12, int(body.get("count") or 6))))
+        elif kind == "figures":
+            pages = [int(x) for x in body.get("pages") or [] if str(x).isdigit()]
+            if pages:
+                job["todo"], job["total"] = pages, len(pages)
         elif kind == "compare":
             # models on this computer, each transcribing a few checked pages: only with the engine the app runs itself
             if settings.get()["backend"].get("mode") != "managed" or not find_llama_server()[0]:
@@ -1330,6 +1431,63 @@ def create_app(settings=None, store=None, engine=None):
             return jsonify(error=problem), 409
         return send_doc(doc_id, made=made["id"])
 
+    @app.post("/api/docs/<doc_id>/pages/<int:n>/lines/<int:lid>/carve")
+    def carve_line(doc_id, n, lid):
+        """Part of a line made a marginal note: the words from start to end (character places in the line's text)
+        become a note of their own, its number standing where they were cut out; the words before and after stay
+        in the text, as one line or two."""
+        body = request.get_json(force=True) or {}
+        who = settings.who
+        made = {}
+
+        def change(d):
+            p = d["pages"][n - 1]
+            ln = next((x for x in p["lines"] if x["id"] == lid), None)
+            if ln is None or ln.get("role") == "margin":
+                return "Only part of a line of the text can be made a note."
+            text = ln["text"]
+            try:
+                a, b = sorted((max(0, min(len(text), int(body.get("start")))), max(0, min(len(text), int(body.get("end"))))))
+            except (TypeError, ValueError):
+                return "Select the words to make a note."
+            part, left, right = text[a:b].strip(), text[:a].rstrip(), text[b:].lstrip()
+            if left and right and not any(ch.isalnum() for ch in right):
+                left, right = left + right, ""                 # a comma or full stop left over stays with its line
+            mark_at = len(text[:a].rstrip())
+            if not part:
+                return "Select the words to make a note."
+            if not left and not right:
+                return "That is the whole line: make the line a marginal note instead."
+            top = max(x["id"] for x in p["lines"])
+            at = p["lines"].index(ln)
+            note = dict(ln, id=top + 1, draft=part, text=part, status="edited", suggest=None, role="margin", indent=0, box_ok=False,
+                        grp="c" + secrets.token_hex(3))
+            note.pop("pin", None)
+            news = [note]
+            if left:
+                was = dict(ln)
+                ln.update(text=left, status="edited")
+                note["anchor"] = {"line": ln["id"], "at": mark_at}
+                if right:
+                    rest = dict(was, id=top + 2, draft=right, text=right, status="edited", suggest=None, role="text", indent=0, box_ok=False)
+                    p["lines"].insert(at + 1, rest)
+                    news.append(rest)
+                p["lines"].insert(at + 1, note)
+            else:
+                ln.update(text=right, status="edited")
+                note["anchor"] = {"line": ln["id"], "at": 0}
+                p["lines"].insert(at, note)
+            ev = new_event(who, "region", page=n, rev=p.get("rev"),
+                           data={"box": None, "lines": [dict(ln)] + [dict(x) for x in news], "removed": [lid], "from": text[:1000],
+                                 "text": f"{left} [{part}] {right}"[:1000], "rid": p.get("rid") or ""})
+            p.setdefault("regions", []).append(ev["id"])
+            d["history"].append(ev)
+            made["ids"] = [x["id"] for x in news]
+        problem = store.mutate(doc_id, change)
+        if problem:
+            return jsonify(error=problem), 409
+        return send_doc(doc_id, made=made["ids"])
+
     def change_line(d, n, lid, body, who):
         """One decision on one line. "set" puts a text and status back exactly: it is how undo and redo are done."""
         p = d["pages"][n - 1]
@@ -1358,8 +1516,24 @@ def create_app(settings=None, store=None, engine=None):
                 ln["grp"] = str(body.get("grp") or "")[:24] if body["role"] == "margin" else ""
                 if body["role"] != "margin":
                     ln.pop("pin", None)
+                    ln.pop("anchor", None)
             if body.get("indent") is not None:
                 ln["indent"] = fmt_indent(body.get("indent"))
+        elif action == "anchor":                       # where a marginal note's number stands in the text: a line, and a place in it
+            if ln.get("role") == "margin":
+                target = next((x for x in p["lines"] if x["id"] == body.get("line") and x.get("role") != "margin"), None)
+                was = ln.get("anchor")
+                if target is None:
+                    ln.pop("anchor", None)
+                else:
+                    try:
+                        at = max(0, min(len(target["text"]), int(body.get("at"))))
+                    except (TypeError, ValueError):
+                        at = None
+                    ln["anchor"] = {"line": target["id"], "at": at}
+                if ln.get("anchor") != was:
+                    d["history"].append(new_event(who, "anchor", page=n, line=lid, rev=p.get("rev"),
+                                                  data={"anchor": ln.get("anchor"), "from": was, "rid": p.get("rid") or ""}))
         elif action == "reopen":
             ln["text"] = ln["draft"]
             ln["status"] = "flag" if (ln.get("suggest") or "[unclear]" in ln["draft"].lower()) else "ok"
@@ -1445,14 +1619,16 @@ def create_app(settings=None, store=None, engine=None):
         earlier = sum(exporter.note_count(q) for q in doc["pages"][:n - 1])
         sheets = None
         if request.args.get("all") == "1":           # the whole document, page by page, for the scrolling preview
+            figs = request.args.get("figs") or "inline"
             sheets = [dict(sh, w=p.get("w") or 0, h=p.get("h") or 0, layer=exporter.text_layer(p, plain)) for sh, p in
-                      zip(exporter.document_blocks(doc, request.args.get("layout") or "reflow", plain), doc["pages"])]
+                      zip(exporter.document_blocks(doc, request.args.get("layout") or "reflow", plain, "[{}]", figs), doc["pages"])]
         return jsonify(blocks=exporter.page_blocks(page, request.args.get("layout") or "reflow", plain, secs, earlier), page=n, sheets=sheets,
                        pages=len(doc["pages"]), unreviewed=exporter.unreviewed_count(doc), name=doc["name"],
                        period=bool((doc.get("options") or {}).get("period")),
                        ready=sum(1 for p in doc["pages"] if p.get("state") == "ready"),
                        changes=sum(1 for e in doc["history"] if e.get("kind") in ("line", "checked", "outline", "rename")),
-                       people=people)
+                       people=people, figures=[{"num": it["num"], "page": it["page"], "id": it["fig"]["id"], "caption": it["fig"].get("caption") or "",
+                                                "from": it["fig"].get("caption_from") or ""} for it in figexport.doc_figures(doc)])
 
     @app.post("/api/docs/<doc_id>/export")
     def do_export(doc_id):
@@ -1469,7 +1645,7 @@ def create_app(settings=None, store=None, engine=None):
                 doc = store.get(doc_id)
             data, name, mime = exporter.export(doc, store, fmt, body.get("layout") or "reflow",
                                                bool(body.get("mark", True)), bool(body.get("images")),
-                                               bool(body.get("plain")), settings.who, source=source)
+                                               bool(body.get("plain")), settings.who, source=source, figs=body.get("figs") or "inline")
         except Exception:
             log.exception("export failed")
             return jsonify(error="The export could not be written."), 500

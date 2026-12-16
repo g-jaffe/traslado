@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 
-from . import detect, ingest, keychain, layout, models, modeltest, outline, schemas, tags, thermal
+from . import detect, figures, ingest, keychain, layout, models, modeltest, outline, schemas, tags, thermal
 from .llama_runtime import ManagedServer, find_llama_server
 from . import hardware
 from . import regularise
@@ -301,6 +301,35 @@ def survey_summary(pages):
             "facing_strip": count(lambda v: v.get("facing_strip")), "turned": count(lambda v: v.get("way") not in (None, "upright")),
             "columns": max(int(v.get("columns") or 1) for v in seen), "margin_notes": count(lambda v: v.get("margin_notes")),
             "footnotes": count(lambda v: v.get("footnotes")), "pictures": count(lambda v: v.get("picture"))}
+
+
+TOUCHED = ("fixed", "kept", "edited")      # line states that record a decision by the person
+
+
+def turned(q, deg, size):
+    """A page's record after its picture was turned deg anticlockwise (the picture itself is turned by the store).
+    The person's masks turn with it. Masks found automatically (the fold of a book) are dropped: they were found on
+    the picture the wrong way round, and the fold is looked for again before the page is next transcribed. Line
+    places and the boxes and columns found on the picture are dropped too. -> was the page's text worked on by the
+    person (then it is not transcribed again by itself)?"""
+    q["img"] = int(q.get("img") or 0) + 1                  # the picture changed: the screen fetches it again
+    q["w"], q["h"] = size
+    q["masks"] = layout.turn_masks([m for m in q.get("masks") or [] if m.get("by") != "auto"], deg)
+    q["boxes"], q["columns"] = None, []
+    q.pop("figures", None)                                 # looked for again on the picture as it now is
+    q.pop("fig_drop", None)
+    for ln in q.get("lines") or []:
+        for k in ("top", "bottom", "left", "right"):
+            ln.pop(k, None)
+    return any(ln.get("status") in TOUCHED for ln in q.get("lines") or [])
+
+
+def read_again(q, who_asked=None):
+    """Send a page back to be transcribed from the start (its text came from the picture the wrong way round)."""
+    pins = [ln for ln in q.get("lines") or [] if ln.get("pin")]
+    q.update(state="waiting", lines=pins, error="", checked=False, stats={}, boxes=None, tags=[], tagged=0)
+    if who_asked:
+        q.update(who_asked)
 
 
 class Engine:
@@ -831,13 +860,7 @@ class Engine:
             q = d["pages"][n - 1]
             q["reg"] = reg
             if size:
-                q["img"] = int(q.get("img") or 0) + 1              # the picture changed: the screen fetches it again
-                q["w"], q["h"] = size
-                q["masks"] = layout.turn_masks(q.get("masks") or [], turn)
-                q["boxes"], q["columns"] = None, []
-                for ln in q.get("lines") or []:              # their places were on the picture as it was
-                    for k in ("top", "bottom", "left", "right"):
-                        ln.pop(k, None)
+                turned(q, turn, size)
                 d["history"].append(new_event("", "turned", page=n, rev=q.get("rev"), data={"deg": turn, "auto": True}))
         self.store.mutate(doc_id, save)
         return reg
@@ -892,6 +915,7 @@ class Engine:
             self.live = {"doc": doc_id, "page": n, "lines": [ln["text"] for ln in lines]}
             boxes = "image" if any(ln.get("top") is not None for ln in lines) else None
             self._save_read(doc_id, n, lines, boxes, info, cols)
+            self._figures(client, doc_id, n, cols)
             return
         instruction = (schemas.READ_INSTRUCTION.format(guess=schemas.guess_line(opts)) + "\n\n" + schemas.doc_context(opts)
                        + schemas.page_note(doc["pages"][n - 1].get("note")))
@@ -918,6 +942,112 @@ class Engine:
         margin_from_boxes(lines)
         indent_from_boxes(lines)
         self._save_read(doc_id, n, lines, boxes, info, [])
+        self._figures(client, doc_id, n, [])
+
+    def _figures(self, client, doc_id, n, cols):
+        """After a page is transcribed: the pictures on it (app/figures.py), each with its caption: the one printed
+        with it, else one the model writes from the picture and the text around it. Pictures the person removed
+        stay removed; ones they marked, and captions they or the model wrote, are kept."""
+        doc = self.store.get(doc_id)
+        if not doc:
+            return
+        p = doc["pages"][n - 1]
+        if p.get("state") not in ("checking", "ready") or (doc.get("options") or {}).get("figures", "on") == "off":
+            return
+        path, masks = self.store.page_path(doc_id, n), p.get("masks")
+        key = ("figs", doc_id, n, self._picture_sig(path), json.dumps(masks or [], sort_keys=True), json.dumps(cols or []))
+        if key not in self._seen:
+            try:
+                from PIL import Image
+                with Image.open(path) as im:
+                    found = figures.find(im, masks=masks, cols=cols if len(cols or []) >= 2 else None)
+            except Exception:
+                log.exception("page %s: pictures could not be looked for", n)
+                found = []
+            self._remember(key, found)
+        found = [dict(f) for f in self._seen[key]]
+        made = {}
+
+        def place(d):
+            q = d["pages"][n - 1]
+            old = q.get("figures") or []
+            dropped = q.get("fig_drop") or []
+            keep = [f for f in old if f.get("by") == "you"]          # marked by the person
+            for f in found:
+                if any(figures.overlap(f, x) > 0.5 for x in dropped + keep):
+                    continue
+                was = next((x for x in old if x.get("by") != "you" and figures.overlap(f, x) > 0.6), None)
+                g = {"id": was["id"] if was else "f" + uuid.uuid4().hex[:6], "x0": f["x0"], "y0": f["y0"], "x1": f["x1"], "y1": f["y1"],
+                     "whole": bool(f.get("whole")), "by": "auto"}
+                if was and was.get("caption_from") in ("model", "you"):
+                    g.update(caption=was.get("caption", ""), caption_from=was["caption_from"])
+                keep.append(g)
+            keep.sort(key=lambda f: (f["y0"], f["x0"]))
+            lines = q.get("lines") or []
+            for ln in lines:
+                ln.pop("cap", None)
+            for f in keep:
+                if f.get("caption_from") not in ("model", "you"):
+                    text, ids = figures.match_caption(f, lines, len(keep))
+                    f.update(caption=text, caption_from="page" if text else "", cap_lines=ids)
+                    for ln in lines:
+                        if ln["id"] in ids:
+                            ln["cap"] = f["id"]
+                f["after"] = figures.after_line(f, lines)
+            q["figures"] = keep
+            made["todo"] = [f["id"] for f in keep if not f.get("caption")]
+        self.store.mutate(doc_id, place)
+        for fid in made.get("todo") or []:
+            self._caption(client, doc_id, n, fid)
+
+    def _caption(self, client, doc_id, n, fid):
+        """The model writes a caption for one picture, from the picture and the text of this page and the pages before
+        it, as much of it as fits."""
+        doc = self.store.get(doc_id)
+        fig = next((f for f in (doc or {"pages": []})["pages"][n - 1].get("figures") or [] if f["id"] == fid), None)
+        if not fig:
+            return
+        from PIL import Image
+        import io as _io
+        with Image.open(self.store.page_path(doc_id, n)) as im:
+            cut = figures.crop(im, fig)
+        cut.thumbnail((1024, 1024))
+        buf = _io.BytesIO()
+        cut.save(buf, "JPEG", quality=88)
+        adv = self.settings.get()["advanced"]
+        room = max(2000, int(adv.get("ctx") or 16384) - 3500) * 3            # characters of text that fit beside the image
+        parts = []
+        for q in reversed(doc["pages"][:n]):
+            text = " ".join(ln["text"] for ln in q.get("lines") or [] if ln.get("role") != "margin" and (ln.get("text") or "").strip())
+            if not text:
+                continue
+            piece = f"=== PAGE {q['n']}{' (the page the picture is on)' if q['n'] == n else ''} ===\n{text}"
+            if sum(len(x) for x in parts) + len(piece) > room:
+                if not parts:
+                    parts.append(piece[:room])
+                break
+            parts.append(piece)
+        tail = "THE TEXT AROUND THE PICTURE:\n" + "\n\n".join(reversed(parts)) if parts else "There is no text on this page or the pages before it."
+        self._set("working", "Writing a caption for a picture", doc_id, n, "caption")
+        try:
+            data, info = self._call(lambda: client.structured("caption", schemas.CAPTION_SCHEMA, schemas.CAPTION_INSTRUCTION, buf.getvalue(), tail,
+                                                              schemas.SYSTEM, bool(adv.get("short_keys")), 300, self.halt))
+        except LLMError as e:
+            if str(e) == "stopped":
+                raise
+            log.warning("page %s: no caption for a picture (%s)", n, e)
+            return
+        finally:
+            self._set("idle", "")
+        text = " ".join(str(data.get("caption") or "").split())[:300]
+        if not text:
+            return
+
+        def save(d):
+            for f in d["pages"][n - 1].get("figures") or []:
+                if f["id"] == fid and f.get("caption_from") != "you":
+                    f.update(caption=text, caption_from="model")
+        self.store.mutate(doc_id, save)
 
     def _save_read(self, doc_id, n, lines, boxes, info, cols):
         """Put a page's new transcription in place and pass it on to the check."""
@@ -1120,6 +1250,19 @@ class Engine:
         if last:
             self._apply_survey(doc_id)
 
+    def _figures_job(self, client, doc_id, doc, job, update):
+        """One step of "find the pictures": one transcribed page, its pictures found and the ones with no printed
+        caption given one by the model."""
+        if job.get("todo") is None:
+            pick = [p["n"] for p in doc["pages"] if p.get("state") == "ready"]
+            update(lambda d, j: j.update(state="working", todo=pick, total=len(pick), done=0) if pick else j.update(state="done", todo=[]))
+            return
+        n = job["todo"][0]
+        self._set("working", f"Finding pictures: page {n}", doc_id, n, "job")
+        cols = [tuple(c) for c in doc["pages"][n - 1].get("columns") or []]
+        self._figures(client, doc_id, n, cols)
+        update(lambda d, j: j.update(todo=j["todo"][1:], done=j["done"] + 1, **({"state": "done"} if len(j["todo"]) == 1 else {})))
+
     def _apply_survey(self, doc_id):
         """Pages the detector was unsure of, already turned: turned round when the model saw them the other way."""
         doc = self.store.get(doc_id) or {}
@@ -1135,13 +1278,9 @@ class Engine:
 
                 def change(d, n=p["n"], deg=deg, size=size, want=want):
                     q = d["pages"][n - 1]
-                    q["img"] = int(q.get("img") or 0) + 1
-                    q["w"], q["h"] = size
-                    q["masks"] = layout.turn_masks(q.get("masks") or [], deg)
-                    q["boxes"], q["columns"] = None, []
-                    for ln in q.get("lines") or []:
-                        for k in ("top", "bottom", "left", "right"):
-                            ln.pop(k, None)
+                    worked = turned(q, deg, size)
+                    if q.get("state") in ("ready", "error") and q.get("lines") and not worked:
+                        read_again(q)                      # transcribed the wrong way up: transcribed again
                     q["reg"] = dict(q["reg"], turn=want, how="model")
                     d["history"].append(new_event("", "turned", page=n, rev=q.get("rev"), data={"deg": deg, "auto": True}))
                 self.store.mutate(doc_id, change)
@@ -1178,6 +1317,9 @@ class Engine:
                 return
             if kind == "survey":
                 self._survey(client, doc_id, doc, job, update, adv)
+                return
+            if kind == "figures":
+                self._figures_job(client, doc_id, doc, job, update)
                 return
             if job.get("todo") is None:                # first step: divide the work
                 if hasattr(client, "measure"):          # how long this text really is for this model

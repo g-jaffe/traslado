@@ -76,7 +76,10 @@ def answer(body, st):
     item_keys = list(((props.get(top_key) or {}).get("items") or {}).get("properties") or {})
     weak_at = getattr(st, "weak", False)           # st.weak: the stand-in does poorly at the model test's extra tasks (True, or a set of them)
     weak = weak_at is True
-    if "Ágreda" in prompt and "Build a list of keywords and entities" in prompt:
+    if "Write a caption for it" in prompt:
+        st.caption_calls = getattr(st, "caption_calls", []) + [prompt]
+        data = {top_key: "Una vista de la ciudad, grabada."}
+    elif "Ágreda" in prompt and "Build a list of keywords and entities" in prompt:
         found = [] if weak or "keywords" in (weak_at or ()) else [("María de Jesús de Ágreda", "person"), ("Felipe IV", "person"), ("Ágreda", "place"), ("Cataluña", "place")]
         data = {top_key: [dict(zip(item_keys, f)) for f in found]}
     elif "a vision or mystical experience" in prompt:

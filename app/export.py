@@ -9,9 +9,10 @@ import io
 import os
 import re
 
-MIME = {"md": "text/markdown", "txt": "text/plain", "traslado": "application/zip",
+MIME = {"md": "text/markdown", "txt": "text/plain", "traslado": "application/zip", "figzip": "application/zip", "figgrid": "image/jpeg",
         "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "pdf": "application/pdf"}
-NAMES = {"md": "Markdown", "txt": "Plain text", "docx": "Word", "pdf": "Searchable PDF", "traslado": "Traslado file"}
+NAMES = {"md": "Markdown", "txt": "Plain text", "docx": "Word", "pdf": "Searchable PDF", "traslado": "Traslado file",
+         "figzip": "Pictures, one file each", "figgrid": "Pictures on one sheet"}
 
 
 _SUPPLIED = re.compile(r"\[(?!unclear\])([^\]\[\s]{1,14})\]", re.I)
@@ -49,9 +50,13 @@ def note_anchors(lines):
     """Marginal notes -> {note line id: id of the line of the text it belongs to}: the line it is level with on
     the page, or, where positions are not known, the line of text before it (else the one after)."""
     main = [ln for ln in lines if ln.get("role") != "margin" and (ln.get("text") or "").strip()]
+    ids = {m.get("id") for m in main}
     out = {}
     for k, ln in enumerate(lines):
         if ln.get("role") != "margin":
+            continue
+        if (ln.get("anchor") or {}).get("line") in ids:      # placed by the person
+            out[ln["id"]] = ln["anchor"]["line"]
             continue
         placed = [m for m in main if m.get("top") is not None and m.get("bottom") is not None]
         if ln.get("top") is not None and ln.get("bottom") is not None and placed:
@@ -78,15 +83,32 @@ def note_groups(lines):
     return out
 
 
+def with_marks(text, marks, note_mark="[{}]", plain=False):
+    """A line's text with its notes' numbers put in: at the place given for each (a character place in the text),
+    or at the end. plain: expanded abbreviations without their brackets (the numbers keep theirs)."""
+    text = text or ""
+    ends = [k for at, k in marks if at is None or at >= len(text.rstrip())]
+    inside = sorted(((at, k) for at, k in marks if at is not None and at < len(text.rstrip())), reverse=True)
+    for at, k in inside:                                  # from the end, so the earlier places stay right
+        text = text[:at] + "\x00%d\x00" % k + text[at:]
+    text = text.strip()
+    if plain:
+        text = drop_brackets(text)
+    text = re.sub("\x00(\\d+)\x00", lambda m: note_mark.format(int(m.group(1))), text)
+    return text + "".join(note_mark.format(k) for k in ends)
+
+
 def note_count(page):
     return len(note_groups(page.get("lines") or []))
 
 
-def page_blocks(page, layout="reflow", plain=False, sections=None, note_start=0, note_mark="[{}]"):
+def page_blocks(page, layout="reflow", plain=False, sections=None, note_start=0, note_mark="[{}]", figs="off", fig_start=0):
     """One page -> [{type: section|heading|para|item|line, parts: [{text, unreviewed, glue}], level}].
     plain=True writes expanded abbreviations without their brackets. sections: {line id: section} for this
     page; a section's title is written above the line it starts at (or, when that line is the heading itself,
-    the line becomes the section heading)."""
+    the line becomes the section heading). figs: "inline" puts each picture ({"type": "figure"}) after the block
+    of text it stands below on the page; "appendix" puts a reference to it ({"type": "figref"}) there instead;
+    with either, the lines that are a picture's printed caption go with the picture, not in the text."""
     blocks = []
     sections = sections or {}
     fresh = False                      # the next line starts a new block: a section has just begun
@@ -95,17 +117,35 @@ def page_blocks(page, layout="reflow", plain=False, sections=None, note_start=0,
     all_lines = page.get("lines") or []
     notes = note_groups(all_lines)
     number = {g[0]["id"]: note_start + k + 1 for k, g in enumerate(notes)}
-    marks = {}
+    marks = {}                         # line id -> [(place in its text or None for its end, note number)]
+    by_id = {ln.get("id"): ln for ln in all_lines}
     for nid, aid in note_anchors(all_lines).items():
         if nid in number and aid is not None:
-            marks.setdefault(aid, []).append(number[nid])
+            anc = by_id[nid].get("anchor") or {}
+            marks.setdefault(aid, []).append((anc.get("at") if anc.get("line") == aid else None, number[nid]))
+    figlist = sorted(page.get("figures") or [], key=lambda f: (f["y0"], f["x0"])) if figs in ("inline", "appendix") else []
+    nums = {f["id"]: fig_start + k + 1 for k, f in enumerate(figlist)}
+    ids = {ln.get("id") for ln in all_lines}
+    waiting = {}                       # line id -> pictures that stand after it
+    for f in figlist:
+        waiting.setdefault(f.get("after") if f.get("after") in ids else ("end" if f.get("after") is not None else None), []).append(f)
+    due = []
+
+    def put(fs):
+        for f in fs:
+            blocks.append({"type": "figure" if figs == "inline" else "figref", "num": nums[f["id"]], "fig": f, "page": page.get("n"),
+                           "caption": f.get("caption") or ""})
+    put(waiting.get(None, []))
     for ln in all_lines:
         text = (ln.get("text") or "").strip()
-        if plain:
-            text = drop_brackets(text)
-        if not text or ln.get("role") == "margin":
+        if not text or ln.get("role") == "margin" or (figlist and ln.get("cap") in nums):
             continue
-        text += "".join(note_mark.format(k) for k in marks.get(ln.get("id"), []))
+        role0 = ln.get("role") or "text"
+        if due and (layout != "reflow" or role0 in ("para", "item", "heading") or sections.get(ln.get("id"))):
+            put(due)                   # the block the pictures stood after has ended
+            due = []
+        due += waiting.get(ln.get("id"), [])
+        text = with_marks(ln.get("text") or "", marks.get(ln.get("id"), []), note_mark, plain)
         flagged = ln.get("status") == "flag"
         role = ln.get("role") or "text"
         sec = sections.get(ln.get("id"))
@@ -133,6 +173,8 @@ def page_blocks(page, layout="reflow", plain=False, sections=None, note_start=0,
             _join(blocks[-1]["parts"], text, flagged)
         else:
             _join(blocks[-1]["parts"], text, flagged)
+    put(due)
+    put(waiting.get("end", []))
     for g in notes:
         parts = []
         for ln in g:
@@ -142,13 +184,24 @@ def page_blocks(page, layout="reflow", plain=False, sections=None, note_start=0,
     return blocks
 
 
-def document_blocks(doc, layout="reflow", plain=False, note_mark="[{}]"):
+def document_blocks(doc, layout="reflow", plain=False, note_mark="[{}]", figs="off"):
     secs = sections_by_place(doc)
-    out, seen = [], 0
+    out, seen, figs_seen = [], 0, 0
     for p in doc.get("pages") or []:
-        out.append({"n": p["n"], "blocks": page_blocks(p, layout, plain, secs.get(p["n"]), seen, note_mark)})
+        out.append({"n": p["n"], "blocks": page_blocks(p, layout, plain, secs.get(p["n"]), seen, note_mark, figs, figs_seen)})
         seen += note_count(p)
+        figs_seen += len(p.get("figures") or [])
     return out
+
+
+def fig_label(b):
+    return f"Figure {b['num']}"
+
+
+def appendix(doc):
+    """The pictures for an appendix: [{num, page, fig}]."""
+    from .figexport import doc_figures
+    return doc_figures(doc)
 
 
 def unreviewed_count(doc):
@@ -166,14 +219,21 @@ def _flat(parts, mark=None):
 
 
 # -- Markdown and plain text
-def to_markdown(doc, layout="reflow", mark=True, plain=False):
+def to_markdown(doc, layout="reflow", mark=True, plain=False, figs="off"):
     esc = lambda t: re.sub(r"^(\s*)([#>+*-]|\d+[.)])(\s)", r"\1\\\2\3", t)       # a line that would turn into a list or heading
     m = (lambda t: f"<mark>{t}</mark>") if mark else None
     structured = bool((doc.get("outline") or {}).get("sections"))
     out = [f"# {doc.get('name') or 'Untitled'}", ""]
-    for pg in document_blocks(doc, layout, plain, "[^{}]"):
+    for pg in document_blocks(doc, layout, plain, "[^{}]", figs):
         run = []
         for b in pg["blocks"]:
+            if b["type"] in ("figure", "figref"):
+                if run:
+                    out += ["  \n".join(run), ""]
+                    run = []
+                cap = b["caption"]
+                out += [f"*[{fig_label(b)}{': ' + cap if cap and b['type'] == 'figure' else ''}{' (see the appendix)' if b['type'] == 'figref' else ''}]*", ""]
+                continue
             text = _flat(b["parts"], m)
             if b["type"] == "note":
                 if run:
@@ -200,14 +260,24 @@ def to_markdown(doc, layout="reflow", mark=True, plain=False):
             out += ["  \n".join(run), ""]
         if out and out[-1] != "":
             out.append("")
+    if figs == "appendix" and appendix(doc):
+        out += ["## Figures", ""]
+        for it in appendix(doc):
+            out += [f"**Figure {it['num']}** (page {it['page']}). {it['fig'].get('caption') or ''}".rstrip(), ""]
     return "\n".join(out).rstrip() + "\n"
 
 
-def to_text(doc, layout="reflow", mark=True, plain=False):
+def to_text(doc, layout="reflow", mark=True, plain=False, figs="off"):
     m = (lambda t: f"[?] {t}") if mark else None
     out = [doc.get("name") or "Untitled", ""]
-    for pg in document_blocks(doc, layout, plain):
+    for pg in document_blocks(doc, layout, plain, "[{}]", figs):
         for b in pg["blocks"]:
+            if b["type"] in ("figure", "figref"):
+                if out and out[-1] != "":
+                    out.append("")
+                cap = b["caption"]
+                out += [f"[{fig_label(b)}{': ' + cap if cap and b['type'] == 'figure' else ''}{' (see the appendix)' if b['type'] == 'figref' else ''}]", ""]
+                continue
             text = _flat(b["parts"], m)
             if b["type"] in ("heading", "section"):
                 if out and out[-1] != "":
@@ -227,11 +297,15 @@ def to_text(doc, layout="reflow", mark=True, plain=False):
                 out += ["    " * b.get("indent", 0) + text, ""]
         if out and out[-1] != "":
             out.append("")
+    if figs == "appendix" and appendix(doc):
+        out += ["FIGURES", ""]
+        for it in appendix(doc):
+            out += [f"Figure {it['num']} (page {it['page']}). {it['fig'].get('caption') or ''}".rstrip(), ""]
     return "\n".join(out).rstrip() + "\n"
 
 
 # -- Word
-def to_docx(doc, store, layout="reflow", mark=True, images=False, plain=False):
+def to_docx(doc, store, layout="reflow", mark=True, images=False, plain=False, figs="off"):
     import docx
     from docx.enum.text import WD_BREAK, WD_COLOR_INDEX
     from docx.shared import Inches, Pt
@@ -245,13 +319,43 @@ def to_docx(doc, store, layout="reflow", mark=True, images=False, plain=False):
             if mark and pt["unreviewed"]:
                 run.font.highlight_color = WD_COLOR_INDEX.YELLOW
     structured = bool((doc.get("outline") or {}).get("sections"))
-    pages = document_blocks(doc, layout, plain)
+    pages = document_blocks(doc, layout, plain, "[{}]", figs)
+
+    def picture(page_n, fig, num, cap, width=5.5):
+        from . import figures as _figures
+        from PIL import Image
+        with Image.open(store.page_path(doc["id"], page_n)) as im:
+            cut = _figures.crop(im, fig)
+        cut.thumbnail((1800, 1800))
+        b = io.BytesIO()
+        cut.save(b, "JPEG", quality=88)
+        b.seek(0)
+        w = min(width, 5.5 * cut.width / max(1.0, cut.height) * 1.2)
+        d.add_picture(b, width=Inches(max(1.5, w)))
+        par = d.add_paragraph()
+        par.paragraph_format.space_after = Pt(10)
+        r = par.add_run(f"Figure {num}. ")
+        r.bold = True
+        r.font.size = Pt(9)
+        if cap:
+            r2 = par.add_run(cap)
+            r2.italic = True
+            r2.font.size = Pt(9)
     for i, pg in enumerate(pages):
         if images:
             path = store.page_path(doc["id"], pg["n"])
             if os.path.isfile(path):
                 d.add_picture(str(path), width=Inches(6.0))
         for b in pg["blocks"]:
+            if b["type"] == "figure":
+                picture(b["page"], b["fig"], b["num"], b["caption"])
+                continue
+            if b["type"] == "figref":
+                par = d.add_paragraph()
+                r = par.add_run(f"[Figure {b['num']}, see the appendix]")
+                r.italic = True
+                r.font.size = Pt(9)
+                continue
             if b["type"] == "section":
                 write(d.add_heading(level=1 + b["level"]), b["parts"])
             elif b["type"] == "heading":
@@ -282,6 +386,11 @@ def to_docx(doc, store, layout="reflow", mark=True, images=False, plain=False):
             d.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
         elif layout != "reflow" and i < len(pages) - 1:
             d.add_paragraph()
+    if figs == "appendix" and appendix(doc):
+        d.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+        d.add_heading("Figures", level=2)
+        for it in appendix(doc):
+            picture(it["page"], it["fig"], it["num"], (it["fig"].get("caption") or "") + f" (page {it['page']})")
     buf = io.BytesIO()
     d.save(buf)
     return buf.getvalue()
@@ -355,24 +464,31 @@ def to_pdf(doc, store, plain=False):
     return bytes(pdf.output())
 
 
-def export(doc, store, fmt, layout="reflow", mark=True, images=False, plain=False, who="", source=False):
+def export(doc, store, fmt, layout="reflow", mark=True, images=False, plain=False, who="", source=False, figs="inline"):
     """-> (bytes, file name, mime type). With source, the export is put inside a Traslado file, which also
     holds the scans, the transcription and its history."""
     fmt = fmt if fmt in MIME else "md"
     base = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", doc.get("name") or "Untitled").strip()[:80] or "Untitled"
     if source and fmt != "traslado":
         from . import package
-        data, name, _mime = export(doc, store, fmt, layout, mark, images, plain, who)
+        data, name, _mime = export(doc, store, fmt, layout, mark, images, plain, who, figs=figs)
         return package.pack(doc, store, who, extra=(name, data)), base + package.EXT, MIME["traslado"]
     if fmt == "traslado":
         from . import package
         return package.pack(doc, store, who), base + package.EXT, MIME[fmt]
+    figs = figs if figs in ("inline", "appendix", "off") else "inline"
+    if fmt == "figzip":
+        from . import figexport
+        return figexport.to_zip(doc, store), f"{base} - figures.zip", MIME[fmt]
+    if fmt == "figgrid":
+        from . import figexport
+        return figexport.to_grid(doc, store), f"{base} - figures.jpg", MIME[fmt]
     if fmt == "md":
-        data = to_markdown(doc, layout, mark, plain).encode("utf-8")
+        data = to_markdown(doc, layout, mark, plain, figs).encode("utf-8")
     elif fmt == "txt":
-        data = to_text(doc, layout, mark, plain).encode("utf-8")
+        data = to_text(doc, layout, mark, plain, figs).encode("utf-8")
     elif fmt == "docx":
-        data = to_docx(doc, store, layout, mark, images, plain)
+        data = to_docx(doc, store, layout, mark, images, plain, figs)
     else:
         data = to_pdf(doc, store, plain)
     return data, f"{base}.{fmt}", MIME[fmt]

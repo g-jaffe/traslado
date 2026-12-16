@@ -9,3 +9,5 @@ packaging/dist/
 *.gguf
 .venv/
 venv/
+# documents used for the screenshots and for trying things out: never in the repository
+*.pdf
