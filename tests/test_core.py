@@ -381,6 +381,17 @@ def test_app_flow():
         assert kept[(1, 5)]["title"] == "Sobre la helada" and kept[(1, 5)]["locked"]
         assert (3, 4) not in kept and kept[(1, 1)]["by"] == "model", "what was not locked is the model's to rewrite"
         assert kept[(2, 1)]["id"] == saved[2]["id"], "a locked section keeps its identity"
+        # adding only: every section there is stays, unlocked ones too, and the padlocks are as they were
+        now = get_doc(doc_id)["doc"]["outline"]["sections"]
+        now.append({"title": "Solo mia", "level": 2, "page": 3, "line": 4, "locked": False, "by": "user"})
+        now = cl.put(f"/api/docs/{doc_id}/outline", headers=H, json={"sections": now}).get_json()["doc"]["outline"]["sections"]
+        st.bodies.clear()
+        cl.post(f"/api/docs/{doc_id}/outline/build", headers=H, json={"keep": True})
+        added = wait_for(lambda: (lambda d: d["doc"]["outline"] if d["summary"]["outline"] == "ready" and st.bodies else None)(get_doc(doc_id)), "the adding run")
+        assert "3.4 level 2: Solo mia" in st.bodies[-1]["messages"][-1]["content"][-1]["text"] and not added.get("keep")
+        got = {(x["page"], x["line"]): x for x in added["sections"]}
+        assert all((x["page"], x["line"]) in got and got[(x["page"], x["line"])]["title"] == x["title"] and bool(got[(x["page"], x["line"])]["locked"]) == bool(x["locked"]) for x in now), added["sections"]
+        cl.put(f"/api/docs/{doc_id}/outline", headers=H, json={"sections": [x for x in added["sections"] if (x["page"], x["line"]) != (3, 4)]})
         md = cl.post(f"/api/docs/{doc_id}/export", headers=H, json={"format": "md", "layout": "reflow"}).get_data(as_text=True)
         assert "#### Sobre la helada\n\n<mark>Mrs. Allbright says frost is likely</mark>" in md, md[:600]
         early = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(as_bytes(img, "PNG")), "early.png")]}, content_type="multipart/form-data").get_json()["doc"]["id"]
@@ -419,6 +430,14 @@ def test_sharing(app_a, a, HA, doc_id):
     assert a.post(f"/api/docs/{doc_id}/pages/3/bookmark", headers=HA, json={"name": "  La  helada "}).get_json()["doc"]["pages"][2]["bookmark"] == "La helada"
     assert a.post(f"/api/docs/{doc_id}/pages/1/bookmark", headers=HA, json={"name": "Quitar"}).get_json()["doc"]["pages"][0]["bookmark"] == "Quitar"
     assert a.post(f"/api/docs/{doc_id}/pages/1/bookmark", headers=HA, json={"on": False}).get_json()["doc"]["pages"][0].get("bookmark") == ""
+    # one bookmark on several pages at once (the pages selected), and off them again; with no name each is its own "Page N"
+    pp = a.post(f"/api/docs/{doc_id}/pages/1/bookmark", headers=HA, json={"name": "Juntas", "pages": [1, 2, 99]}).get_json()["doc"]["pages"]
+    assert pp[0]["bookmark"] == "Juntas" and pp[1]["bookmark"] == "Juntas" and pp[2]["bookmark"] == "La helada"
+    pp = a.post(f"/api/docs/{doc_id}/pages/1/bookmark", headers=HA, json={"pages": [1, 2]}).get_json()["doc"]["pages"]
+    assert pp[0]["bookmark"] == "Page 1" and pp[1]["bookmark"] == "Page 2"
+    pp = a.post(f"/api/docs/{doc_id}/pages/1/bookmark", headers=HA, json={"on": False, "pages": [1, 2]}).get_json()["doc"]["pages"]
+    assert not pp[0].get("bookmark") and not pp[1].get("bookmark") and pp[2]["bookmark"] == "La helada"
+    assert a.post(f"/api/docs/{doc_id}/pages/1/bookmark", headers=HA, json={"pages": ["x"]}).status_code == 400
     r = share(a, HA, doc_id)
     assert "Garden notebook.traslado" in r.headers["Content-Disposition"]
     file_1 = r.get_data()

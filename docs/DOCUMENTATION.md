@@ -341,6 +341,44 @@ refused it ("request (16448 tokens) exceeds the available context size (16384 to
 - **Memory is shown as the system shows it**: 8 GB, not 8.6 (1024 x 1024 x 1024 bytes to the GB), in every place.
 - Settings names the card used, and any built-in graphics it is not using.
 
+## Editing the index: a pane as wide as its lines, the same buttons as elsewhere (0.39.4)
+
+While the index (the structure) is edited, its pane is as wide as the longest line needs (`stWidth()`: at least 320 px,
+and never more than the window can spare beside 560 px for the rest), so no line needs scrolling sideways; it follows
+the typing. Its buttons match the entities panel: *+ Add at the selected line* for the manual addition, and under
+*Notes to AI* one *Sections* row with *+ Add sections* (new: `keep` on `POST …/outline/build` — every section there is
+stays, with its padlock as it was, and the model only adds what is missing) and *↻ Rewrite sections* (asks for a
+second click; keeps only the locked ones), or *✦ Create sections* when there are none.
+
+## Ask the model: progress bar, quieter answers (0.39.3)
+
+- While an answer is made, its bubble shows a bar that fills, with the time left counted down inside it (it ticks
+  between redraws). The estimate comes from the steps done so far once one is done; before that from this computer's
+  measured reading speed (`summary.ask.seconds`), else from what a call took for the last answer of the session; with
+  none of these the bar says "working…".
+- Fixed: the progress of an answer was not shown while the chat bar kept the focus (the screen's refresh pauses while
+  a text box is in use; the chat bar is now excepted).
+- References are folded when an answer arrives. The line under the chat bar is gone. How an answer was made ("<model>
+  answer with existing reference only on <date>", or after searching / reading) is behind an (i) button.
+- The status line no longer says "Nothing to review on this page · none in the document".
+
+## Selected-pages menu, Ctrl+scroll zoom (0.39.2)
+
+The menu for selected pages (under the page list) no longer clips its buttons: in a narrow list the expected times
+leave the buttons and are given in their tooltips. *Accept suggestions* (there is one at the top of the list) and
+*Locate lines again* are gone from it. *Find fold* is gone from the bar over the scan; it remains in the transcription
+settings. Ctrl (or Cmd) with the scroll wheel, or a trackpad pinch, zooms the scan in steps of 10%, keeping the place
+under the pointer where it is; the wheel alone scrolls as before.
+
+## Bookmarks on several pages, with suggested names (0.39.1)
+
+When more than one page is selected in the page list, the bookmark control (and the B key) acts on all of them: the
+button reads *Bookmark N pages*, the name typed goes on every selected page, × takes the bookmark off them all, and
+*→ N pages* copies the shown bookmark to the selection. The route `POST …/pages/<n>/bookmark` takes `pages: [...]` for
+this; with no name each page gets its own "Page N". While a name is typed, the bookmarks the document already has are
+suggested (all of them when the box opens on a new bookmark): Tab completes the highlighted one, ↑ ↓ choose, a click
+picks. Names that are still the automatic "Page N" are not suggested.
+
 ## Ask the model as a conversation; the entity editors (0.39.0)
 
 **Ask the model** is a conversation: a chat bar at the bottom (Ctrl+Enter or the *Ask* button sends), the question

@@ -920,9 +920,25 @@ async function viewReview(id, pageArg, tabArg) {
     const w = fitWidth(), sh = root.querySelector(".sheet");
     if (w && sh && Math.abs(w - fitW) > 1) { fitW = w; sh.style.width = w + "px"; if (overlay) fitOverlay(); }
   }
+  let wheelSum = 0, wheelAt = 0;
+  function zoomWheel(e) {
+    /* Ctrl (or Cmd) and the wheel, or a pinch on a trackpad, zoom the scan; the place under the pointer stays under it */
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    if (e.timeStamp - wheelAt > 400) wheelSum = 0;
+    wheelAt = e.timeStamp; wheelSum += e.deltaMode === 1 ? e.deltaY * 30 : e.deltaY;
+    if (Math.abs(wheelSum) < 30) return;
+    const step = wheelSum < 0 ? 10 : -10; wheelSum = 0;
+    const sw = root.querySelector(".scanwrap"), sh = sw && sw.querySelector(".sheet"); if (!sh) return;
+    const r = sh.getBoundingClientRect(), w = sw.getBoundingClientRect(), fx = (e.clientX - r.left) / Math.max(1, r.width), fy = (e.clientY - r.top) / Math.max(1, r.height), was = zoom;
+    setZoom(step); if (zoom === was) return;
+    const keep = () => { const s2 = root.querySelector(".scanwrap"), h2 = s2 && s2.querySelector(".sheet"); if (!h2) return; const q = h2.getBoundingClientRect();
+      s2.scrollLeft += q.left + fx * q.width - e.clientX; s2.scrollTop += q.top + fy * q.height - e.clientY; };
+    keep(); requestAnimationFrame(keep);
+  }
   function setZoom(step) {
     if (step === "fit") zoom = "fit";
-    else { const sw = root.querySelector(".scanwrap"), now = zoom === "fit" ? Math.round(100 * (fitW || fitWidth()) / Math.max(1, sw.clientWidth - 40) / 25) * 25 : zoom;
+    else { const sw = root.querySelector(".scanwrap"), unit = Math.abs(step) < 25 ? 10 : 25, now = zoom === "fit" ? Math.round(100 * (fitW || fitWidth()) / Math.max(1, sw.clientWidth - 40) / unit) * unit : zoom;
       zoom = Math.max(25, Math.min(300, now + step)); }
     S.reviewZoom = zoom; fitW = 0; draw();
   }
@@ -951,7 +967,17 @@ async function viewReview(id, pageArg, tabArg) {
   const foldBtn = (cls, label, on, glyph) => h("button", { class: "fold " + cls, "aria-label": label, title: label, onclick: on }, glyph);
   let tw = 520;                                              // the transcription's width: its own, whatever the scan does
   try { pw = Math.max(MINPW, +(localStorage.getItem("traslado.pw") || MINPW)); tw = Math.max(300, +(localStorage.getItem("traslado.tw") || 520)); } catch (e) { /* no storage here */ }
-  const railW = () => stOpen ? 320 : (pinned ? 250 : 34);
+  /* While the index is edited its pane is as wide as its longest line needs (within what the window can spare), so
+     no line has to be scrolled sideways. */
+  let stMeasure = null;
+  function stWidth() {
+    const ta = document.getElementById("sttext"), text = stText != null ? stText : (ta ? ta.value : "");
+    stMeasure = stMeasure || document.createElement("canvas").getContext("2d");
+    stMeasure.font = ta ? getComputedStyle(ta).font : '13px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+    const longest = Math.max(0, ...String(text || "").split("\n").map(l => stMeasure.measureText(l.replace(/\t/g, "  ")).width));
+    return Math.round(Math.max(320, Math.min(longest + 9 + 34 + 2 + 20 + 22, Math.max(320, window.innerWidth - 560))));
+  }
+  const railW = () => stOpen ? stWidth() : (pinned ? 250 : 34);
   const maxTw = () => Math.max(300, window.innerWidth - railW() - (hideScan ? 300 : pw + 9 + 300) - 9);
   const colsFor = w => w < 246 ? 1 : Math.floor((w - 18 + 8) / 118);      // cards only once two of full width fit: narrower ones would not hold their labels
   const maxPw = () => Math.max(MINPW, window.innerWidth - railW() - (hideText ? 0 : Math.min(tw, 640) + 9) - 300);
@@ -984,7 +1010,7 @@ async function viewReview(id, pageArg, tabArg) {
   const setWall = on => { wall = on; S.reviewWall = on; dock = true; saveView(); hidePop(); draw(); if (!on) reveal("both"); const r = root.querySelector('.prow[aria-current="true"]'); if (r) r.scrollIntoView({ block: "nearest" }); };
   let keysOpen = !!S.keysOpen;
   const SHORTCUTS = [
-    ["Pages", [["← →", "Previous and next page"], ["Home / End", "First and last page"], ["N", "Next line waiting for review"], ["T", "Overlay transcription on and off"], ["B", "Bookmark the page, or take the bookmark off"], ["F", "While pages are being transcribed: follow the model, or stay here"],
+    ["Pages", [["← →", "Previous and next page"], ["Home / End", "First and last page"], ["N", "Next line waiting for review"], ["T", "Overlay transcription on and off"], ["Ctrl + scroll", "Zoom the scan in and out"], ["B", "Bookmark the page, or take the bookmark off"], ["F", "While pages are being transcribed: follow the model, or stay here"],
                ["Ctrl+A", "Select every page (again to let go)"], ["Shift-click / Ctrl-click", "Select a run of pages / add or remove one"], ["Double-click a page", "Open or fold the scan"]]],
     ["Reviewing a line", [["↑ ↓", "Previous and next line"], ["A", "Accept the suggestion"], ["K", "Keep the original"], ["E", "Type the line yourself"]]],
     ["Editing the page text", [["Enter", "New paragraph; inside a line, break it in two"], ["Tab / Shift+Tab", "Indent the line, or bring it back"], ["Backspace at a line's start", "Take off its indentation, then its paragraph break"],
@@ -1539,10 +1565,43 @@ async function viewReview(id, pageArg, tabArg) {
      completes, and "#name" shows the pages that carry it ("#bookmarked": every bookmarked page). */
   let bmEdit = false, sug = null;
   const slug = t => fold(t).replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "");
+  // a bookmark goes on every selected page when several are selected, else on the open page
+  const bmPages = () => selPages.size > 1 ? [...selPages].sort((a, b) => a - b) : [n];
+  // the page whose bookmark is shown and named: the open one, or (when it is not among the selected) the first selected page that has one
+  const bmPage = () => { const t = bmPages(); return t.length < 2 || t.includes(n) ? page() : (t.map(k => doc.pages[k - 1]).find(q => q.bookmark) || doc.pages[t[0] - 1]); };
   async function setBookmark(pn, on, name) {
-    try { take(await api("POST", `/api/docs/${id}/pages/${pn}/bookmark`, { on, name: name || "" })); } catch (e) { toast(e.message); }
+    const pages = bmPages();
+    try { take(await api("POST", `/api/docs/${id}/pages/${pn}/bookmark`, Object.assign({ on, name: name || "" }, pages.length > 1 ? { pages } : {})));
+      if (pages.length > 1) toast(on ? `${name ? "“" + name + "”" : "A bookmark"} is on ${pages.length} pages.` : `The bookmark is off ${pages.length} pages.`); } catch (e) { toast(e.message); }
     draw();
   }
+  /* The names of the bookmarks there are, suggested while one is typed: Tab (or a click) completes, the arrows choose. */
+  let bmPick = 0;
+  function bmNames(typed) {
+    const t = String(typed || "").trim().toLowerCase(), seen = new Set(), out = [];
+    doc.pages.forEach(p => { const b = p.bookmark || ""; if (!b || /^Page \d+$/.test(b) || seen.has(b.toLowerCase())) return; seen.add(b.toLowerCase()); out.push(b); });
+    return out.filter(b => b.toLowerCase() !== t && (!t || b.toLowerCase().startsWith(t) || b.toLowerCase().split(/\s+/).some(w => w.startsWith(t))))
+      .sort((a, b) => (b.toLowerCase().startsWith(t) - a.toLowerCase().startsWith(t)) || a.localeCompare(b)).slice(0, 6);
+  }
+  function bmSuggest(input, all) {
+    const box = document.getElementById("bmsug"); if (!box) return [];
+    const names = input ? bmNames(all ? "" : input.value) : []; bmPick = Math.max(0, Math.min(bmPick, names.length - 1));
+    box.replaceChildren(...names.map((nm, k) => h("button", { class: "bmopt" + (k === bmPick ? " on" : ""), role: "option", "aria-selected": String(k === bmPick), tabindex: "-1",
+      onpointerdown: e => { e.preventDefault(); input.value = nm; input.blur(); } }, h("span", {}, nm), k === bmPick ? h("kbd", {}, "Tab") : null)));
+    box.hidden = !names.length; box.dataset.all = all ? "1" : "";
+    if (names.length) { const r = input.getBoundingClientRect(); box.classList.toggle("up", r.top > window.innerHeight / 2); }
+    return names;
+  }
+  function bmKey(e) {
+    e.stopPropagation();
+    const box = document.getElementById("bmsug"), all = !!(box && box.dataset.all), names = bmNames(all ? "" : e.target.value);
+    if (e.key === "Tab" && names.length) { e.preventDefault(); e.target.value = names[Math.min(bmPick, names.length - 1)]; bmPick = 0; bmSuggest(e.target); return; }
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && names.length) { e.preventDefault(); bmPick = (bmPick + (e.key === "ArrowDown" ? 1 : names.length - 1)) % names.length; bmSuggest(e.target, all); return; }
+    if (e.key === "Enter") e.target.blur();
+    if (e.key === "Escape") { bmEdit = false; draw(); }
+  }
+  // (a bookmark just made still has its page's name, all of it selected: every bookmark there is, is offered)
+  const bmFocus = () => { bmPick = 0; const i = document.getElementById("bmname"); if (i) { i.focus(); i.select(); bmSuggest(i, /^Page \d+$/.test(i.value)); } };
   function hashNames() {
     /* everything "#" can stand for: keywords first, then bookmarks, then the word for all bookmarked pages */
     const out = [];
@@ -1686,7 +1745,7 @@ async function viewReview(id, pageArg, tabArg) {
       h("button", { class: "btn small", onclick: () => stopJob(kind) }, "Stop"));
   }
   // ---- Ask the model: conversations. A question, the model's answer with what it rests on, and follow-ups
-  let askChat, askSeen = null, askRefs = new Set(), askSums = new Set(), askRefOpen = new Set(), askHits = new Set(), askFold = new Set(), askList = false;
+  let askChat, askSeen = null, askRefs = new Set(), askSums = new Set(), askRefOpen = new Set(), askHits = new Set(), askFold = new Set(), askInfo = new Set(), askList = false, askT0 = null, askPer = 0;
   const flatText = t => String(t || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
   function askGo(pn, quote) {
     /* open the page a quote or a reference is on, the line a quote begins on selected; the conversation stays where it is scrolled */
@@ -1697,6 +1756,12 @@ async function viewReview(id, pageArg, tabArg) {
         if (l) { sel = l.id; draw(); reveal("scan"); } } }
     back(); requestAnimationFrame(back); setTimeout(back, 60);
   }
+  const barText = left => left == null ? "working…" : left < 1.5 ? "almost done…" : (left < 60 ? `about ${Math.max(1, Math.round(left))} s left` : `about ${Math.floor(left / 60)}:${String(Math.round(left % 60)).padStart(2, "0")} left`);
+  // the bars count down between redraws
+  if (!window.__abarTick) window.__abarTick = setInterval(() => document.querySelectorAll(".abar").forEach(b => {
+    if (b.dataset.left === "") return;
+    const now = Date.now(), left = Math.max(0, +b.dataset.left - (now - +b.dataset.at) / 1000), gone = (now - +b.dataset.t0) / 1000;
+    b.querySelector(".fill").style.width = Math.max(4, Math.min(97, 100 * gone / Math.max(1, gone + left))).toFixed(1) + "%"; b.querySelector("b").textContent = barText(left); }), 500);
   function askEnd(turn) {
     /* after a question is sent, the end of the conversation is shown; when its answer comes, the top of that answer */
     [60, 350].forEach(ms => setTimeout(() => { const c = root.querySelector(".askpanel .chat"); if (!c) return;
@@ -1707,8 +1772,7 @@ async function viewReview(id, pageArg, tabArg) {
     // conversations: a question and the follow-ups asked after it, oldest turn first; the newest conversation first
     const by = {}; past.forEach(x => { (by[x.chat || x.id] = by[x.chat || x.id] || []).push(x); });
     const chats = Object.entries(by).map(([cid, turns]) => ({ id: cid, turns: turns.slice().sort((a, b) => a.t - b.t) })).map(c => Object.assign(c, { t: c.turns[c.turns.length - 1].t })).sort((a, b) => b.t - a.t);
-    if (askSeen) past.forEach(x => { if (!askSeen.has(x.id)) { askChat = x.chat || x.id; askRefOpen = new Set([x.id]); askFold.delete(x.id); askEnd(x.id); } });      // a turn that has just finished is shown, its references open
-    else if (past.length) askRefOpen = new Set([chats[0].turns[chats[0].turns.length - 1].id]);
+    if (askSeen) past.forEach(x => { if (!askSeen.has(x.id)) { askChat = x.chat || x.id; askFold.delete(x.id); askEnd(x.id); } });      // a turn that has just finished is shown, its references open
     askSeen = new Set(past.map(x => x.id));
     if (askChat === undefined || (askChat && !by[askChat])) askChat = chats.length && !(busy && !j.chat) ? chats[0].id : null;
     const cur = chats.find(c => c.id === askChat) || null, shown = found && found.source === "ask" ? found : null;
@@ -1755,14 +1819,29 @@ async function viewReview(id, pageArg, tabArg) {
           h("div", { class: "aanswer" }, answer),
           folded ? null : [s && s.failed ? h("div", { class: "hint keep" }, "The pages were found, but the answer could not be written: ", s.failed) : null,
             points, refs,
-            h("div", { class: "ameta" }, [x.direct ? "from this conversation" : (x.asked ? `searched for “${x.asked}”` : `read ${plural(x.pages || 0, "page")}`), x.model, when(x.t)].filter(Boolean).join(" · "))])));
+            h("div", { class: "ameta" },
+              askInfo.has(x.id) ? h("span", { class: "grow" }, `${x.model || "The model’s"} answer ${x.direct ? "with existing reference only" : (x.asked ? `after searching for “${x.asked}”` : `after reading ${plural(x.pages || 0, "page")}`)} on ${when(x.t)}`) : h("span", { class: "grow" }),
+              h("button", { class: "infobtn", "aria-expanded": String(askInfo.has(x.id)), "aria-label": "How this answer was made", title: "How this answer was made", onclick: () => { if (askInfo.has(x.id)) askInfo.delete(x.id); else askInfo.add(x.id); draw(); } }, "i"))])));
     };
+    const k = sum.ask || {};
+    // how long is left: from the steps done so far once there are some, else from this computer's measured reading speed
+    const pkey = busy ? (j.query || "") + "|" + (j.chat || "") : null;
+    if (!busy && askT0 && askT0.calls) askPer = (Date.now() - askT0.t) / 1000 / askT0.calls;      // what a call took, for the next estimate
+    if (busy && askT0 && askT0.key === pkey) askT0.calls = (j.total || 0) + 1 + (j.chat ? 1 : 0);
+    if (!busy) askT0 = null; else if (!askT0 || askT0.key !== pkey) askT0 = { key: pkey, t: Date.now() };
+    const gone = askT0 ? (Date.now() - askT0.t) / 1000 : 0, each = k.seconds && k.calls ? k.seconds / (k.calls + 1) : (askPer || null), whole = k.seconds || (each && k.calls ? each * (k.calls + 1) : null);
+    // (the steps: each part of the text read, then the answer written)
+    const stepsDone = j && j.total ? (j.writing ? j.total : j.done || 0) : 0;
+    const left = !busy ? null : stepsDone ? gone / stepsDone * (j.total + 1 - stepsDone)
+      : j.total ? (whole ? Math.max(0, whole - gone) : null) : (each ? Math.max(0, each - gone) : null);
     const pending = busy && ((j.chat || null) === (cur ? cur.id : null)) ? h("div", { class: "turn", "data-k": "pending" },
       h("div", { class: "msg me" }, h("div", { class: "bub" }, j.query || "")),
-      h("div", { class: "msg ai" }, h("div", { class: "bub wait" }, h("span", { class: "spinner" }),
-        h("span", { class: "grow" }, j.writing ? "Writing the answer…" : j.total ? `Reading the text · step ${Math.min(j.total, j.done + 1)} of ${j.total}` : "Waiting for the model…", j.asked ? h("div", { class: "hint keep" }, `Searching for “${j.asked}”`) : null),
+      h("div", { class: "msg ai" }, h("div", { class: "bub wait" },
+        h("span", { class: "grow" },
+          h("div", { class: "abar", role: "progressbar", "aria-label": "Time left for this answer", "data-t0": askT0.t, "data-at": Date.now(), "data-left": left == null ? "" : left.toFixed(1) },
+            h("span", { class: "fill", style: `width:${left == null ? 8 : Math.max(4, Math.min(97, 100 * gone / Math.max(1, gone + left))).toFixed(1)}%` }), h("b", {}, barText(left))),
+          h("div", { class: "hint keep" }, j.writing ? "Writing the answer" : j.total ? `Reading the text · step ${Math.min(j.total, j.done + 1)} of ${j.total}` : (j.chat ? "Looking at the conversation so far" : "Waiting for the model"), j.asked ? ` · searching for “${j.asked}”` : "")),
         h("button", { class: "btn small", onclick: () => stopJob("search") }, "Stop")))) : null;
-    const k = sum.ask || {};
     return h("div", { class: "lines doctab askpanel chatmode" },
       h("div", { class: "chatbar" },
         cur ? h("button", { class: "btn small", disabled: busy, onclick: () => { askChat = null; draw(); const q = document.getElementById("askq"); if (q) q.focus(); } }, "+ New conversation") : h("b", { class: "caps" }, chats.length ? "New conversation" : ""),
@@ -1779,9 +1858,7 @@ async function viewReview(id, pageArg, tabArg) {
       h("div", { class: "composer" },
         h("textarea", { id: "askq", rows: 2, maxlength: 400, value: askQ, "aria-label": cur ? "A follow-up question" : "Your question", placeholder: cur ? "Ask a follow-up…" : "Ask about this document…",
                         oninput: e => { askQ = e.target.value; }, onkeydown: e => { e.stopPropagation(); if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } } }),
-        h("button", { class: "btn primary send", disabled: busy || !sum.ready, title: "Send (Ctrl+Enter)", onclick: send }, busy ? "…" : "Ask"),
-        h("div", { class: "chint" }, cur ? "Ctrl+Enter to send · answered from this conversation when it can be, else the text is searched again"
-          : `Ctrl+Enter to send · ${plural(sum.ready, "page")} to read${k.seconds ? ", " + (k.seconds < 50 ? "about " + Math.max(1, Math.round(k.seconds)) + " s" : fmtDur(k.seconds)) : ""}`)));
+        h("button", { class: "btn primary send", disabled: busy || !sum.ready, title: "Send (Ctrl+Enter)", onclick: send }, busy ? "…" : "Ask")));
   }
 
   // ---- Keywords and entities: see (the plots), browse (the list), change (by hand, or with the model), tag
@@ -2150,12 +2227,12 @@ async function viewReview(id, pageArg, tabArg) {
       groupRun.kind !== "reread" && groupRun.kind !== "recheck" && g.done < g.total && !groupRun.stop ? h("button", { class: "btn small", onclick: () => { groupRun.stop = true; if (groupRun.kind === "tag") stopJob("tag"); else draw(); } }, "Stop") : null);
     if (picking) return h("div", { class: "gbar" }, h("b", { class: "grow" }, "Click a page to use it as the cover."), h("button", { class: "btn small", onclick: () => { picking = false; draw(); } }, "Cancel"));
     if (!chosen.length) return null;
+    // (a narrow page list has no room for the expected times: they move into the buttons' tooltips)
+    const roomy = wall || pw >= 330, eta = kind => roomy ? h("span", { class: "eta" }, about(kind, chosen.length)) : null, tip = kind => roomy ? "" : " Expected: " + String(about(kind, chosen.length) || "").replace(/^[\s·]+/, "") + ".";
     return h("div", { class: "gbar" }, h("b", { class: "grow" }, `${plural(chosen.length, "page")} selected (${runs(chosen)})`),
-      h("button", { class: "btn small primary", disabled: !!dragSel, onclick: () => rereadPages(chosen) }, "Transcribe again", h("span", { class: "eta" }, about("reread", chosen.length))),
-      h("button", { class: "btn small", disabled: !!dragSel, title: "Check these pages against their scans again, without transcribing them again. Lines you have decided or typed are kept.", onclick: () => recheckPages(chosen) }, "Review again", h("span", { class: "eta" }, about("recheck", chosen.length))),
-      h("button", { class: "btn small", disabled: !!dragSel || !chosen.some(k => suggOn(doc.pages[k - 1]).length), title: "Accept every suggestion on the selected pages", onclick: () => acceptMany(chosen) }, `Accept suggestions (${chosen.reduce((t, k) => t + suggOn(doc.pages[k - 1]).length, 0)})`),
+      h("button", { class: "btn small primary", disabled: !!dragSel, title: "Transcribe the selected pages again." + tip("reread"), onclick: () => rereadPages(chosen) }, "Transcribe again", eta("reread")),
+      h("button", { class: "btn small", disabled: !!dragSel, title: "Check these pages against their scans again, without transcribing them again. Lines you have decided or typed are kept." + tip("recheck"), onclick: () => recheckPages(chosen) }, "Review again", eta("recheck")),
       doc.vocab.items.length ? h("button", { class: "btn small", disabled: !!dragSel || running("tag"), onclick: () => tagPages(chosen) }, "Tag them") : null,
-      h("button", { class: "btn small", disabled: !!dragSel, title: "Find the line positions on these pages again. The text detector only: nothing is transcribed again.", onclick: () => reboxPages(chosen) }, "Locate lines again"),
       h("button", { class: "btn small", onclick: () => { selPages = new Set(); anchor = null; draw(); } }, "Clear"));
   }
 
@@ -2165,7 +2242,8 @@ async function viewReview(id, pageArg, tabArg) {
     draw();
   }
   let stPrompt = null;
-  async function buildOutline() { try { take(await api("POST", `/api/docs/${id}/outline/build`, { prompt: stPrompt != null ? stPrompt : (doc.outline.prompt || "") })); } catch (e) { toast(e.message); } stText = null; stDirty = false; draw(); }
+  let stArm = false;
+  async function buildOutline(keep) { stArm = false; try { take(await api("POST", `/api/docs/${id}/outline/build`, { prompt: stPrompt != null ? stPrompt : (doc.outline.prompt || ""), keep: !!keep })); } catch (e) { toast(e.message); } stText = null; stDirty = false; draw(); }
   /* The structure as text. One section per line:   ## Title @ 12.3
      the number of # is the level (1 to 3), then the title, then @ page.line where it starts (line counted from the
      top of that page). The padlock at the right end of a line locks that section: a rewrite by the model keeps it. */
@@ -2235,21 +2313,24 @@ async function viewReview(id, pageArg, tabArg) {
         h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
           h("button", { class: "btn small primary", disabled: !stDirty, title: "Ctrl+Enter", onclick: applyStruct }, "Apply"),
           stDirty ? h("button", { class: "btn small", onclick: () => { stDirty = false; openStruct(); } }, "Discard") : null,
-          h("button", { class: "btn small", disabled: page().state !== "ready" || !page().lines.length, title: "Adds a line for a section starting at the line selected on this page",
+          h("button", { class: "aibtn add", disabled: page().state !== "ready" || !page().lines.length, title: "Adds a line for a section starting at the line selected on this page",
                         onclick: () => { const p = page(), k = Math.max(1, p.lines.findIndex(l => l.id === sel) + 1), l = p.lines[k - 1];
                           const row = `# ${l && l.role === "heading" ? l.text : "New section"} @ ${n}.${k}`;
                           const lines = (stText || "").split("\n").filter(x => x.trim()); const parsed = parseStruct(lines.join("\n"));
                           if (parsed.some(r => r.ok && r.key === `${n}.${k}`)) { toast("A section already starts at this line."); return; }
                           let at = parsed.findIndex(r => r.ok && (r.page > n || (r.page === n && r.lineNo > k))); if (at < 0) at = lines.length;
-                          lines.splice(at, 0, row); stText = lines.join("\n"); stLocks.add(`${n}.${k}`); stDirty = true; draw(); } }, "Add at the selected line"),
-          ),
-        h("div", { class: "field", style: "gap:6px;padding-top:10px;border-top:1px solid var(--line2)" },
-          h("label", { for: "stprompt", style: "font-size:12px" }, "Note for the model (optional)"),
-          h("textarea", { id: "stprompt", rows: 2, maxlength: 600, value: stPrompt != null ? stPrompt : (o.prompt || ""), placeholder: "For example: one section per letter; treat the licences and dedication as one opening section",
-                          oninput: e => { stPrompt = e.target.value; }, onkeydown: e => e.stopPropagation() }),
-          h("div", { class: "row", style: "gap:6px" },
-            h("button", { class: "btn small" + (list.length ? "" : " primary"), disabled: !sum.ready || running || stDirty, title: stDirty ? "Apply or discard your changes first" : "The model reads the transcription and proposes the sections again, keeping the locked ones", onclick: buildOutline },
-              list.length ? "Rewrite with the model" : "Analyze document structure"))),
+                          lines.splice(at, 0, row); stText = lines.join("\n"); stLocks.add(`${n}.${k}`); stDirty = true; draw(); } }, h("i", {}, "+"), "Add at the selected line")),
+        h("div", { class: "aibox", style: "padding-top:10px;border-top:1px solid var(--line2)" },
+          h("div", { class: "field" }, h("label", { for: "stprompt" }, "Notes to AI"),
+            h("textarea", { id: "stprompt", rows: 2, maxlength: 600, value: stPrompt != null ? stPrompt : (o.prompt || ""), placeholder: "For example: one section per letter; treat the licences and dedication as one opening section",
+                            oninput: e => { stPrompt = e.target.value; }, onkeydown: e => e.stopPropagation() })),
+          h("div", { class: "aiflow" },
+            h("div", { class: "airow", "data-k": "outline" }, h("div", { class: "grow" }, h("b", {}, "Sections")),
+              list.length ? h("button", { class: "aibtn add", disabled: !sum.ready || running || stDirty, title: stDirty ? "Apply or discard your changes first" : "Keeps every section there is and adds the ones that are missing", onclick: () => buildOutline(true) }, h("i", {}, "+"), "Add sections") : null,
+              h("button", { class: "aibtn " + (list.length ? "redo" : "make") + (stArm ? " armed" : ""), disabled: !sum.ready || running || stDirty,
+                            title: stDirty ? "Apply or discard your changes first" : (list.length ? "The model proposes the sections again; only the locked ones are kept" : "The model reads the transcription and proposes the sections"),
+                            onclick: () => { if (list.length && !stArm) { stArm = true; draw(); return; } buildOutline(false); } },
+                h("i", {}, list.length ? "↻" : "✦"), stArm ? "Click again: replaces all but the locked" : (list.length ? "Rewrite sections" : "Create sections"))))),
         running ? h("div", { class: "row jobline" }, h("span", { class: "spinner" }), h("span", {}, "The model is working out the sections… ", engine.step === "outline" ? engine.message : "")) : null,
         o.state === "error" ? h("div", { class: "note", style: "margin:0" }, "It could not be worked out. ", o.error) : null));
   }
@@ -2356,7 +2437,7 @@ async function viewReview(id, pageArg, tabArg) {
     closeRow();
     const deepest = sections().reduce((m, x) => Math.max(m, x.level || 1), 0);      // how deep this document's structure goes: no more levels are offered than it has
     return [
-      h("div", { class: "rail" + (stOpen ? " wide" : (pinned ? "" : " auto")),
+      h("div", { class: "rail" + (stOpen ? " wide" : (pinned ? "" : " auto")), style: stOpen ? `flex-basis:${stWidth()}px` : "",
                  // unpinned, it folds away when the pointer leaves, also after something in it was clicked (which leaves the keyboard focus there)
                  onmouseleave: e => { const a = document.activeElement; if (!pinned && !stOpen && a && e.currentTarget.contains(a) && !["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName)) a.blur(); } },
        h("div", { class: "railmini", "aria-hidden": "true" }, svg("M2 3.5h5M3.5 5v3.5h2.5M6 8.5h5M7.5 10v3h2M9.5 13h4.5", 15), h("span", {}, "Index")),
@@ -2989,14 +3070,13 @@ async function viewReview(id, pageArg, tabArg) {
             h("span", { class: "turngrp" },
               h("button", { class: "iconbtn", "aria-label": "Turn the page a quarter to the left", title: "Turn the page a quarter to the left", onclick: () => turnPage(90) }, svg("M4.5 6.5H9a3.5 3.5 0 0 1 0 7H7M4.5 6.5 7 4M4.5 6.5 7 9", 15)),
               h("button", { class: "iconbtn", "aria-label": "Turn the page a quarter to the right", title: "Turn the page a quarter to the right", onclick: () => turnPage(270) }, svg("M11.5 6.5H7a3.5 3.5 0 0 0 0 7h2M11.5 6.5 9 4M11.5 6.5 9 9", 15))),
-            h("button", { class: "btn small ph", title: "Look for a book's fold on this page and mask the facing page beyond it", onclick: findFold }, "Find fold"),
             h("button", { class: "btn small ph" + (poly ? " dark" : ""), "aria-pressed": String(!!poly), title: "Exclude an area from the transcription: draw it corner by corner, and it is painted over before the page is transcribed", onclick: () => poly ? endPoly(false) : startPoly() }, poly ? "Cancel area" : "Exclude area"),
             h("span", { class: "zoomgrp" },
             h("button", { class: "iconbtn", "aria-label": "Zoom out", disabled: zoom !== "fit" && zoom <= 25, onclick: () => setZoom(-25) }, "−"),
             h("button", { class: "btn small" + (zoom === "fit" ? " dark" : ""), style: "min-width:52px;min-height:28px;padding:0 8px", "aria-pressed": String(zoom === "fit"),
                           title: zoom === "fit" ? "The whole page fits the height of this pane" : "Fit the whole page in this pane", onclick: () => setZoom("fit") }, zoom === "fit" ? "Fit" : zoom + "%"),
             h("button", { class: "iconbtn", "aria-label": "Zoom in", disabled: zoom !== "fit" && zoom >= 300, onclick: () => setZoom(25) }, "+"))),
-          h("div", { class: "scanwrap" }, h("div", { class: "sheet" + (poly ? " drawing" : "") + (overlay ? " ov" : "") + (["reading", "checking"].includes(p.state) || (p.state === "waiting" && p.urgent) || (region && region.busy) ? " orbit" : ""), style: zoom === "fit" ? (fitW ? `width:${fitW}px` : "width:60%") : `width:${zoom}%`, onpointerdown: onDown,
+          h("div", { class: "scanwrap", onwheel: zoomWheel }, h("div", { class: "sheet" + (poly ? " drawing" : "") + (overlay ? " ov" : "") + (["reading", "checking"].includes(p.state) || (p.state === "waiting" && p.urgent) || (region && region.busy) ? " orbit" : ""), style: zoom === "fit" ? (fitW ? `width:${fitW}px` : "width:60%") : `width:${zoom}%`, onpointerdown: onDown,
                                                       ondblclick: () => { if (poly) endPoly(true); },
                                                       onclickcapture: e => { if (poly || Date.now() - dragged < 350) { e.stopPropagation(); e.preventDefault(); } } },
             h("img", { src: img(id, n), alt: `Scan of page ${n}`, draggable: "false" }),
@@ -3038,18 +3118,22 @@ async function viewReview(id, pageArg, tabArg) {
           side2)),
       h("div", { class: "foot" },
         h("div", { class: "msg" }, h("span", { class: "revcount" }, !ready && !sum.flags ? "" : [
-            ready ? (left ? h("b", { class: "amb" }, `${plural(left, "line")} to review on this page`) : "Nothing to review on this page") : null,
+            ready ? (left ? h("b", { class: "amb" }, `${plural(left, "line")} to review on this page`) : (sum.flags ? "Nothing to review on this page" : null)) : null,
             ready && sum.flags && sum.flags !== left ? " · " : null,
-            sum.flags && sum.flags !== left ? `${plural(sum.flags, "line")} in the document` : (!sum.flags && ready ? " · none in the document" : null)]),
+            sum.flags && sum.flags !== left ? `${plural(sum.flags, "line")} in the document` : null]),
           /* the bookmark of the open page: here, where there is always room for its name */
-          page().bookmark
+          (() => { const many = bmPages().length > 1 ? bmPages().length : 0, bp = bmPage();
+            return bp.bookmark
               ? h("span", { class: "bmk" }, svg("M4 2.5h8v11.5l-4-3-4 3z", 13),
-                  bmEdit ? h("input", { id: "bmname", type: "text", value: page().bookmark, maxlength: 60, "aria-label": "Name of this page's bookmark",
-                      onkeydown: e => { e.stopPropagation(); if (e.key === "Enter") e.target.blur(); if (e.key === "Escape") { bmEdit = false; draw(); } },
-                      onblur: e => { if (!bmEdit) return; bmEdit = false; const v = e.target.value.trim(); if (v && v !== page().bookmark) setBookmark(n, true, v); else draw(); } })
-                    : h("button", { class: "btn link small", title: "Rename this bookmark. Find it again with #" + slug(page().bookmark) + " in the search", onclick: () => { bmEdit = true; draw(); const i = document.getElementById("bmname"); if (i) { i.focus(); i.select(); } } }, page().bookmark),
-                  h("button", { class: "bmx", "aria-label": "Take the bookmark off this page", title: "Take the bookmark off (B)", onclick: () => { bmEdit = false; setBookmark(n, false); } }, "×"))
-              : h("button", { class: "btn small bmadd", title: "Bookmark this page (B). Name it, and find it again with # in the search", onclick: async () => { await setBookmark(n, true); bmEdit = true; draw(); const i = document.getElementById("bmname"); if (i) { i.focus(); i.select(); } } }, svg("M4 2.5h8v11.5l-4-3-4 3z", 13), " Bookmark")),
+                  bmEdit ? [h("input", { id: "bmname", type: "text", value: bp.bookmark, maxlength: 60, "aria-label": many ? `Name of the bookmark of the ${many} selected pages` : "Name of this page's bookmark", autocomplete: "off", role: "combobox", "aria-controls": "bmsug",
+                      oninput: e => { bmPick = 0; bmSuggest(e.target); }, onkeydown: bmKey,
+                      onblur: e => { if (!bmEdit) return; bmEdit = false; const v = e.target.value.trim(); if (v && v !== bp.bookmark) setBookmark(n, true, v); else draw(); } }),
+                    h("div", { id: "bmsug", class: "bmsug", role: "listbox", "aria-label": "Bookmarks there are", hidden: true })]
+                    : h("button", { class: "btn link small", title: (many ? `Rename: the name goes on all ${many} selected pages. ` : "Rename this bookmark. ") + "Find it again with #" + slug(bp.bookmark) + " in the search", onclick: () => { bmEdit = true; draw(); bmFocus(); } }, bp.bookmark),
+                  many && !bmEdit ? h("button", { class: "btn link small", title: `Put this bookmark on all ${many} selected pages`, onclick: () => setBookmark(n, true, bp.bookmark) }, `→ ${many} pages`) : null,
+                  h("button", { class: "bmx", "aria-label": many ? `Take the bookmark off the ${many} selected pages` : "Take the bookmark off this page", title: many ? `Take the bookmark off the ${many} selected pages (B)` : "Take the bookmark off (B)", onclick: () => { bmEdit = false; setBookmark(n, false); } }, "×"))
+              : h("button", { class: "btn small bmadd", title: (many ? `Bookmark the ${many} selected pages (B).` : "Bookmark this page (B).") + " Name it, and find it again with # in the search",
+                  onclick: async () => { await setBookmark(n, true); bmEdit = true; draw(); bmFocus(); } }, svg("M4 2.5h8v11.5l-4-3-4 3z", 13), many ? ` Bookmark ${many} pages` : " Bookmark"); })()),
         h("span", { class: "split" },
           h("button", { class: "btn opt first", disabled: !undone.length, "aria-label": "Undo", title: "Undo the last change (Ctrl+Z)", onclick: () => step(-1) }, svg("M6 3.5 2.5 7 6 10.5M3 7h6.5a3.5 3.5 0 0 1 0 7H7", 15)),
           h("button", { class: "btn opt", disabled: !redone.length, "aria-label": "Redo", title: "Redo (Ctrl+Y)", onclick: () => step(1) }, svg("M10 3.5 13.5 7 10 10.5M13 7H6.5a3.5 3.5 0 0 0 0 7H9", 15))),
@@ -3163,7 +3247,7 @@ async function viewReview(id, pageArg, tabArg) {
     if (to != null) { e.preventDefault(); if (to >= 1 && to <= N && to !== n) { goPage(to); const row = root.querySelector('.prow[aria-current="true"]'); if (row) row.scrollIntoView({ block: "nearest" }); } return; }
     if (e.key === "t" || e.key === "T") { e.preventDefault(); overlay = !overlay; draw(); return; }      // the text over the scan, on and off
     if ((e.key === "f" || e.key === "F") && sum.active > 0) { e.preventDefault(); setFollow(!follow, true); return; }   // keep up with the model, or stay here
-    if (e.key === "b" || e.key === "B") { e.preventDefault(); setBookmark(n, !page().bookmark); return; }                // bookmark this page, or take it off
+    if (e.key === "b" || e.key === "B") { e.preventDefault(); setBookmark(n, !bmPage().bookmark); return; }                // bookmark this page, or take it off
     if (e.key === "n" || e.key === "N") { e.preventDefault(); nextFlag(); return; }                     // on to the next line waiting for review
     if (tab !== "text") return;
     const p = page();
@@ -3192,7 +3276,8 @@ async function viewReview(id, pageArg, tabArg) {
   const timer = setInterval(async () => {
     const busy = ["queued", "working"].includes(doc.outline.state);
     const ae = document.activeElement;
-    const typing = ae && ((["INPUT", "SELECT", "TEXTAREA"].includes(ae.tagName) && ae.type !== "checkbox") || ae.isContentEditable);
+    // (the chat bar keeps the focus after a question is sent: the answer's progress must still be shown)
+    const typing = ae && ae.id !== "askq" && ((["INPUT", "SELECT", "TEXTAREA"].includes(ae.tagName) && ae.type !== "checkbox") || ae.isContentEditable);
     const jobsOn = Object.values(doc.jobs || {}).some(j => j.state === "queued" || j.state === "working");
     if (editing != null || typing || drag || poly || nodeDrag || noteDrag || dragSel || sizing || renaming || (region && region.busy) || !(sum.active > 0 || page().state !== "ready" || busy || jobsOn || groupRun)) return;
     const sig = () => JSON.stringify([doc.pages.map(q => [q.state, q.lines.length]), doc.outline.state, doc.outline.sections.length, engine && engine.state, engine && engine.message, engine && engine.live, doc.jobs, doc.vocab, doc.pages.map(q => [q.tags, q.masks, q.img || 0, q.figures]), doc.options, doc.name, doc.cover, sum.ready, sum.flags, doc.paused]);

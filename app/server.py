@@ -895,13 +895,23 @@ def create_app(settings=None, store=None, engine=None):
         if not body.get("on", True):
             name = ""
         who = settings.who
+        named = bool(" ".join(str(body.get("name") or "").split()))
+        try:
+            more = sorted({int(k) for k in body.get("pages") or []})[:5000]       # the same bookmark on several pages at once
+        except (TypeError, ValueError):
+            return jsonify(error="Those are not page numbers."), 400
 
         def change(d):
-            p = d["pages"][n - 1]
-            if (p.get("bookmark") or "") == name:
-                return
-            p["bookmark"] = name
-            d["history"].append(new_event(who, "bookmark", page=n, rev=p.get("rev"), data={"name": name}))
+            for k in (more or [n]):
+                if not 1 <= k <= len(d["pages"]):
+                    continue
+                p = d["pages"][k - 1]
+                # (a bookmark set with no name is named after its own page, on each page)
+                mine = name if named or not name else f"Page {k}"
+                if (p.get("bookmark") or "") == mine:
+                    continue
+                p["bookmark"] = mine
+                d["history"].append(new_event(who, "bookmark", page=k, rev=p.get("rev"), data={"name": mine}))
         store.mutate(doc_id, change)
         return send_doc(doc_id)
 
@@ -1628,7 +1638,8 @@ def create_app(settings=None, store=None, engine=None):
             if not any(p.get("lines") for p in d["pages"]):
                 return "No page has been transcribed yet, so there is nothing to work a structure out from."
             if d["outline"].get("state") != "working":
-                d["outline"].update(state="queued", error="", qat=time.time())
+                # keep: every section there is stays as it is, and the model only adds what is missing
+                d["outline"].update(state="queued", error="", qat=time.time(), keep=bool(body.get("keep")))
         problem = store.mutate(doc_id, change)
         if problem:
             return jsonify(error=problem), 400

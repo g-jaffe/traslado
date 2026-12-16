@@ -1270,6 +1270,9 @@ class Engine:
                 self.in_call = True
             self._set("working", f"Part {k} of {total}" if total > 1 else "", doc_id, None, "outline")
         self._set("working", "", doc_id, None, "outline")
+        keep = bool(doc["outline"].get("keep"))
+        if keep:                                       # adding only: the model is told every section there is, is locked
+            doc = dict(doc, outline=dict(doc["outline"], sections=[dict(x, locked=True) for x in doc["outline"].get("sections") or []]))
         sections, info = self._call(lambda: self._outline_call(client, doc, n_ctx, bool(s["advanced"].get("short_keys")), progress))
         self.status["last"] = {"step": "outline", "tokens": int(info["tokens"]), "seconds": round(info["seconds"], 1),
                                "write_seconds": round(info["seconds"], 1), "mode": client.mode, "mtp": None}
@@ -1277,9 +1280,14 @@ class Engine:
         def save(d):
             if d["outline"].get("state") != "working":
                 return
-            now_locked = [dict(x) for x in d["outline"].get("sections") or [] if x.get("locked")]   # locked while it ran
+            was = {(x["page"], x["line"]): bool(x.get("locked")) for x in d["outline"].get("sections") or []}
+            now_locked = [dict(x) for x in d["outline"].get("sections") or [] if x.get("locked") or keep]   # locked while it ran
             final = outline.tidy([x for x in sections if not x.get("locked")], now_locked, d, d["outline"].get("sections"))
-            d["outline"].update(state="ready", error="", at=time.time(), sections=final)
+            if keep:                                   # what was kept only for this run goes back to how its padlock stood
+                for x in final:
+                    if (x["page"], x["line"]) in was:
+                        x["locked"] = was[(x["page"], x["line"])]
+            d["outline"].update(state="ready", error="", at=time.time(), sections=final, keep=False)
             d["history"].append(new_event("", "outline", data={"sections": final, "source": "model"}))
         self.store.mutate(doc_id, save)
 
