@@ -341,6 +341,89 @@ refused it ("request (16448 tokens) exceeds the available context size (16384 to
 - **Memory is shown as the system shows it**: 8 GB, not 8.6 (1024 x 1024 x 1024 bytes to the GB), in every place.
 - Settings names the card used, and any built-in graphics it is not using.
 
+## Ask the model as a conversation; the entity editors (0.39.0)
+
+**Ask the model** is a conversation: a chat bar at the bottom (Ctrl+Enter or the *Ask* button sends), the question
+and the answer as chat bubbles, and follow-up questions. The old header and the label over the box are gone.
+
+- A turn is one entry of `doc["searches"]`; turns of one conversation share `chat` (the id of its first turn).
+  `direct` marks a follow-up answered without reading the text again, `asked` holds the question the model wrote for
+  a new search. Forgetting a conversation (`DELETE …/searches/<id>`) removes all its turns.
+- A follow-up (`chat` in the job) first gives the model the conversation so far with every page cited in it
+  (`tags.follow_step`): it either answers from those (references are checked as for any answer, with one correction)
+  or writes one self-contained question. That question is then searched for page by page as usual, and the answer is
+  forced from the new pages, the earlier ones and the conversation (`summary_step(..., turns=…)`).
+- A conversation ends where the model's context does (`tags.chat_fits`): the follow-up is refused with a message to
+  start a new conversation.
+- A `p. N` chip shows the page's summary when the page is cited (also when one of its quotes is cited with it), or the
+  quote alone when only quotes are cited. Clicking a summary opens the page's quotes, the cited ones accented. Opening a
+  quote no longer moves the conversation's scroll position.
+- The page list of an answer is titled **References · n**, centred, in its own tinted border, and folds away.
+  An answer has a collapse button that shows when the pointer is over it.
+
+**Entities panel.** The chart has a y axis (*Pages tagged*, or *Pages found on* before tagging) and no header line.
+An entity's card shows its definition with *Show tagged pages* on the same row; categories are named in their colour,
+not with dots. In *Edit list*, rows are dragged by the tab on their left (arrow keys on the tab move a row too), the
+category drop-down is in the category's colour, removal is a red *Delete*, and focus outlines stay inside their box.
+Categories are a vertical list; typing in the slot between two rows (it opens when pointed at) or in the last row adds
+a category at that place.
+
+Not tested with a real model: whether it chooses well between answering and searching, and the questions it writes.
+
+## Notes to AI that were not followed (0.38.7)
+
+In the prompt that finds the entities, the notes stood as one short paragraph ("What the editor wants on the
+list") above the categories, the instructions and then several pages of text, and a model had let go of them by
+the time it answered. They are now introduced as binding ("they decide what goes on the list and what stays off
+it"), and said once more after the text, just before the answer. The list of categories still follows the notes
+in the prompt: notes that rule a category out are best paired with removing that category.
+
+The hint under the question box of *Ask the model* is gone.
+
+## The categories' bars and their counts (0.38.6)
+
+The counts stood on a white patch laid over the right end of the bars, which cut into the longest bar. They now
+have a column of their own beside the bars, so the longest bar ends cleanly before them.
+
+## The page list's controls, and a slow library (0.38.5)
+
+- **Above the page list.** Two rows that wrap whole: "Pages" with the status-colours toggle and Search, then the two
+  suggestion buttons. Nothing in them shrinks, so nothing is cut off. Status colours is a small toggle button
+  (three coloured squares) in place of a checkbox, whose label was cut off or hidden at most widths. In a list
+  under 250 pixels wide the toggle and Search are icons only; under 330 the buttons read "Accept all" and
+  "Reject all" ("Accept on selected", "Reject on selected").
+- **Entities, with nothing made yet.** Two buttons, *Manually create list* and *AI assisted create*, in place of
+  the Entities bar and its hint. In the AI routines, where nothing has been made (no entities, the categories
+  still the ones every document starts with) each row has one blue *Create* button; *Add* and the rust-coloured
+  *Rewrite* appear once there is something to add to or replace. "Tag the pages" shows once there are entities.
+- **Words inside a figure.** The names on a map or the labels of a diagram are not lines of writing, and the
+  boxes found for them were a clutter of dashed bands across the picture. Lines are now placed with the figures
+  hidden from the line finder, and a line that then has no box of its own at the height of a page-wide figure, or
+  whose box lies inside a figure, is marked as the figure's text: it keeps its words (tinted in the page text) and
+  nothing is drawn for it on the scan. On a page that is one whole picture no line is placed at all.
+- **The library took seconds to open now and then.** Its request also worked out whether the model in use fits
+  this computer, which asks llama.cpp for the graphics cards and looks through the model folders, and did so
+  again whenever the answer was a minute old. That is now done in the background (every ten minutes, or when the
+  model changes) and the library is given the last answer at once.
+
+## A console window flashing up on Windows (0.38.4)
+
+Each time the app started its model, one call to `llama-server --help` (to see whether it has MTP drafts) was made
+without Windows' "no window" flag, so a black console window opened and closed. It now goes through the same
+hidden, once-only call the other checks use. A check in the suite reads every place the app starts a program and
+fails if one could open a console window.
+
+## Export preview that would not open (0.38.3)
+
+A page with a picture standing above its first line, where that line continues a paragraph from the page before,
+stopped the export and its preview ("a missing 'parts' while answering preview"): the line was joined to the
+block before it, which was the picture. A line that continues a paragraph now joins one only when a paragraph is
+what stands before it; after a picture it begins a new one.
+
+**Where the log is.** `traslado.log`: on a Mac in `~/Library/Logs/Traslado/`; on Windows in
+`%LOCALAPPDATA%\Traslado\logs\` (or `%USERPROFILE%\.local\share\Traslado\logs\` where an earlier version made
+that folder); on Linux in `~/.local/share/Traslado/logs/`. The model's own log, `llama-server.log`, is beside it.
+
 ## Small changes (0.38.2)
 
 - In the bars of the categories, the number of pages is the bold figure; the number of entities stands before it,

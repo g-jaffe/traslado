@@ -1685,85 +1685,127 @@ async function viewReview(id, pageArg, tabArg) {
       h("span", { class: "grow" }, label, j.total ? ` · step ${Math.min(j.total, j.done + 1)} of ${j.total}` : " · waiting for the model"),
       h("button", { class: "btn small", onclick: () => stopJob(kind) }, "Stop"));
   }
-  // ---- Ask the model: one answer at a time, with what it rests on
-  let askOpen, askSeen = null, askPagesOpen = true, askRefs = new Set(), askHits = new Set();
+  // ---- Ask the model: conversations. A question, the model's answer with what it rests on, and follow-ups
+  let askChat, askSeen = null, askRefs = new Set(), askSums = new Set(), askRefOpen = new Set(), askHits = new Set(), askFold = new Set(), askList = false;
   const flatText = t => String(t || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
-  function goQuote(pn, quote) {
-    /* open the page a quote is on, with the line it begins on selected */
+  function askGo(pn, quote) {
+    /* open the page a quote or a reference is on, the line a quote begins on selected; the conversation stays where it is scrolled */
+    const at = () => root.querySelector(".askpanel .chat"), sc = at(), y = sc ? sc.scrollTop : 0, back = () => { const c = at(); if (c) c.scrollTop = y; };
     goPage(pn, "ask");
-    const want = flatText(quote).slice(0, 24);
-    if (want.length > 5) { const l = page().lines.find(x => { const t = flatText(x.text); return t.includes(want) || (t.length > 8 && want.startsWith(t.slice(-Math.min(t.length, 12)))) || flatText(quote).startsWith(t.slice(0, 18)); });
-      if (l) { sel = l.id; draw(); reveal("scan"); } }
+    if (quote) { const want = flatText(quote).slice(0, 24);
+      if (want.length > 5) { const l = page().lines.find(x => { const t = flatText(x.text); return t.includes(want) || (t.length > 8 && want.startsWith(t.slice(-Math.min(t.length, 12)))) || flatText(quote).startsWith(t.slice(0, 18)); });
+        if (l) { sel = l.id; draw(); reveal("scan"); } } }
+    back(); requestAnimationFrame(back); setTimeout(back, 60);
+  }
+  function askEnd(turn) {
+    /* after a question is sent, the end of the conversation is shown; when its answer comes, the top of that answer */
+    [60, 350].forEach(ms => setTimeout(() => { const c = root.querySelector(".askpanel .chat"); if (!c) return;
+      const t = turn && c.querySelector(`[data-k="t${turn}"]`); c.scrollTop = t ? Math.max(0, t.offsetTop - c.offsetTop - 8) : c.scrollHeight; }, ms));
   }
   function askPanel() {
-    const busy = running("search"), past = doc.searches || [], when = t => new Date(t * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" });
-    if (askSeen) past.forEach(q => { if (!askSeen.has(q.id)) { askOpen = q.id; askRefs = new Set(); askHits = new Set(); askPagesOpen = true; } });      // a search that has just finished is shown
-    askSeen = new Set(past.map(q => q.id));
-    if (askOpen === undefined || (askOpen && !past.some(q => q.id === askOpen))) askOpen = past.length ? past[0].id : null;
-    const cur = past.find(q => q.id === askOpen) || null, shown = found && found.source === "ask" ? found : null;
-    const show = x => { found = { q: x.query, hits: x.hits, source: "ask", id: x.id }; fMeaning = true; draw(); };
-    const forget = async x => { try { take(await api("DELETE", `/api/docs/${id}/searches/${x.id}`)); if (found && found.id === x.id) { found = null; fMeaning = false; } if (askOpen === x.id) askOpen = undefined; } catch (e) { toast(e.message); } draw(); };
-    const quoteBox = (pn, q, k) => h("button", { class: "aquote", "data-k": pn + "." + k, title: `Open page ${pn} at this passage`, onclick: () => goQuote(pn, q) }, h("span", { class: "qm", "aria-hidden": "true" }, "“"), h("span", {}, q));
-    const result = x => {
-      const s = x.summary || null, byPage = {}; x.hits.forEach(hh => { byPage[hh.page] = hh; });
-      const refKey = (pi, r) => `${pi}:${r.page}.${r.quote}`;
-      const pagesList = askPagesOpen ? h("div", { class: "apages" }, x.hits.map(hh => { const open = askHits.has(hh.page), qs = hh.quotes || [];
-        return h("div", { class: "apage" + (open ? " open" : ""), "data-k": hh.page, "aria-current": String(hh.page === n) },
-          h("div", { class: "aprow" },
-            h("button", { class: "aptog", "aria-expanded": String(open), title: open ? "Hide the quotes" : "Show the quotes from this page", onclick: () => { if (open) askHits.delete(hh.page); else askHits.add(hh.page); draw(); } },
-              h("span", { class: "chev" }, open ? "▾" : "▸"), h("b", {}, `Page ${hh.page}`), h("span", { class: "why" }, hh.why || "")),
-            qs.length ? h("span", { class: "qcount", title: plural(qs.length, "supporting quote") }, `“${qs.length}`) : h("span", { class: "qcount none", title: "The model gave no quote that stands in this page" }, "no quote"),
-            h("button", { class: "btn link small", onclick: () => goPage(hh.page, "ask") }, "Open")),
-          open ? h("div", { class: "apquotes" }, qs.length ? qs.map((q, k) => quoteBox(hh.page, q, k)) : h("div", { class: "hint keep" }, "The model said this page matches but could not point to a passage in it, also when asked again. Read the page before relying on it.")) : null); })) : null;
-      return h("div", { class: "acard", "data-k": "res" + x.id },
-        h("div", { class: "ahead" }, h("div", { class: "aq grow" }, `“${x.query}”`),
-          h("span", { class: "hint keep", style: "white-space:nowrap" }, `${when(x.t)}${x.model ? " · " + x.model : ""}`),
-          h("button", { class: "vdel", "aria-label": "Forget this search", title: "Forget this search", onclick: () => forget(x) }, "×")),
-        !x.hits.length ? h("div", { class: "aanswer none" }, "No page matches.")
-          : [s && s.answer ? h("div", { class: "aanswer" }, s.answer) : (s && s.kind === "find" || !s ? h("div", { class: "aanswer find" }, `${plural(x.hits.length, "page")} match${x.hits.length === 1 ? "es" : ""}.`) : null),
-             s && s.failed ? h("div", { class: "hint keep", style: "padding:0 14px 8px" }, "The pages were found, but the closing answer could not be written: ", s.failed) : null,
-             s && s.points && s.points.length ? h("div", { class: "apoints" }, s.points.map((pt, pi) => h("div", { class: "apoint", "data-k": "pt" + pi },
-               h("div", { class: "aptext" }, pt.text,
-                 pt.refs.map(r => { const key = refKey(pi, r), on = askRefs.has(key);
-                   return h("button", { class: "aref" + (on ? " on" : ""), "data-k": key, "aria-expanded": String(on), title: r.quote ? `Quote ${r.quote} of page ${r.page}: show it` : `The note on page ${r.page}: show it`,
-                     onclick: () => { if (on) askRefs.delete(key); else askRefs.add(key); draw(); } }, `p. ${r.page}`, r.quote ? h("i", {}, `“${r.quote}`) : null); })),
-               pt.refs.filter(r => askRefs.has(refKey(pi, r))).map(r => { const hh = byPage[r.page] || { quotes: [] }, q = r.quote ? (hh.quotes || [])[r.quote - 1] : null;
-                 return h("div", { class: "arefbox", "data-k": "rb" + refKey(pi, r) }, h("div", { class: "caps" }, r.quote ? `Page ${r.page} · quote ${r.quote}` : `Page ${r.page} · what it says`),
-                   q ? quoteBox(r.page, q, r.quote) : h("div", { class: "awhy" }, hh.why || "", " ", h("button", { class: "btn link small", onclick: () => goPage(r.page, "ask") }, "Open the page"))); })))) : null,
-             h("div", { class: "apagehead" },
-               h("button", { class: "aptog head", "aria-expanded": String(askPagesOpen), onclick: () => { askPagesOpen = !askPagesOpen; draw(); if (!askPagesOpen) { const c = root.querySelector(".acard"); if (c) c.scrollIntoView({ block: "nearest" }); } } },
-                 h("span", { class: "chev" }, askPagesOpen ? "▾" : "▸"), h("b", {}, `Pages · ${x.hits.length}`), h("span", { class: "why" }, askPagesOpen ? "" : "collapsed")),
-               askPagesOpen && x.hits.length > 1 ? h("button", { class: "btn link small", onclick: () => { askHits = askHits.size ? new Set() : new Set(x.hits.map(hh => hh.page)); draw(); } }, askHits.size ? "Hide all quotes" : "Show all quotes") : null,
-               h("button", { class: "btn link small", onclick: () => { if (shown && shown.id === x.id) { found = null; fMeaning = false; draw(); } else show(x); } }, shown && shown.id === x.id ? "Show every page in the page list" : "Only these in the page list")),
-             pagesList]);
+    const j = job("search"), busy = running("search"), past = doc.searches || [], when = t => new Date(t * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+    // conversations: a question and the follow-ups asked after it, oldest turn first; the newest conversation first
+    const by = {}; past.forEach(x => { (by[x.chat || x.id] = by[x.chat || x.id] || []).push(x); });
+    const chats = Object.entries(by).map(([cid, turns]) => ({ id: cid, turns: turns.slice().sort((a, b) => a.t - b.t) })).map(c => Object.assign(c, { t: c.turns[c.turns.length - 1].t })).sort((a, b) => b.t - a.t);
+    if (askSeen) past.forEach(x => { if (!askSeen.has(x.id)) { askChat = x.chat || x.id; askRefOpen = new Set([x.id]); askFold.delete(x.id); askEnd(x.id); } });      // a turn that has just finished is shown, its references open
+    else if (past.length) askRefOpen = new Set([chats[0].turns[chats[0].turns.length - 1].id]);
+    askSeen = new Set(past.map(x => x.id));
+    if (askChat === undefined || (askChat && !by[askChat])) askChat = chats.length && !(busy && !j.chat) ? chats[0].id : null;
+    const cur = chats.find(c => c.id === askChat) || null, shown = found && found.source === "ask" ? found : null;
+    const forget = async c => { try { take(await api("DELETE", `/api/docs/${id}/searches/${c.id}`)); if (found && c.turns.some(x => x.id === found.id)) { found = null; fMeaning = false; } if (askChat === c.id) askChat = undefined; } catch (e) { toast(e.message); } draw(); };
+    const quoteBox = (pn, q, key, cited) => h("button", { class: "aquote" + (cited ? " cited" : ""), "data-k": key, title: `Open page ${pn} at this passage`, onclick: () => askGo(pn, q) }, h("span", { class: "qm", "aria-hidden": "true" }, "“"), h("span", {}, q));
+    const send = () => { if (busy) return; const q = askQ.trim(); if (!q) { toast("Type your question."); return; } askQ = ""; const box = document.getElementById("askq"); if (box) box.value = "";
+      startJob(Object.assign({ kind: "search", query: q }, cur ? { chat: cur.id } : {})); askEnd(); };
+    const turnView = x => {
+      const s = x.summary || null, hitOf = {}; x.hits.forEach(hh => { hitOf[hh.page] = hh; });
+      const folded = askFold.has(x.id), refsOpen = askRefOpen.has(x.id);
+      const answer = !x.hits.length ? "I found no page that matches." : (s && s.answer ? s.answer : `${plural(x.hits.length, "page")} match${x.hits.length === 1 ? "es" : ""}.`);
+      const points = s && s.points && s.points.length ? h("div", { class: "apoints" }, s.points.map((pt, pi) => {
+        // one chip a page; what opens under the point is that page's summary when the page is cited, else the quotes cited from it
+        const pages = []; pt.refs.forEach(r => { let g = pages.find(q => q.page === r.page); if (!g) pages.push(g = { page: r.page, whole: false, quotes: [] }); if (r.quote) g.quotes.push(r.quote); else g.whole = true; });
+        return h("div", { class: "apoint", "data-k": "pt" + pi },
+          h("div", { class: "aptext" }, pt.text, pages.map(g => { const key = `${x.id}:${pi}:${g.page}`, on = askRefs.has(key);
+            return h("button", { class: "aref" + (on ? " on" : ""), "data-k": key, "aria-expanded": String(on), title: `What this rests on, from page ${g.page}`, onclick: () => { if (on) askRefs.delete(key); else askRefs.add(key); draw(); } }, `p. ${g.page}`); })),
+          pages.filter(g => askRefs.has(`${x.id}:${pi}:${g.page}`)).map(g => { const hh = hitOf[g.page] || { quotes: [], why: "" }, key = `${x.id}:${pi}:${g.page}`, qs = hh.quotes || [], more = askSums.has(key);
+            return h("div", { class: "arefbox", "data-k": "rb" + key },
+              g.whole || !g.quotes.length
+                ? [h("button", { class: "asum", "aria-expanded": String(more), disabled: !qs.length, title: qs.length ? (more ? "Hide its quotes" : "Show the quotes this rests on") : "", onclick: () => { if (more) askSums.delete(key); else askSums.add(key); draw(); } },
+                     qs.length ? h("span", { class: "chev" }, more ? "▾" : "▸") : null, h("span", {}, hh.why || `Page ${g.page}`)),
+                   more ? qs.map((q, k) => quoteBox(g.page, q, key + "q" + k, g.quotes.includes(k + 1))) : null]
+                : g.quotes.map(k => qs[k - 1] ? quoteBox(g.page, qs[k - 1], key + "q" + k, false) : null)); })); })) : null;
+      const refs = x.hits.length ? h("div", { class: "arefs" + (refsOpen ? " open" : "") },
+        h("div", { class: "arefhead" },
+          h("button", { class: "arefttl", "aria-expanded": String(refsOpen), title: refsOpen ? "Collapse the references" : "Show the pages this rests on", onclick: () => { if (refsOpen) askRefOpen.delete(x.id); else askRefOpen.add(x.id); draw(); } },
+            h("span", { class: "chev" }, refsOpen ? "▾" : "▸"), h("b", {}, `References · ${x.hits.length}`)),
+          refsOpen ? h("div", { class: "arefacts" },
+            x.hits.length > 1 ? h("button", { class: "btn link small", onclick: () => { const mine = x.hits.map(hh => x.id + ":" + hh.page), any = mine.some(k => askHits.has(k)); mine.forEach(k => any ? askHits.delete(k) : askHits.add(k)); draw(); } }, x.hits.some(hh => askHits.has(x.id + ":" + hh.page)) ? "Hide quotes" : "Show quotes") : null,
+            h("button", { class: "btn link small", title: "Show only these pages in the page list", onclick: () => { if (shown && shown.id === x.id) { found = null; fMeaning = false; } else { found = { q: x.query, hits: x.hits, source: "ask", id: x.id }; fMeaning = true; } draw(); } }, shown && shown.id === x.id ? "All pages" : "Filter pages")) : null),
+        refsOpen ? h("div", { class: "apages" }, x.hits.map(hh => { const hk = x.id + ":" + hh.page, open = askHits.has(hk), qs = hh.quotes || [];
+          return h("div", { class: "apage" + (open ? " open" : ""), "data-k": hh.page, "aria-current": String(hh.page === n) },
+            h("div", { class: "aprow" },
+              h("button", { class: "aptog", "aria-expanded": String(open), title: open ? "Hide the quotes" : "Show the quotes from this page", onclick: () => { if (open) askHits.delete(hk); else askHits.add(hk); draw(); } },
+                h("span", { class: "chev" }, open ? "▾" : "▸"), h("b", {}, `Page ${hh.page}`), h("span", { class: "why" }, hh.why || "")),
+              qs.length ? null : h("span", { class: "qcount none", title: "The model gave no quote that stands in this page" }, "no quote"),
+              h("button", { class: "btn link small", onclick: () => askGo(hh.page) }, "Open")),
+            open ? h("div", { class: "apquotes" }, qs.length ? qs.map((q, k) => quoteBox(hh.page, q, hk + "q" + k, false)) : h("div", { class: "hint keep" }, "The model said this page matches but could not point to a passage in it, also when asked again.")) : null); })) : null) : null;
+      return h("div", { class: "turn" + (folded ? " folded" : ""), "data-k": "t" + x.id },
+        h("div", { class: "msg me" }, h("div", { class: "bub" }, x.query)),
+        h("div", { class: "msg ai" }, h("div", { class: "bub" },
+          h("button", { class: "foldbtn", "aria-label": folded ? "Open this answer" : "Collapse this answer", title: folded ? "Open this answer" : "Collapse this answer", onclick: () => { if (folded) askFold.delete(x.id); else askFold.add(x.id); draw(); } }, folded ? "▸" : "▾"),
+          h("div", { class: "aanswer" }, answer),
+          folded ? null : [s && s.failed ? h("div", { class: "hint keep" }, "The pages were found, but the answer could not be written: ", s.failed) : null,
+            points, refs,
+            h("div", { class: "ameta" }, [x.direct ? "from this conversation" : (x.asked ? `searched for “${x.asked}”` : `read ${plural(x.pages || 0, "page")}`), x.model, when(x.t)].filter(Boolean).join(" · "))])));
     };
-    const j = job("search");
-    return h("div", { class: "lines doctab askpanel" },
-      h("div", { class: "scard" }, h("div", { class: "schd" }, h("b", {}, "Ask the model"), h("span", { class: "hint keep" }, "it reads the whole transcription for each question")),
-        h("div", { class: "again inpanel" },
-          h("div", { class: "field" }, h("label", { for: "askq" }, "What do you want to know, or find?"),
-            h("textarea", { id: "askq", rows: 3, maxlength: 400, value: askQ, placeholder: "For example: what does the writer say about translating? · where she speaks of her family",
-                            oninput: e => { askQ = e.target.value; }, onkeydown: e => e.stopPropagation() }),
-            h("div", { class: "hint keep" }, "The model reads every page, notes what each says with quotes from it (each quote is checked against the page), then writes a short answer from those notes. A question gets an answer; a request to find something gets the pages.")),
-          h("div", { class: "row", style: "gap:8px" },
-            h("button", { class: "btn primary", disabled: busy || !sum.ready, onclick: () => { if (!askQ.trim()) { toast("Type your question."); return; } startJob({ kind: "search", query: askQ }); } }, busy ? (j && j.writing ? "Writing the answer…" : "Reading…") : "Ask"),
-            (() => { const k = sum.ask || {}; if (!k.chars) return null;
-              const size = `${plural(sum.ready, "page")} to read${k.calls ? `, in ${plural(k.calls + 1, "call")} to the model` : ""}`;
-              return h("span", { class: "hint keep" }, k.seconds ? `${k.seconds < 50 ? "about " + Math.max(1, Math.round(k.seconds)) + " s" : fmtDur(k.seconds)} · ${size}` : `${size} · no time estimate yet: the first question measures it`); })()),
-          jobLine("search", j && j.writing ? "The model is writing the answer" : "The model is reading the text"))),
-      cur ? result(cur) : null,
-      past.length > (cur ? 1 : 0) ? h("div", { class: "scard" }, h("div", { class: "schd" }, h("b", {}, "Earlier questions"), h("span", { class: "hint keep grow" }, "kept with this document")),
-        h("div", { class: "askpast" }, past.map(x => h("div", { class: "pastitem" + (x.id === askOpen ? " open" : ""), "data-k": x.id },
-          h("div", { class: "row", style: "gap:8px" },
-            h("button", { class: "pasttog", "aria-pressed": String(x.id === askOpen), title: "Show this answer", onclick: () => { askOpen = x.id; askRefs = new Set(); askHits = new Set(); draw(); const c = root.querySelector(".acard"); if (c) c.scrollIntoView({ block: "start", behavior: "smooth" }); } },
-              h("span", { class: "q" }, `“${x.query}”`)),
-            h("span", { class: "hint keep", style: "white-space:nowrap" }, `${plural(x.hits.length, "page")} · ${when(x.t)}`),
-            h("button", { class: "vdel", "aria-label": "Forget this search", title: "Forget this search", onclick: () => forget(x) }, "×")))))) : null);
+    const pending = busy && ((j.chat || null) === (cur ? cur.id : null)) ? h("div", { class: "turn", "data-k": "pending" },
+      h("div", { class: "msg me" }, h("div", { class: "bub" }, j.query || "")),
+      h("div", { class: "msg ai" }, h("div", { class: "bub wait" }, h("span", { class: "spinner" }),
+        h("span", { class: "grow" }, j.writing ? "Writing the answer…" : j.total ? `Reading the text · step ${Math.min(j.total, j.done + 1)} of ${j.total}` : "Waiting for the model…", j.asked ? h("div", { class: "hint keep" }, `Searching for “${j.asked}”`) : null),
+        h("button", { class: "btn small", onclick: () => stopJob("search") }, "Stop")))) : null;
+    const k = sum.ask || {};
+    return h("div", { class: "lines doctab askpanel chatmode" },
+      h("div", { class: "chatbar" },
+        cur ? h("button", { class: "btn small", disabled: busy, onclick: () => { askChat = null; draw(); const q = document.getElementById("askq"); if (q) q.focus(); } }, "+ New conversation") : h("b", { class: "caps" }, chats.length ? "New conversation" : ""),
+        h("span", { class: "grow" }),
+        chats.length ? h("button", { class: "btn small" + (askList ? " dark" : ""), "aria-expanded": String(askList), onclick: () => { askList = !askList; draw(); } }, `Conversations · ${chats.length}`) : null),
+      askList ? h("div", { class: "scard chatlist" }, chats.map(c => h("div", { class: "pastitem" + (c.id === askChat ? " open" : ""), "data-k": c.id },
+        h("div", { class: "row", style: "gap:8px" },
+          h("button", { class: "pasttog", "aria-pressed": String(c.id === askChat), title: "Open this conversation", onclick: () => { askChat = c.id; askList = false; askRefs = new Set(); askSums = new Set(); draw(); } }, h("span", { class: "q" }, c.turns[0].query)),
+          h("span", { class: "hint keep", style: "white-space:nowrap" }, `${c.turns.length > 1 ? plural(c.turns.length, "question") + " · " : ""}${when(c.t)}`),
+          h("button", { class: "vdel", "aria-label": "Forget this conversation", title: "Forget this conversation", onclick: () => forget(c) }, "×"))))) : null,
+      h("div", { class: "chat" }, cur ? cur.turns.map(turnView) : null, pending,
+        !cur && !pending ? h("div", { class: "chatempty" }, "Ask a question about this document, or ask the model to find something in it.") : null,
+        j && j.state === "error" ? h("div", { class: "note", style: "margin:0" }, j.error) : null),
+      h("div", { class: "composer" },
+        h("textarea", { id: "askq", rows: 2, maxlength: 400, value: askQ, "aria-label": cur ? "A follow-up question" : "Your question", placeholder: cur ? "Ask a follow-up…" : "Ask about this document…",
+                        oninput: e => { askQ = e.target.value; }, onkeydown: e => { e.stopPropagation(); if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } } }),
+        h("button", { class: "btn primary send", disabled: busy || !sum.ready, title: "Send (Ctrl+Enter)", onclick: send }, busy ? "…" : "Ask"),
+        h("div", { class: "chint" }, cur ? "Ctrl+Enter to send · answered from this conversation when it can be, else the text is searched again"
+          : `Ctrl+Enter to send · ${plural(sum.ready, "page")} to read${k.seconds ? ", " + (k.seconds < 50 ? "about " + Math.max(1, Math.round(k.seconds)) + " s" : fmtDur(k.seconds)) : ""}`)));
   }
 
   // ---- Keywords and entities: see (the plots), browse (the list), change (by hand, or with the model), tag
   const KWPAL = ["#5B8DEF", "#E8A33D", "#4CB782", "#D9647A", "#9B7BE0", "#3FB6C6", "#C98A5E", "#8FA838", "#E06FB8", "#7A8AA0", "#B5654A", "#5E6AD2"];
   let kwMode = "view", kwSort = "order", kwGroup = false, kwCat = null, kwSel = null, newTypeName = "", newAbout = "", kwArm = "";
+  // a category's colour darkened enough to be read as text on white
+  const kwInk = t => { const c = kwColor(t), n = parseInt(c.slice(1), 16), f = v => Math.round(v * 0.68).toString(16).padStart(2, "0"); return "#" + f(n >> 16) + f((n >> 8) & 255) + f(n & 255); };
+  function dragRows(ev, listSel, key, done) {
+    /* reorder a list by dragging a row's tab: a line shows where the row will land; done(from, to) is given its old and new place */
+    ev.preventDefault();
+    const rows = () => [...root.querySelectorAll(listSel + " > [data-drag]")], from = rows().findIndex(r => r.dataset.k === key); if (from < 0) return;
+    let slot = from;
+    const paint = on => rows().forEach((r, i, a) => { r.classList.toggle("dragging", on && i === from); r.classList.toggle("dropb", on && slot === i && slot !== from && slot !== from + 1); r.classList.toggle("dropa", on && slot === a.length && i === a.length - 1 && from !== a.length - 1); });
+    const mv = e => { const rs = rows(); slot = rs.length; for (let i = 0; i < rs.length; i++) { const b = rs[i].getBoundingClientRect(); if (e.clientY < b.top + b.height / 2) { slot = i; break; } } paint(true); };
+    const up = () => { window.removeEventListener("pointermove", mv); window.removeEventListener("pointerup", up); window.removeEventListener("pointercancel", up); paint(false); document.body.classList.remove("rowdrag");
+      const to = slot > from ? slot - 1 : slot; if (to !== from) done(from, to); };
+    document.body.classList.add("rowdrag"); paint(true);
+    window.addEventListener("pointermove", mv); window.addEventListener("pointerup", up); window.addEventListener("pointercancel", up);
+  }
+  const moved = (a, from, to) => { const b = a.slice(), [x] = b.splice(from, 1); b.splice(Math.max(0, Math.min(b.length, to)), 0, x); return b; };
+  // the tab a row is dragged by (the arrow keys move the row too)
+  const dragTab = (listSel, key, label, color, k, n, done) => h("button", { class: "dtab", style: color ? `background:${color}` : "", "aria-label": `Move ${label}: drag, or use the up and down arrow keys`, title: "Drag to reorder",
+    onpointerdown: e => dragRows(e, listSel, key, done),
+    onkeydown: e => { if (e.key === "ArrowUp" && k > 0) { e.preventDefault(); done(k, k - 1); } else if (e.key === "ArrowDown" && k < n - 1) { e.preventDefault(); done(k, k + 1); } } }, h("span", { "aria-hidden": "true" }, "⋮⋮"));
   const kwColor = t => KWPAL[Math.max(0, doc.vocab.types.indexOf(t)) % KWPAL.length];
   const kwVal = it => it.tagged || it.count || 0;
   function kwPlots(items) {
@@ -1774,7 +1816,7 @@ async function viewReview(id, pageArg, tabArg) {
     const cats = h("div", { class: "kwcats", role: "group", "aria-label": "Categories: click one to show only its entities in the chart below" }, per.map(c => { const w = Math.max(3, 100 * (c.v || c.n) / top), on = kwCat === c.t;
       return h("button", { class: "kwcat" + (on ? " on" : "") + (kwCat && !on ? " dim" : ""), "data-k": c.t, "aria-pressed": String(on), title: on ? "Show every category again" : `Show only ${c.t} in the chart below`,
         onclick: () => { kwCat = on ? null : c.t; draw(); } },
-        h("span", { class: "cb", style: `width:${w}%;background:${kwColor(c.t)}` }), h("span", { class: "nm" }, c.t), h("span", { class: "ct", title: `${c.n} ${c.n === 1 ? "entity" : "entities"}, on ${c.v} ${c.v === 1 ? "page" : "pages"} in all` }, h("small", {}, `${c.n} ${c.n === 1 ? "entity" : "entities"}`), h("b", {}, c.v))); }));
+        h("span", { class: "trk" }, h("span", { class: "cb", style: `width:${w}%;background:${kwColor(c.t)}` }), h("span", { class: "nm" }, c.t)), h("span", { class: "ct", title: `${c.n} ${c.n === 1 ? "entity" : "entities"}, on ${c.v} ${c.v === 1 ? "page" : "pages"} in all` }, h("small", {}, `${c.n} ${c.n === 1 ? "entity" : "entities"}`), h("b", {}, c.v))); }));
     // every entry as a bar, tallest first, in the colour of its type
     const list = items.filter(x => !kwCat || x.type === kwCat).slice().sort((a, b) => kwVal(b) - kwVal(a) || a.term.localeCompare(b.term)), cut = list.slice(0, 160);
     // labels: the top entry of each category, and the chosen one. They stand above the bars as a staircase, from the tallest
@@ -1783,22 +1825,26 @@ async function viewReview(id, pageArg, tabArg) {
     types.forEach(t => { const i = cut.findIndex(x => x.type === t); if (i >= 0) want.push(i); });
     const si = cut.findIndex(x => x.id === kwSel); if (si >= 0 && !want.includes(si)) want.push(si);
     want.sort((a, b) => a - b);
-    const ROW = 15, W = 560, L = 8, R = 8, TOP = 12 + ROW * Math.max(1, want.length), BOT = 8, ph = 130, H = TOP + ph + BOT, pw = W - L - R, max = Math.max(1, ...cut.map(kwVal));
+    const ROW = 15, W = 560, L = 40, R = 8, TOP = 12 + ROW * Math.max(1, want.length), BOT = 8, ph = 130, H = TOP + ph + BOT, pw = W - L - R, max = Math.max(1, ...cut.map(kwVal));
     const bw = Math.min(40, pw / Math.max(1, cut.length)), gap = bw > 6 ? Math.min(3, bw * 0.18) : (bw > 2.5 ? 0.6 : 0);
     const X = i => L + i * bw, Yt = v => TOP + ph - Math.max(v ? 2 : 0.5, ph * v / max);
     const labels = want.map((i, k) => { const it = cut[i], text = it.term.length > 30 ? it.term.slice(0, 29) + "…" : it.term, tw = text.length * 6.6 + 4, cx = X(i) + (bw - gap) / 2, ty = Yt(kwVal(it));
-      const x0 = Math.max(2, Math.min(cx + 9, W - tw - 2)), y = 14 + k * ROW;
+      const x0 = Math.max(L, Math.min(cx + 9, W - tw - 2)), y = 14 + k * ROW;
       return { i, it, text, cx, ty, x0, tw, y, lx: Math.max(x0 - 3, Math.min(cx, x0 + tw)) }; });
     const chart = svgEl("svg", { class: "kwhist", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `${cut.length} entities by the number of pages each is ${anyTag ? "tagged on" : "found on"}` },
       svgEl("line", { class: "base", x1: L, x2: W - R, y1: TOP + ph + 0.5, y2: TOP + ph + 0.5 }),
+      // the y axis: what the height of a bar counts, with the top of the scale and its middle
+      svgEl("line", { class: "base", x1: L - 0.5, x2: L - 0.5, y1: TOP, y2: TOP + ph + 0.5 }),
+      [...new Set([max, Math.round(max / 2), 0])].map(v => [svgEl("line", { class: "base", x1: L - 4, x2: L - 0.5, y1: (TOP + ph - ph * v / max + 0.5).toFixed(1), y2: (TOP + ph - ph * v / max + 0.5).toFixed(1) }),
+        svgEl("text", { class: "tick", x: L - 6, y: (TOP + ph - ph * v / max + 4).toFixed(1), "text-anchor": "end" }, String(v))]),
+      svgEl("text", { class: "axis", transform: `translate(10 ${(TOP + ph / 2).toFixed(1)}) rotate(-90)`, "text-anchor": "middle" }, anyTag ? "Pages tagged" : "Pages found on"),
       cut.map((it, i) => svgEl("rect", { class: "b" + (it.id === kwSel ? " sel" : ""), "data-k": it.id, x: X(i).toFixed(2), y: Yt(kwVal(it)).toFixed(2), width: Math.max(0.6, bw - gap).toFixed(2), height: (TOP + ph - Yt(kwVal(it))).toFixed(2), fill: kwColor(it.type), rx: bw > 8 ? 1.5 : 0,
         onclick: () => { kwSel = kwSel === it.id ? null : it.id; draw(); } }, svgEl("title", {}, `${it.term} (${it.type}): ${kwVal(it)} ${kwVal(it) === 1 ? "page" : "pages"}`))),
       labels.map(lb => [svgEl("path", { class: "lead", d: `M${lb.cx.toFixed(1)} ${(lb.ty - 2).toFixed(1)} V${(lb.y - 3.5).toFixed(1)} H${(lb.x0 - 2).toFixed(1)}` }),
         svgEl("circle", { class: "leaddot", cx: lb.cx.toFixed(1), cy: (lb.ty - 2).toFixed(1), r: 1.6, fill: kwColor(lb.it.type) }),
         svgEl("text", { class: "lab" + (lb.it.id === kwSel ? " sel" : ""), x: (lb.x0 + 1).toFixed(1), y: lb.y.toFixed(1) }, lb.text)]));
     return h("div", { class: "kwplots" }, cats,
-      h("div", { class: "kwchart" }, h("div", { class: "kwdh" }, h("span", {}, kwCat ? `${kwCat} · ${list.length}` : `All entities · ${list.length}`), h("span", { class: "grow" }),
-          h("span", {}, anyTag ? "pages tagged" : "pages where it stands in the text"), kwCat ? h("button", { class: "kwall", onclick: () => { kwCat = null; draw(); } }, "show all") : null),
+      h("div", { class: "kwchart" }, kwCat ? h("div", { class: "kwdh" }, h("span", { class: "grow" }), h("button", { class: "kwall", onclick: () => { kwCat = null; draw(); } }, "show all categories")) : null,
         chart, list.length > cut.length ? h("div", { class: "kwdh" }, `The ${cut.length} with the most pages are drawn.`) : null));
   }
   function keywordsRow() {
@@ -1807,6 +1853,8 @@ async function viewReview(id, pageArg, tabArg) {
     if (kwCat && !types.includes(kwCat)) kwCat = null;
     if (kwSel && !items.some(x => x.id === kwSel)) kwSel = null;
     const notes = vPrompt != null ? vPrompt : v.prompt;
+    // nothing made yet: no entities, and the categories still the ones every document starts with
+    const untouched = !items.length && types.join("|") === "person|place|institution|work|date|keyword", empty = !items.length && kwMode === "view";
     const saveItems = its => saveVocab({ items: its });
     const seg = (label, cur, opts, set) => h("div", { class: "kwseg", role: "group", "aria-label": label }, opts.map(([k, t]) => h("button", { "aria-pressed": String(cur === k), "data-k": String(k), onclick: () => { set(k); draw(); } }, t)));
     // ---- the model's two routines, both steered by the same notes
@@ -1814,34 +1862,35 @@ async function viewReview(id, pageArg, tabArg) {
     const routine = (key, title, addLabel, redoLabel, has, run) => h("div", { class: "airow", "data-k": key },
       h("div", { class: "grow" }, h("b", {}, title)),
       has ? h("button", { class: "aibtn add", disabled: aiBusy || !sum.ready, title: "Keeps everything there is and adds what is missing", onclick: () => { kwArm = ""; run(true); } }, h("i", {}, "+"), addLabel) : null,
-      h("button", { class: "aibtn redo" + (armed(key) ? " armed" : ""), disabled: aiBusy || !sum.ready, title: has ? "Throws away what there is and makes it anew" : "", onclick: () => { if (has && !armed(key)) { kwArm = key; draw(); return; } kwArm = ""; run(false); } },
-        h("i", {}, has ? "↻" : "✦"), armed(key) ? "Click again: replaces all" : (has ? redoLabel : addLabel.replace(/^Add /, "Make the "))));
+      h("button", { class: "aibtn " + (has ? "redo" : "make") + (armed(key) ? " armed" : ""), disabled: aiBusy || !sum.ready, title: has ? "Throws away what there is and makes it anew" : "", onclick: () => { if (has && !armed(key)) { kwArm = key; draw(); return; } kwArm = ""; run(false); } },
+        h("i", {}, has ? "↻" : "✦"), armed(key) ? "Click again: replaces all" : (has ? redoLabel : addLabel.replace(/^Add /, "Create "))));
     const ai = kwMode === "ai" ? h("div", { class: "aibox" },
       h("div", { class: "field" }, h("label", { for: "vprompt" }, "Notes to AI"),
         h("textarea", { id: "vprompt", rows: 3, maxlength: 1200, value: notes, placeholder: "What the index is for and what to look out for. For example: the nuns and confessors named, the convents and towns, the devotions and illnesses described",
                         oninput: e => { vPrompt = e.target.value; }, onchange: e => saveVocab({ prompt: e.target.value }) })),
       h("div", { class: "aiflow" },
-        routine("types", "1 · Categories", "Add categories", "Rewrite categories", types.length > 0,
+        routine("types", "1 · Categories", "Add categories", "Rewrite categories", !untouched,
           keep => startJob({ kind: "types", prompt: notes, keep })),
         jobLine("types", "Choosing the categories"),
         routine("vocab", "2 · Entities", "Add entities", "Rewrite entities", items.length > 0,
           keep => startJob({ kind: "vocab", prompt: notes, types, keep })),
         jobLine("vocab", "Finding the entities"))) : null;
     // ---- the types of entry: above the entities, which fall under them
+    const addType = (at, name) => { const nv = String(name || "").trim().toLowerCase(); if (!nv) return false; if (types.includes(nv)) { toast("There is already a category with that name."); return false; }
+      const a = types.slice(); a.splice(at, 0, nv); saveVocab({ types: a }); return true; };
+    // a place to type a new category: between two rows (it opens when pointed at or clicked into), and always at the end
+    const typeSlot = at => h("input", { class: "tyins" + (at === types.length ? " last" : ""), "data-k": "ins" + at, type: "text", maxlength: 24, placeholder: at === types.length ? "Type a new category…" : "Type a new category to put here…", "aria-label": at === types.length ? "A new category, at the end" : `A new category, before ${types[at]}`,
+      onkeydown: e => { e.stopPropagation(); if (e.key === "Enter") e.target.blur(); else if (e.key === "Escape") { e.target.value = ""; e.target.blur(); } },
+      onchange: e => { const v = e.target.value; e.target.value = ""; addType(at, v); } });
     const typeEdit = kwMode === "manual" ? h("div", { class: "kwtypes edit" }, h("div", { class: "caps" }, "Categories"),
-      h("div", { class: "tychips" }, types.map((t, k) => h("span", { class: "tychip", "data-k": t },
-        h("i", { style: `background:${kwColor(t)}` }),
-        h("input", { type: "text", value: t, maxlength: 24, "aria-label": `Category ${k + 1}`, style: `width:${Math.max(5, t.length + 1)}ch`,
+      h("div", { class: "tylist" }, types.map((t, k) => [typeSlot(k), h("div", { class: "tyrow", "data-k": t, "data-drag": "1" },
+        dragTab(".tylist", t, `the category ${t}`, kwColor(t), k, types.length, (from, to) => saveVocab({ types: moved(types, from, to) })),
+        h("input", { type: "text", value: t, maxlength: 24, "aria-label": `Category ${k + 1}`, style: `color:${kwInk(t)}`,
           onchange: e => { const nv = e.target.value.trim().toLowerCase(); if (!nv || nv === t) { e.target.value = t; return; } if (types.includes(nv)) { toast("There is already a category with that name."); e.target.value = t; return; }
             saveVocab({ types: types.map(x => x === t ? nv : x), items: items.map(x => x.type === t ? Object.assign({}, x, { type: nv }) : x) }); } }),
-        h("button", { class: "mini", disabled: k === 0, "aria-label": `Move ${t} earlier`, title: "Earlier", onclick: () => { const a = types.slice(); [a[k - 1], a[k]] = [a[k], a[k - 1]]; saveVocab({ types: a }); } }, "‹"),
-        h("button", { class: "mini", disabled: k === types.length - 1, "aria-label": `Move ${t} later`, title: "Later", onclick: () => { const a = types.slice(); [a[k + 1], a[k]] = [a[k], a[k + 1]]; saveVocab({ types: a }); } }, "›"),
-        h("button", { class: "mini x", disabled: types.length < 2, "aria-label": `Remove the category ${t}`, title: items.some(x => x.type === t) ? "Remove this category: its entities go under the last category" : "Remove this category",
-          onclick: () => saveVocab({ types: types.filter(x => x !== t) }) }, "×"))),
-        h("span", { class: "tychip new" }, h("input", { type: "text", value: newTypeName, maxlength: 24, placeholder: "new category", "aria-label": "A new category", oninput: e => { newTypeName = e.target.value; },
-          onkeydown: e => { if (e.key === "Enter" && newTypeName.trim()) { const nv = newTypeName.trim().toLowerCase(); newTypeName = ""; if (!types.includes(nv)) saveVocab({ types: types.concat([nv]) }); } } }),
-          h("button", { class: "mini", "aria-label": "Add the category", onclick: () => { const nv = newTypeName.trim().toLowerCase(); if (!nv) return; newTypeName = ""; if (!types.includes(nv)) saveVocab({ types: types.concat([nv]) }); else draw(); } }, "+"))))
-      : (items.length || kwMode === "ai" ? h("div", { class: "kwtypes" }, h("span", { class: "caps" }, "Categories"), types.map(t => h("span", { class: "tydot", "data-k": t }, h("i", { style: `background:${kwColor(t)}` }), t))) : null);
+        h("button", { class: "delbtn", disabled: types.length < 2, "aria-label": `Delete the category ${t}`, title: items.some(x => x.type === t) ? "Delete this category: its entities go under the last category" : "Delete this category",
+          onclick: () => saveVocab({ types: types.filter(x => x !== t) }) }, "Delete"))]), typeSlot(types.length)))
+      : (items.length || (kwMode === "ai" && !untouched) ? h("div", { class: "kwtypes" }, h("span", { class: "caps" }, "Categories"), types.map(t => h("b", { class: "tyname", "data-k": t, style: `color:${kwInk(t)}` }, t))) : null);
     // ---- the entities
     const order = {}; items.forEach((x, k) => { order[x.id] = k; });
     const sorted = kwMode === "manual" ? items : items.slice().sort(kwSort === "count" ? (a, b) => kwVal(b) - kwVal(a) || order[a.id] - order[b.id] : kwSort === "alpha" ? (a, b) => a.term.localeCompare(b.term, undefined, { sensitivity: "base" }) : (a, b) => order[a.id] - order[b.id]);
@@ -1849,28 +1898,31 @@ async function viewReview(id, pageArg, tabArg) {
     const viewRow = it => { const on = kwSel === it.id;
       return h("div", { class: "erow" + (on ? " on" : ""), "data-k": it.id },
         h("button", { class: "emain", "aria-pressed": String(on), title: "Show this entity in the chart", onclick: () => { kwSel = on ? null : it.id; if (!on && kwCat && it.type !== kwCat) kwCat = null; draw(); } },
-          h("i", { style: `background:${kwColor(it.type)}` }), h("span", { class: "tm" }, it.term), h("span", { class: "ab" }, it.about || ""), kwGroup ? null : h("span", { class: "ty" }, it.type), h("span", { class: "n" }, kwVal(it))),
-        on ? h("div", { class: "emore" }, it.about ? h("div", { class: "abfull" }, it.about) : h("div", { class: "hint keep" }, "No definition yet. “Edit list” lets you write one; the model writes one for each entity it finds."),
-          h("div", { class: "row", style: "gap:10px" }, h("span", { class: "hint keep" }, it.tagged ? `${plural(it.tagged, "page")} tagged` : `In the text of ${plural(it.count || 0, "page")}; not tagged yet`),
-            it.tagged ? h("button", { class: "btn link small", onclick: () => { if (fTags.has(it.id)) fTags.delete(it.id); else fTags.add(it.id); draw(); } }, fTags.has(it.id) ? "Show every page again" : "Show only its pages") : null)) : null); };
-    const editRow = (it, k) => h("div", { class: "erow edit", "data-k": it.id },
-      h("span", { class: "mv" }, h("button", { class: "mini", disabled: k === 0, "aria-label": `Move ${it.term} up`, onclick: () => move(it, -1) }, "▲"), h("button", { class: "mini", disabled: k === items.length - 1, "aria-label": `Move ${it.term} down`, onclick: () => move(it, 1) }, "▼")),
-      h("i", { style: `background:${kwColor(it.type)}` }),
+          h("span", { class: "tm" }, it.term), h("span", { class: "ab" }, it.about || ""), kwGroup ? null : h("span", { class: "ty", style: `color:${kwInk(it.type)}` }, it.type), h("span", { class: "n" }, kwVal(it))),
+        on ? h("div", { class: "emore" }, h("div", { class: "abfull" + (it.about ? "" : " none") }, it.about || "No definition yet. “Edit list” lets you write one; the model writes one for each entity it finds."),
+          it.tagged ? h("button", { class: "btn link small", "aria-pressed": String(fTags.has(it.id)), title: `Show only the ${plural(it.tagged, "page")} tagged with this entity in the page list`, onclick: () => { if (fTags.has(it.id)) fTags.delete(it.id); else fTags.add(it.id); draw(); } }, fTags.has(it.id) ? "Show all pages" : "Show tagged pages") : null) : null); };
+    const typeSelect = (cur, label, set) => h("select", { class: "tysel", "aria-label": label, style: `color:${kwInk(cur)};border-left-color:${kwColor(cur)}`, onchange: e => set(e.target.value) },
+      types.map(t => h("option", { value: t, selected: t === cur, style: `color:${kwInk(t)}` }, t)));
+    const editRow = (it, k) => h("div", { class: "erow edit", "data-k": it.id, "data-drag": "1" },
+      dragTab(".elist.edit", it.id, it.term, "", k, items.length, (from, to) => saveItems(moved(items, from, to))),
       h("input", { class: "tm", type: "text", value: it.term, maxlength: 60, "aria-label": "Entity", onchange: e => saveItems(items.map(x => x.id === it.id ? Object.assign({}, x, { term: e.target.value }) : x)) }),
-      h("select", { "aria-label": "Category", onchange: e => saveItems(items.map(x => x.id === it.id ? Object.assign({}, x, { type: e.target.value }) : x)) }, types.map(t => h("option", { value: t, selected: t === it.type }, t))),
-      h("button", { class: "mini x", "aria-label": `Remove ${it.term}`, title: "Remove from the list", onclick: () => { fTags.delete(it.id); saveItems(items.filter(x => x.id !== it.id)); } }, "×"),
+      typeSelect(it.type, "Category", v => saveItems(items.map(x => x.id === it.id ? Object.assign({}, x, { type: v }) : x))),
+      h("button", { class: "delbtn", "aria-label": `Delete ${it.term}`, title: "Delete from the list", onclick: () => { fTags.delete(it.id); saveItems(items.filter(x => x.id !== it.id)); } }, "Delete"),
       h("input", { class: "ab", type: "text", value: it.about || "", maxlength: 160, placeholder: "Definition (shown here and in the exported index)", "aria-label": `Definition of ${it.term}`,
                    onchange: e => saveItems(items.map(x => x.id === it.id ? Object.assign({}, x, { about: e.target.value }) : x)) }));
     const addNew = () => { if (!newTerm.trim()) return; const t = newTerm, a = newAbout; newTerm = ""; newAbout = ""; saveItems(items.concat([{ term: t, type: newType && types.includes(newType) ? newType : types[types.length - 1], about: a }])); };
     let body;
-    if (!items.length) body = h("div", { class: "hint keep", style: "padding:10px 0" }, "No entities yet. “AI assisted” has the model choose the categories and find the entities; “Edit list” lets you add them yourself.");
+    if (!items.length) body = null;
     else if (kwMode === "manual") body = h("div", { class: "elist edit" }, items.map(editRow));
-    else if (kwGroup) body = h("div", { class: "elist" }, types.filter(t => sorted.some(x => x.type === t)).map(t => [h("div", { class: "ehead", "data-k": "h" + t }, h("i", { style: `background:${kwColor(t)}` }), h("b", {}, t), h("span", {}, sorted.filter(x => x.type === t).length)), sorted.filter(x => x.type === t).map(viewRow)]));
+    else if (kwGroup) body = h("div", { class: "elist" }, types.filter(t => sorted.some(x => x.type === t)).map(t => [h("div", { class: "ehead", "data-k": "h" + t }, h("b", { style: `color:${kwInk(t)}` }, t), h("span", {}, sorted.filter(x => x.type === t).length)), sorted.filter(x => x.type === t).map(viewRow)]));
     else body = h("div", { class: "elist" }, sorted.map(viewRow));
     const summary = items.length ? `${plural(items.length, "entity", "entities")} in ${plural(types.filter(t => items.some(x => x.type === t)).length, "category", "categories")} · ${doc.pages.filter(p => (p.tags || []).length).length} of ${sum.ready} pages tagged` : "";
     return h("div", { class: "lines doctab kw" },
       items.length ? kwPlots(items) : null,
-      h("div", { class: "kwbar" }, h("div", { class: "grow" }, h("b", {}, "Entities"), summary ? h("span", { class: "hint keep" }, " · " + summary) : null),
+      empty ? h("div", { class: "kwstart" },
+        h("button", { class: "btn", title: "Write the categories and the entities yourself", onclick: () => { kwMode = "manual"; draw(); const x = document.getElementById("vnew"); if (x) x.focus(); } }, "Manually create list"),
+        h("button", { class: "btn primary", disabled: !sum.ready, title: sum.ready ? "Have the model choose the categories and find the entities" : "Available when a page has been transcribed", onclick: () => { kwMode = "ai"; draw(); } }, "✦ AI assisted create"))
+      : h("div", { class: "kwbar" }, h("div", { class: "grow" }, h("b", {}, "Entities"), summary ? h("span", { class: "hint keep" }, " · " + summary) : null),
         h("button", { class: "btn small" + (kwMode === "manual" ? " dark" : ""), "aria-pressed": String(kwMode === "manual"), title: "Change the entities and their categories by hand", onclick: () => { kwMode = kwMode === "manual" ? "view" : "manual"; kwArm = ""; draw(); } }, kwMode === "manual" ? "Done editing" : "Edit list"),
         h("button", { class: "btn small ai" + (kwMode === "ai" ? " dark" : ""), "aria-pressed": String(kwMode === "ai"), title: "Have the model choose the categories and find the entities", onclick: () => { kwMode = kwMode === "ai" ? "view" : "ai"; kwArm = ""; draw(); } }, kwMode === "ai" ? "Close AI" : "✦ AI assisted")),
       ai, kwMode !== "ai" ? [jobLine("types", "Choosing the categories"), jobLine("vocab", "Finding the entities")] : null,
@@ -1878,14 +1930,14 @@ async function viewReview(id, pageArg, tabArg) {
       items.length && kwMode !== "manual" ? h("div", { class: "kwtools" }, seg("Sort the entities", kwSort, [["order", "Entry order"], ["count", "Most pages"], ["alpha", "A–Z"]], k => { kwSort = k; }),
         seg("Group the entities", kwGroup, [[false, "All"], [true, "By category"]], k => { kwGroup = k; }),
         fTags.size ? h("button", { class: "btn link small", onclick: () => { fTags = new Set(); draw(); } }, "Show every page") : null) : null,
-      kwMode === "manual" && items.length ? h("div", { class: "hint keep" }, "In the order of the list. The arrows move an entity; its definition is the second line.") : null,
+      kwMode === "manual" && items.length ? h("div", { class: "hint keep" }, "In the order of the list. Drag an entity by the tab on its left; its definition is the second line.") : null,
       body,
-      kwMode === "manual" ? h("div", { class: "erow edit add" }, h("span", { class: "mv" }), h("i", {}),
+      kwMode === "manual" ? h("div", { class: "erow edit add" }, h("span", {}),
         h("input", { id: "vnew", class: "tm", type: "text", value: newTerm, maxlength: 60, placeholder: "Add an entity", oninput: e => { newTerm = e.target.value; }, onkeydown: e => { if (e.key === "Enter") addNew(); } }),
-        h("select", { "aria-label": "Category of the new entity", onchange: e => { newType = e.target.value; } }, types.map(t => h("option", { value: t, selected: t === (newType || types[types.length - 1]) }, t))),
+        typeSelect(newType && types.includes(newType) ? newType : types[types.length - 1], "Category of the new entity", v => { newType = v; draw(); }),
         h("button", { class: "btn small", onclick: addNew }, "Add"),
         h("input", { class: "ab", type: "text", value: newAbout, maxlength: 160, placeholder: "Its definition (optional)", oninput: e => { newAbout = e.target.value; }, onkeydown: e => { if (e.key === "Enter") addNew(); } })) : null,
-      h("div", { class: "field tagbox" }, h("div", { class: "caps" }, "Tag the pages"),
+      !items.length ? null : h("div", { class: "field tagbox" }, h("div", { class: "caps" }, "Tag the pages"),
         h("label", { class: "check" }, h("input", { type: "checkbox", checked: batchTag, onchange: e => { batchTag = e.target.checked; draw(); } }),
           h("span", {}, "Several pages in one call", h("div", { class: "hint" }, !items.length ? "Faster. How many fit is worked out from the model's context, the list and the pages."
             : (tp.fits === false ? "The list is too long for this model's context. Shorten it or raise the context size in Settings."
@@ -2335,13 +2387,20 @@ async function viewReview(id, pageArg, tabArg) {
             guides(k), h("span", { class: "lb" }, pt.label), h("span", { class: "rg" }, pt.from === pt.to ? pt.from : `${pt.from}–${pt.to}`),
             doc.pages.slice(pt.from - 1, pt.to).some(q => flagged.has(q.n)) ? h("span", { class: "dot amber", title: "Has lines to review" }) : null))))),
       h("div", { class: "pcol" + (wall ? " wall" : "") + (pageMarks ? "" : " plain"), style: wall ? "" : `flex-basis:${pw}px` },
-       h("div", { class: "phead" }, h("div", { class: "caps grow" }, "Pages"),
-        wall || cols >= 3 || filtering() ? null : h("button", { class: "btn small", title: "Search the document: by words, or by meaning", "aria-label": "Search the document",
-          onclick: () => { pw = Math.max(pw, 372); try { localStorage.setItem("traslado.pw", String(pw)); } catch (x) { /* fine */ } draw(); const q = document.getElementById("fquery"); if (q) q.focus(); } }, svg("M7 2.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 0 0 0-9zM10.4 10.4l3.1 3.1", 14), " Search"),
-        h("label", { class: "check mini", title: "Colour the pages by their state: to review, transcribed, checked… The open page and the page being transcribed are marked either way." },
-          h("input", { type: "checkbox", checked: pageMarks, onchange: e => { pageMarks = e.target.checked; try { localStorage.setItem("traslado.pagemarks", pageMarks ? "1" : "0"); } catch (x) { /* fine */ } draw(); } }), h("span", {}, "Status colours")),
-        h("button", { class: "btn small review", disabled: !sum.flags, title: selPages.size ? "Accept every suggestion on the selected pages" : "Accept every suggestion in the document (asks first)", onclick: () => acceptAsk(false) }, selPages.size ? "Accept suggestions on selected" : "Accept all suggestions"),
-        h("button", { class: "btn small", disabled: !doc.pages.some(q => suggOn(q).length), title: (selPages.size ? "Turn down every suggestion on the selected pages" : "Turn down every suggestion in the document (asks first)") + ": what was first transcribed stands. For when the check has gone wrong.", onclick: () => acceptAsk(true) }, selPages.size ? "Reject suggestions on selected" : "Reject all suggestions")),
+       // The controls above the page list. Nothing in them is ever cut off: in a narrow list the two small ones are icons
+       // only and the suggestion buttons take their short names, and each row wraps whole.
+       (() => { const mini = !wall && pw < 250, short = !wall && pw < 330;
+        return h("div", { class: "phead" + (mini ? " tight" : "") }, h("div", { class: "phrow" }, h("div", { class: "caps grow" }, "Pages"),
+          h("button", { class: "btn small ptog", "aria-pressed": String(pageMarks), "aria-label": "Status colours", title: "Status colours: colour the pages by their state (to review, transcribed, checked…). The open page and the page being transcribed are marked either way.",
+            onclick: () => { pageMarks = !pageMarks; try { localStorage.setItem("traslado.pagemarks", pageMarks ? "1" : "0"); } catch (x) { /* fine */ } draw(); } },
+            h("span", { class: "sw", "aria-hidden": "true" }, h("i", {}), h("i", {}), h("i", {})), mini ? null : h("span", {}, "Status colours")),
+          wall || cols >= 3 || filtering() ? null : h("button", { class: "btn small", title: "Search the document: by words, or by meaning", "aria-label": "Search the document",
+            onclick: () => { pw = Math.max(pw, 372); try { localStorage.setItem("traslado.pw", String(pw)); } catch (x) { /* fine */ } draw(); const q = document.getElementById("fquery"); if (q) q.focus(); } }, svg("M7 2.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 0 0 0-9zM10.4 10.4l3.1 3.1", 14), mini ? null : " Search")),
+         h("div", { class: "phrow" },
+          h("button", { class: "btn small review", disabled: !sum.flags, title: selPages.size ? "Accept every suggestion on the selected pages" : "Accept every suggestion in the document (asks first)", onclick: () => acceptAsk(false) },
+            selPages.size ? (short ? "Accept on selected" : "Accept suggestions on selected") : (short ? "Accept all" : "Accept all suggestions")),
+          h("button", { class: "btn small", disabled: !doc.pages.some(q => suggOn(q).length), title: (selPages.size ? "Turn down every suggestion on the selected pages" : "Turn down every suggestion in the document (asks first)") + ": what was first transcribed stands. For when the check has gone wrong.", onclick: () => acceptAsk(true) },
+            selPages.size ? (short ? "Reject on selected" : "Reject suggestions on selected") : (short ? "Reject all" : "Reject all suggestions")))); })(),
       wall || cols >= 3 || filtering() ? h("div", { class: "pfilt" }, filterBar(pv.shown)) : null,
       h("div", { class: "plist" + (wall || cols > 1 ? " grid" : ""), style: wall || cols > 1 ? `grid-template-columns:repeat(${across}, minmax(0, 1fr))` : "", onscroll: markRail, onmouseleave: hidePop, onpointerdown: listDown },
         filtering() && !pv.shown.length ? h("div", { class: "empty", style: "padding:18px" }, "No page matches.") : null,
@@ -2422,7 +2481,7 @@ async function viewReview(id, pageArg, tabArg) {
   // changed is worked out from it afterwards, line by line: a line whose words differ is an edit, a line that is
   // no longer there (or is empty) is removed. Saved when the cursor leaves a line, on Enter, and on leaving the text.
   let flowSkip = false, flowBusy = false, flowUndoAt = 0, flowT = 0, textSel = [];      // textSel: the lines a selection in the text runs over
-  const flowClass = l => { const bd = BADGE[l.status]; return "w" + (bd ? " st-" + l.status : "") + (l.id === sel ? " sel" : "") + (lineSel.has(l.id) || (textSel.length > 1 && textSel.includes(l.id)) ? " pick" : "") + (l.cap ? " capl" : ""); };
+  const flowClass = l => { const bd = BADGE[l.status]; return "w" + (bd ? " st-" + l.status : "") + (l.id === sel ? " sel" : "") + (lineSel.has(l.id) || (textSel.length > 1 && textSel.includes(l.id)) ? " pick" : "") + (l.cap ? " capl" : "") + (l.fig ? " figt" : ""); };
   const flowEl = () => root.querySelector(".flow[contenteditable]");
   let partSel = null, noteDrag = null;          // words selected inside one line; a note's number being dragged
   function textAt(span, node, off) {

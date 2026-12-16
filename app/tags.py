@@ -87,7 +87,7 @@ SYSTEM = "You index documents for an editor and answer with one JSON object that
 
 VOCAB_INSTRUCTION = """Build a list of keywords and entities for the index of a transcribed manuscript.
 
-WHAT THE EDITOR WANTS ON THE LIST:
+THE EDITOR'S NOTES. These come before everything else below: they decide what goes on the list and what stays off it. Where they name what to include, list only that; where they say what to leave out, leave it out; where they ask for a form or a language for the entries, use it.
 {prompt}
 
 TYPES OF ENTRY (give each entry exactly one of these as its type): {types}
@@ -305,6 +305,9 @@ def vocab_step(client, part, prompt, types, so_far, total_pages, short_keys=Fals
         known = "; ".join(so_far)
         tail.append("ALREADY ON THE LIST (do not give these again):\n" + (known if len(known) <= 3000 else "… " + known[-3000:]))
     tail.append(f"THE TEXT (pages {part[0][0]} to {part[-1][0]} of {total_pages}):\n" + "\n".join(f"=== PAGE {n} ===\n{t}" for n, t in part))
+    if (prompt or "").strip():
+        # said again after the text: by the end of several pages a model has let go of what stood before them
+        tail.append("BEFORE YOU ANSWER, THE EDITOR'S NOTES AGAIN. Every entry you give must be one they ask for:\n" + prompt.strip()[:1200])
     data, info = client.structured("vocab", VOCAB_SCHEMA, instruction, None, "\n\n".join(tail), SYSTEM, short_keys, 1500, stop)
     have = {norm(t) for t in so_far}
     out = []
@@ -508,13 +511,14 @@ def check_summary(data, hits):
     return {"kind": kind, "answer": answer, "points": points}, "; ".join(dict.fromkeys(wrong))
 
 
-def summary_step(client, query, hits, n_ctx, short_keys=False, stop=None):
+def summary_step(client, query, hits, n_ctx, short_keys=False, stop=None, turns=None):
     """The closing call of a search: the request, every matching page's note and quotes -> ({kind, answer, points},
     call info). References to pages or quotes that do not exist are sent back to be corrected, once; what is still
     wrong after that is left out."""
     query = " ".join(str(query or "").split())[:400]
-    instruction = SUMMARY_INSTRUCTION.format(query=query)
-    tail = "THE MATCHING PAGES:\n\n" + summary_listing(hits, max(1500, _room(n_ctx, len(instruction) + 600, 900)))
+    instruction = SUMMARY_INSTRUCTION.format(query=query) + (SUMMARY_FOLLOW if turns else "")
+    before = ("THE CONVERSATION SO FAR:\n" + history_text(turns) + "\n\n") if turns else ""
+    tail = before + "THE MATCHING PAGES:\n\n" + summary_listing(hits, max(1500, _room(n_ctx, len(instruction) + len(before) + 600, 900)))
     data, info = client.structured("summary", SUMMARY_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 900, stop)
     got, wrong = check_summary(data, hits)
     if wrong:
@@ -527,6 +531,87 @@ def summary_step(client, query, hits, n_ctx, short_keys=False, stop=None):
             got = better
         got["corrected"] = True
     return got, info
+
+
+# ---- a conversation: follow-up questions use what was asked, answered and cited before
+FOLLOW_SCHEMA = {
+    "type": "object",
+    "properties": dict({"action": {"type": "string", "enum": ["answer", "search"]}, "search": {"type": "string", "maxLength": 300}},
+                       **SUMMARY_SCHEMA["properties"]),
+    "required": ["action", "search", "kind", "answer", "points"],
+}
+FOLLOW_INSTRUCTION = """An editor is talking with you about a transcribed manuscript. Below is the conversation so far, and the pages cited in it: for each page a note on what it says and numbered quotes from its text. Now the editor asks a follow-up.
+
+THE FOLLOW-UP: {query}
+
+Choose one:
+- "action": "answer" when the pages and quotes below are enough to answer the follow-up. Then give "answer" (a direct, concise reply, one to four sentences, in the editor's language) and "points", each one short statement with "refs" to where it comes from: {{"page": n, "quote": k}} for quote k of page n, or {{"page": n, "quote": 0}} for the page's note. Use only pages and quote numbers given below, and say nothing they do not support. Leave "search" empty.
+- "action": "search" when answering needs parts of the manuscript that are not below. Then write in "search" ONE question to ask of the whole manuscript: complete in itself, with the names and subjects spelled out (whoever reads it has not seen this conversation). Leave "answer" empty and "points" an empty list.
+Set "kind" to "answer". Do not answer from general knowledge: only from the manuscript."""
+
+SUMMARY_FOLLOW = """
+
+This is a follow-up in a conversation. The conversation so far comes first below; the pages found for the follow-up, and the pages cited earlier, come after it. Answer THE EDITOR'S REQUEST above, a direct answer ("kind": "answer"), in the light of the conversation."""
+
+
+def merged_hits(turns, extra=None):
+    """Every page cited or found in a conversation, each once, the latest account of it: [{page, why, quotes}]."""
+    by = {}
+    for t in list(turns or []) + ([{"hits": extra}] if extra else []):
+        for h in t.get("hits") or []:
+            by[h["page"]] = h
+    return [by[k] for k in sorted(by)]
+
+
+def history_text(turns):
+    """The conversation so far, as the model is given it: each question and its answer with its points."""
+    out = []
+    for t in turns or []:
+        s = (t.get("summary") or {})
+        pts = "".join(f"\n  - {p['text']} [" + ", ".join(f"p. {r['page']}" + (f" quote {r['quote']}" if r.get("quote") else "") for r in p.get("refs") or []) + "]" for p in s.get("points") or [])
+        found = "" if s.get("answer") or pts else f" ({len(t.get('hits') or [])} pages were found.)"
+        out.append(f"EDITOR: {t.get('query') or ''}\nYOU: {s.get('answer') or ''}{found}{pts}")
+    return "\n\n".join(out)
+
+
+def chat_size(turns, query=""):
+    """Characters a follow-up's first call needs: the conversation, its cited pages, the instruction."""
+    return len(FOLLOW_INSTRUCTION) + len(query or "") + len(history_text(turns)) + len(summary_listing(merged_hits(turns), 10 ** 9)) + 900
+
+
+def chat_fits(turns, n_ctx, query=""):
+    return chat_size(turns, query) <= max(1500, _room(n_ctx, 0, 900))
+
+
+def follow_step(client, query, turns, n_ctx, short_keys=False, stop=None):
+    """The first call of a follow-up: answer from what the conversation already holds, or ask for a search.
+    -> ({"action": "answer", "summary": {...}, "hits": the pages it cites} | {"action": "search", "search": question}, info)"""
+    query = " ".join(str(query or "").split())[:400]
+    have = merged_hits(turns)
+    tail = "THE CONVERSATION SO FAR:\n" + history_text(turns) + "\n\nTHE PAGES CITED IN IT:\n\n" + summary_listing(have, 10 ** 9)
+    instruction = FOLLOW_INSTRUCTION.format(query=query)
+    data, info = client.structured("follow", FOLLOW_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 900, stop)
+    asked = " ".join(str(data.get("search") or "").split())[:300]
+    if data.get("action") == "search" and asked:
+        return {"action": "search", "search": asked}, info
+    got, wrong = check_summary(dict(data, kind="answer"), have)
+    if wrong or not got["answer"]:
+        again, more = client.structured("follow", FOLLOW_SCHEMA, instruction, None,
+                                        tail + "\n\nYOUR FIRST ANSWER HAD THESE FAULTS, WHICH MUST BE PUT RIGHT (or choose \"search\"): " + (wrong or "no answer was given")[:600],
+                                        SYSTEM, short_keys, 900, stop)
+        for k in ("out_tokens", "total_s", "write_s", "read_s"):
+            info[k] = (info.get(k) or 0) + (more.get(k) or 0)
+        asked = " ".join(str(again.get("search") or "").split())[:300]
+        if again.get("action") == "search" and asked:
+            return {"action": "search", "search": asked}, info
+        better, still = check_summary(dict(again, kind="answer"), have)
+        if len(still) <= len(wrong) and better["answer"]:
+            got = better
+        got["corrected"] = True
+    if not got["answer"]:
+        return {"action": "search", "search": query}, info      # it would neither answer nor ask: the follow-up itself is searched for
+    cited = {r["page"] for p in got["points"] for r in p["refs"]}
+    return {"action": "answer", "summary": got, "hits": [h for h in have if h["page"] in cited]}, info
 
 
 # ---- the types of entry (the categories everything on the list falls under)

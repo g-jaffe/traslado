@@ -880,6 +880,29 @@ def test_keywords_and_tags():
             md = cl.post(f"/api/docs/{doc_id}/export", headers=H, json={"format": "md"}).get_data(as_text=True)
             assert "## Index" in md and f"**{sorted(its, key=lambda x: x['term'].lower())[0]['term']}**" in md
             assert "## Index" not in cl.post(f"/api/docs/{doc_id}/export", headers=H, json={"format": "md", "index": False}).get_data(as_text=True)
+        # a conversation: a follow-up is answered from what was cited before when that is enough (no page is read again)
+        first = get()["doc"]["searches"][0]
+        calls = len(st.summary_calls)
+        cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "search", "query": "is that the same frost?", "chat": first["id"]})
+        wait_for(lambda: job("search").get("state") == "done", "the follow-up")
+        t1 = get()["doc"]["searches"][0]
+        assert t1["chat"] == first["id"] and t1.get("direct") and t1["summary"]["answer"].startswith("Yes") and len(st.summary_calls) == calls, t1
+        assert [h["page"] for h in t1["hits"]] == [1] and t1["summary"]["points"][0]["refs"] == [{"page": 1, "quote": 0}]
+        assert "EDITOR: " + first["query"] in st.follow_calls[-1] and first["summary"]["answer"] in st.follow_calls[-1] and "quote 1: “" in st.follow_calls[-1]
+        # ... and when it is not, the model writes the question to search the text with, and the answer is then forced
+        cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "search", "query": "and elsewhere?", "chat": first["id"]})
+        wait_for(lambda: job("search").get("state") == "done", "the follow-up that searches")
+        t2 = get()["doc"]["searches"][0]
+        assert t2["asked"].startswith("Where else") and not t2.get("direct") and t2["summary"]["answer"] and len(st.summary_calls) > calls, t2
+        assert "THE CONVERSATION SO FAR" in st.summary_calls[-1] and "is that the same frost?" in st.summary_calls[-1]
+        turns = [x for x in get()["doc"]["searches"] if (x.get("chat") or x["id"]) == first["id"]]
+        assert len(turns) == 3
+        # the first question asked again on its own does not replace the one a conversation hangs on
+        assert tags.chat_fits(turns, 8192, "x") and not tags.chat_fits(turns, 600, "x")
+        assert cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "search", "query": "x", "chat": "nosuchchat"}).status_code == 400
+        # a conversation is forgotten whole
+        left = cl.delete(f"/api/docs/{doc_id}/searches/{first['id']}", headers=H).get_json()
+        assert not any((x.get("chat") or x["id"]) == first["id"] for x in get()["doc"]["searches"])
         cl.delete(f"/api/docs/{doc_id}/jobs/search", headers=H)
         assert "search" not in get()["doc"]["jobs"]
         # a title from the text: applied as the document's name, and in the history as the model's
@@ -2171,6 +2194,17 @@ def test_figures_and_notes():
     found = figures.find(img)
     assert len(found) == 1 and abs(found[0]["y0"] - 787) < 40 and abs(found[0]["y1"] - 969) < 40, found
     assert figures.find(page_image()) == [], "a page of writing has no pictures"
+    # a picture above the first line of a page, and that line one that continues a paragraph: it begins a paragraph
+    pg = {"n": 1, "figures": [{"id": "f1", "x0": 0, "y0": 0, "x1": 900, "y1": 300, "after": None, "caption": "Mapa"}],
+          "lines": [{"id": 1, "text": "sigue el texto", "role": "text", "status": "ok"}, {"id": 2, "text": "y acaba.", "role": "text", "status": "ok"}]}
+    assert [b["type"] for b in exporter.page_blocks(pg, "reflow", figs="inline")] == ["figure", "para"]
+    assert [b["type"] for b in exporter.page_blocks(pg, "reflow", figs="appendix")] == ["figref", "para"]
+    # words read inside a picture (a map's names) are the picture's: marked, and not placed as lines across it
+    from app.pipeline import figure_text
+    FL = lambda i, top, l=None, r=None, okb=False: {"id": i, "text": "t", "top": top, "bottom": top + 20, "left": l, "right": r, "box_ok": okb, "role": "text"}
+    fl = [FL(1, 100, 100, 900, True), FL(2, 400), FL(3, 520, 300, 500, True), FL(4, 700, 100, 900, True), FL(5, 650)]
+    assert figure_text(fl, [{"id": "f1", "x0": 100, "y0": 350, "x1": 900, "y1": 640}]) == 2
+    assert [(x.get("fig"), x["top"]) for x in fl] == [(None, 100), ("f1", None), ("f1", None), (None, 700), (None, 650)]
     # note numbers placed in a line
     assert exporter.with_marks("con licencia de los superiores", [(13, 1), (None, 2)]) == "con licencia [1]de los superiores[2]"
 
@@ -2289,6 +2323,32 @@ def test_figures_and_notes():
         srv.shutdown()
 
 
+def test_no_console_windows():
+    """On Windows a console program started without CREATE_NO_WINDOW flashes a black window. Every program the app
+    starts must carry the flag (or be one that only exists on a Mac or Linux, or a window program)."""
+    import re as _re
+    root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app")
+    fine = ("sysctl", "security", "pmset", '"open"', '"ps"', "/bin/sh", "xdg-open", '"explorer"')
+    bad = []
+    for name in sorted(os.listdir(root)):
+        if not name.endswith(".py"):
+            continue
+        src = open(os.path.join(root, name), encoding="utf-8").read()
+        for m in _re.finditer(r"subprocess\.(?:run|Popen|check_output|call)\(", src):
+            depth, k = 0, m.end() - 1
+            while k < len(src):                              # the whole call, to its closing bracket
+                depth += src[k] == "("
+                depth -= src[k] == ")"
+                if depth == 0:
+                    break
+                k += 1
+            call = src[m.start():k + 1]
+            if not any(w in call for w in ("creationflags", "**extra", "**_QUIET") + fine):
+                bad.append(f"{name}: {call[:70]}")
+    assert not bad, bad
+    ok("windows: every console program the app starts is started without a console window")
+
+
 if __name__ == "__main__":
     # Checks that cannot run on Windows as written. The code they cover is the same on every system and is
     # checked by the Mac builds; what is NOT checked on Windows is starting and stopping the real llama-server there.
@@ -2297,7 +2357,7 @@ if __name__ == "__main__":
     skipped = []
     for fn in (test_squeezer, test_client_modes, test_free_mode_parse, test_line_logic, test_line_boxes, test_reflow_rules,
                test_structure_in_parts, test_temperature_limit, test_no_model_yet, test_runaway_recovery, test_app_flow,
-               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all, test_delete_models_and_uninstall, test_regularise, test_model_tasks, test_figures_and_notes):
+               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all, test_delete_models_and_uninstall, test_regularise, test_model_tasks, test_figures_and_notes, test_no_console_windows):
         if os.name == "nt" and fn in POSIX_ONLY:
             # said out loud, never silently: this check is not run on Windows, and the reason
             skipped.append(fn.__name__)

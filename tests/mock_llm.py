@@ -93,6 +93,19 @@ def answer(body, st):
             data = {top_key: [dict(zip(qk, ["words that are", "not on the page"]))]}
         else:
             data = {top_key: [dict(zip(qk, [" ".join(words[:3]), " ".join(words[-2:])]))]}
+    elif "Now the editor asks a follow-up" in prompt:
+        # a follow-up: answered from the pages already cited, unless it asks to look further ("elsewhere")
+        st.follow_calls = getattr(st, "follow_calls", []) + [prompt]
+        ask = prompt.split("THE FOLLOW-UP:", 1)[1].split("\n", 1)[0]
+        pages = [int(x) for x in re.findall(r"^PAGE (\d+):", prompt, re.M)]
+        names = list(props)
+        pk = list((props[names[4]].get("items") or {}).get("properties") or {})
+        rk = list((((props[names[4]].get("items") or {}).get("properties") or {}).get(pk[1]) or {}).get("items", {}).get("properties") or {})
+        if "elsewhere" in ask:
+            data = dict(zip(names, ["search", "Where else in the notebook is the frost mentioned?", "answer", "", []]))
+        else:
+            data = dict(zip(names, ["answer", "", "answer", "Yes: it is the same frost the first answer speaks of.",
+                                    [dict(zip(pk, ["The note of page %d says so." % pages[0], [dict(zip(rk, [pages[0], 0]))]]))]]))
     elif "From these alone, write what the editor is given first" in prompt:
         st.summary_calls = getattr(st, "summary_calls", []) + [prompt]
         pages = [int(x) for x in re.findall(r"^PAGE (\d+):", prompt, re.M)]

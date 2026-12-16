@@ -220,6 +220,40 @@ def table_rows(lines):
     return out
 
 
+def figure_text(lines, figs):
+    """Words that stand inside a picture (the names on a map, the labels of a diagram) are not lines of writing: they
+    lie at any angle and anywhere, and the boxes found for them were a clutter of bands across the picture. Such a
+    line keeps its text and is marked as belonging to the picture ("fig": its id), and has no place of its own on
+    the page: nothing is drawn for it over the picture. A line is taken as a picture's when its box lies in the
+    picture, or, where it has no trusted box, when it stands at the height of a picture that fills the page's
+    width (or the whole page). -> how many were marked."""
+    count = 0
+    for ln in lines:
+        if ln.get("pin") or ln.get("role") == "margin":
+            continue
+        num = lambda k: ln.get(k) if isinstance(ln.get(k), (int, float)) and ln.get(k) >= 0 else None
+        top, bottom, left, right = num("top"), num("bottom"), num("left"), num("right")
+        if top is None or bottom is None:
+            continue
+        cy = (top + bottom) / 2.0
+        for f in figs or []:
+            wide = f.get("whole") or f["x1"] - f["x0"] >= 600
+            inside_y = f.get("whole") or f["y0"] + 12 <= cy <= f["y1"] - 12
+            if left is not None and right is not None and ln.get("box_ok"):
+                hit = inside_y and f["x0"] <= (left + right) / 2.0 <= f["x1"]
+            else:
+                hit = inside_y and wide
+            if hit:
+                for k in ("top", "bottom", "left", "right"):
+                    ln[k] = None
+                ln["fig"], ln["box_ok"] = f.get("id") or True, False
+                if ln.get("role") in ("para", "item", "heading"):
+                    ln["role"] = "text"
+                count += 1
+                break
+    return count
+
+
 def margin_from_boxes(lines):
     """A note written in the margin stands outside the column the text is written in. Where the lines' boxes
     are trusted, a short line whose box lies wholly to the left or right of that column is taken as a
@@ -386,6 +420,23 @@ def read_again(q, who_asked=None):
     q.update(state="waiting", lines=pins, error="", checked=False, stats={}, boxes=None, tags=[], tagged=0)
     if who_asked:
         q.update(who_asked)
+
+
+def keep_search(d, j, model):
+    """A finished search (or a follow-up answered from its conversation) is kept with the document, newest first: it
+    was slow to make. A question asked again on its own replaces its earlier answer; a turn of a conversation never
+    replaces another."""
+    j.update(result={"query": j.get("query"), "hits": j["acc"], "summary": j.get("summary")})
+    led = {x.get("chat") for x in d.get("searches") or []}           # questions that opened a conversation with follow-ups
+    kept = [x for x in d.get("searches") or [] if x.get("query") != j.get("query") or x.get("chat") or j.get("chat") or x.get("id") in led]
+    turn = {"id": uuid.uuid4().hex[:10], "query": j.get("query") or "", "hits": sorted(j["acc"], key=lambda h: h["page"]) if j.get("chat") else list(j["acc"]),
+            "summary": j.get("summary"), "t": round(time.time(), 1), "model": (model or "")[:80], "pages": sum(1 for p in d["pages"] if p.get("lines"))}
+    for k in ("chat", "asked"):
+        if j.get(k):
+            turn[k] = j[k]
+    if j.get("direct"):
+        turn["direct"] = True
+    d["searches"] = ([turn] + kept)[:80]
 
 
 class Engine:
@@ -977,6 +1028,7 @@ class Engine:
                                            + schemas.page_note(doc["pages"][n - 1].get("note")), 4096,
                                            on_text=lambda t, before=before: self._live(doc_id, n, t, before))
                 part = table_rows(part)
+                figure_text(part, self._found_figs(doc_id, n, doc["pages"][n - 1].get("masks"), cols))
                 margin_from_boxes(part)                # the margins and indentations of each column are its own
                 indent_from_boxes(part)
                 lines += part
@@ -1011,7 +1063,19 @@ class Engine:
             lines, hints = [], []
         self.live = {"doc": doc_id, "page": n, "lines": [ln["text"] for ln in lines]}
         masks = (self.store.get(doc_id) or doc)["pages"][n - 1].get("masks")
-        boxes, doubt, located = place_lines(lines, hints, ingest.masked(self.store.page_path(doc_id, n), masks) if masks else self.store.page_path(doc_id, n))
+        # Pictures first: the words inside one are not placed as lines (see figure_text), and the line finder is not shown
+        # the pictures, whose hatching and labels it took for lines of writing.
+        figs = self._found_figs(doc_id, n, masks, [])
+        hide = (masks or []) + [{k: f[k] for k in ("x0", "y0", "x1", "y1")} for f in figs if not f.get("whole")]
+        if any(f.get("whole") for f in figs):
+            boxes, doubt, located = None, False, []          # the page is a picture: nothing on it is a line to place
+            figure_text(lines, figs)
+        else:
+            boxes, doubt, located = place_lines(lines, hints, ingest.masked(self.store.page_path(doc_id, n), hide) if hide else self.store.page_path(doc_id, n))
+            # a line that found no box of its own and stands at the height of a picture, or whose box lies in one
+            taken = figure_text(lines, figs)
+            if taken and not any(ln.get("box_ok") is False and not ln.get("fig") for ln in lines):
+                doubt = False                                # the only lines in doubt were the picture's words
         if doubt and located and lines and adv.get("confirm_boxes", True):
             info = self._confirm_boxes(client, doc_id, n, lines, located, adv, info)
         lines = table_rows(lines)                      # again with the measured places: notes that are really a column
@@ -1019,6 +1083,21 @@ class Engine:
         indent_from_boxes(lines)
         self._save_read(doc_id, n, lines, boxes, info, [])
         self._figures(client, doc_id, n, [])
+
+    def _found_figs(self, doc_id, n, masks, cols):
+        """The pictures on a page's picture (app/figures.py), found once for each picture of the page."""
+        path = self.store.page_path(doc_id, n)
+        key = ("figs", doc_id, n, self._picture_sig(path), json.dumps(masks or [], sort_keys=True), json.dumps([list(c) for c in cols or []]))
+        if key not in self._seen:
+            try:
+                from PIL import Image
+                with Image.open(path) as im:
+                    found = figures.find(im, masks=masks, cols=cols if len(cols or []) >= 2 else None)
+            except Exception:
+                log.exception("page %s: pictures could not be looked for", n)
+                found = []
+            self._remember(key, found)
+        return [dict(f) for f in self._seen[key]]
 
     def _figures(self, client, doc_id, n, cols):
         """After a page is transcribed: the pictures on it (app/figures.py), each with its caption: the one printed
@@ -1031,17 +1110,7 @@ class Engine:
         if p.get("state") not in ("checking", "ready") or (doc.get("options") or {}).get("figures", "on") == "off":
             return
         path, masks = self.store.page_path(doc_id, n), p.get("masks")
-        key = ("figs", doc_id, n, self._picture_sig(path), json.dumps(masks or [], sort_keys=True), json.dumps(cols or []))
-        if key not in self._seen:
-            try:
-                from PIL import Image
-                with Image.open(path) as im:
-                    found = figures.find(im, masks=masks, cols=cols if len(cols or []) >= 2 else None)
-            except Exception:
-                log.exception("page %s: pictures could not be looked for", n)
-                found = []
-            self._remember(key, found)
-        found = [dict(f) for f in self._seen[key]]
+        found = self._found_figs(doc_id, n, masks, cols)
         made = {}
 
         def place(d):
@@ -1062,6 +1131,7 @@ class Engine:
             lines = q.get("lines") or []
             for ln in lines:
                 ln.pop("cap", None)
+            figure_text(lines, keep)                       # words inside a picture are its own, not lines of the page
             for f in keep:
                 if f.get("caption_from") not in ("model", "you"):
                     text, ids = figures.match_caption(f, lines, len(keep))
@@ -1397,6 +1467,30 @@ class Engine:
             if kind == "figures":
                 self._figures_job(client, doc_id, doc, job, update)
                 return
+            turns = []
+            if kind == "search" and job.get("chat"):
+                # a follow-up: the turns of its conversation so far, oldest first
+                turns = sorted((x for x in doc.get("searches") or [] if (x.get("chat") or x.get("id")) == job["chat"]), key=lambda x: x.get("t") or 0)
+            if kind == "search" and turns and not job.get("decided"):
+                if not tags.chat_fits(turns, ctx, job.get("query")):
+                    raise LLMError("This conversation has grown as long as the model's context allows. Start a new conversation to go on.")
+                self._set("working", "Answering a follow-up", doc_id, None, "job")
+                update(lambda d, j: j.update(state="working", writing=True))
+                got, info = self._call(lambda: tags.follow_step(client, job.get("query"), turns, ctx, short, self.halt))
+                finish(info)
+                if got["action"] == "answer":
+                    # answered from what the conversation already holds: no page is read again
+                    label = self.model_label()
+
+                    def done(d, j):
+                        j.update(decided=True, direct=True, todo=[], total=1, done=1, acc=got["hits"], summary=got["summary"], writing=False)
+                        keep_search(d, j, label)
+                        j.update(state="done", acc=[], at=time.time())
+                    update(done)
+                    return
+                else:
+                    update(lambda d, j: j.update(decided=True, asked=got["search"], writing=False))
+                    return                             # the next step divides the text and begins the search it asked for
             if job.get("todo") is None:                # first step: divide the work
                 if hasattr(client, "measure"):          # how long this text really is for this model
                     client.measure("\n".join(t for _n, t in tags.read_pages(doc)[:6]))
@@ -1436,7 +1530,7 @@ class Engine:
                 found, info = self._call(lambda: tags.types_step(client, part, job.get("prompt"), so_far, bool(job.get("keep")), short, self.halt))
                 update(lambda d, j: j.update(acc=j["acc"] + [t for t in found if t not in j["acc"]], todo=j["todo"][1:], done=j["done"] + 1))
             elif kind == "search":
-                found, info = self._call(lambda: tags.search_step(client, part, job.get("query"), short, self.halt))
+                found, info = self._call(lambda: tags.search_step(client, part, job.get("asked") or job.get("query"), short, self.halt))
                 hits = job["acc"] + found
                 summary = None
                 if len(job["todo"]) == 1 and hits:
@@ -1444,7 +1538,13 @@ class Engine:
                     self._set("working", "Searching: writing the answer", doc_id, None, "job")
                     update(lambda d, j: j.update(now=[], writing=True))
                     try:
-                        summary, more = self._call(lambda: tags.summary_step(client, job.get("query"), hits, ctx, short, self.halt))
+                        # (a follow-up: with the conversation so far, and the pages cited earlier beside the new ones)
+                        use = tags.merged_hits(turns, hits) if turns else hits
+                        summary, more = self._call(lambda: tags.summary_step(client, job.get("query"), use, ctx, short, self.halt, turns=turns))
+                        if turns:
+                            cited = {r["page"] for pt in summary.get("points") or [] for r in pt["refs"]}
+                            new = {h["page"] for h in hits}
+                            found = found + [h for h in use if h["page"] in cited and h["page"] not in new]      # earlier pages it cites travel with this turn
                         info = dict(info, **{k: (info.get(k) or 0) + (more.get(k) or 0) for k in ("out_tokens", "total_s", "write_s")})
                     except LLMError as e:
                         if str(e) == "stopped" or getattr(e, "retryable", False):
@@ -1501,11 +1601,7 @@ class Engine:
                     d["history"].append(new_event(j.get("who") or "", "vocab", data={"types": len(new), "source": "model"}))
                     j.update(result={"added": added, "types": new})
                 elif kind == "search":
-                    j.update(result={"query": j.get("query"), "hits": j["acc"], "summary": j.get("summary")})
-                    # a search by the model is slow: what it found is kept with the document, newest first
-                    kept = [x for x in d.get("searches") or [] if x.get("query") != j.get("query")]
-                    d["searches"] = ([{"id": uuid.uuid4().hex[:10], "query": j.get("query") or "", "hits": list(j["acc"]), "summary": j.get("summary"), "t": round(time.time(), 1),
-                                       "model": self.model_label()[:80], "pages": sum(1 for p in d["pages"] if p.get("lines"))}] + kept)[:40]
+                    keep_search(d, j, self.model_label())
                 elif kind == "title":
                     title = (j["acc"][-1]["title"] if j["acc"] else "").strip()
                     if not title:

@@ -168,7 +168,8 @@ def page_blocks(page, layout="reflow", plain=False, sections=None, note_start=0,
             continue
         if role == "heading":
             blocks.append({"type": "heading", "parts": [{"text": text, "unreviewed": flagged, "glue": ""}]})
-        elif role in ("para", "item") or not blocks or blocks[-1]["type"] in ("heading", "section"):
+        elif role in ("para", "item") or not blocks or blocks[-1]["type"] not in ("para", "item"):
+            # a line that continues a paragraph joins it; after anything else (a heading, a picture, nothing) it begins one
             blocks.append({"type": "item" if role == "item" else "para", "parts": [], "indent": int(ln.get("indent") or 0)})
             _join(blocks[-1]["parts"], text, flagged)
         else:

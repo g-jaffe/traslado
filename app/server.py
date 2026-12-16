@@ -129,7 +129,8 @@ def create_app(settings=None, store=None, engine=None):
 
     @app.delete("/api/docs/<doc_id>/searches/<sid>")
     def forget_search(doc_id, sid):
-        store.mutate(doc_id, lambda d: d.update(searches=[x for x in d.get("searches") or [] if x.get("id") != sid]))
+        # (a conversation goes whole: every turn that belongs to the one named)
+        store.mutate(doc_id, lambda d: d.update(searches=[x for x in d.get("searches") or [] if x.get("id") != sid and x.get("chat") != sid]))
         return send_doc(doc_id)
 
     @app.post("/api/embed/download")
@@ -252,16 +253,25 @@ def create_app(settings=None, store=None, engine=None):
         if b.get("mode") != "managed" or not b.get("model_path"):
             return None
         key = (b.get("model_path"), b.get("mmproj_path"), adv.get("ctx"), adv.get("gpu"))
-        if fit_seen["key"] != key or time.time() - fit_seen["t"] > 60:
-            note = None
-            try:
-                now = catalog_state()
-                if now["now"] and not now["now"]["fits"]:
-                    pick = download.by_id(now["pick"])
-                    note = {"label": now["now"]["label"], "text": now["now"]["text"], "pick": pick["label"] if pick else ""}
-            except Exception:
+        # Working this out asks llama.cpp for the graphics cards and looks through the model folders: seconds, at times.
+        # The library must not wait for it (it did, whenever the answer was a minute old: the library then took three
+        # or four seconds to open). It is worked out in the background and the library is given the last answer.
+        if (fit_seen["key"] != key or time.time() - fit_seen["t"] > 600) and not fit_seen.get("busy"):
+            fit_seen["busy"] = True
+
+            def work(key=key):
                 note = None
-            fit_seen.update(t=time.time(), key=key, note=note)
+                try:
+                    now = catalog_state()
+                    if now["now"] and not now["now"]["fits"]:
+                        pick = download.by_id(now["pick"])
+                        note = {"label": now["now"]["label"], "text": now["now"]["text"], "pick": pick["label"] if pick else ""}
+                except Exception:
+                    note = None
+                fit_seen.update(t=time.time(), key=key, note=note, busy=False)
+            threading.Thread(target=work, name="traslado-model-fit", daemon=True).start()
+            if fit_seen["key"] != key:
+                fit_seen["note"] = None                # another model was chosen: what was said of the last one does not hold
         return fit_seen["note"]
 
     @app.get("/api/models/catalog")
@@ -1048,6 +1058,11 @@ def create_app(settings=None, store=None, engine=None):
             job["query"] = " ".join(str(body.get("query") or "").split())[:400]
             if not job["query"]:
                 return jsonify(error="Type what to look for."), 400
+            if body.get("chat"):                       # a follow-up in a conversation that exists
+                chat = str(body["chat"])[:12]
+                if not any((x.get("chat") or x.get("id")) == chat for x in (store.get(doc_id) or {}).get("searches") or []):
+                    return jsonify(error="That conversation is no longer there."), 400
+                job["chat"] = chat
         elif kind == "survey":
             job.update(count=max(1, min(12, int(body.get("count") or 6))))
         elif kind == "figures":

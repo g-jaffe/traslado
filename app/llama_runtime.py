@@ -90,11 +90,8 @@ class ManagedServer:
             pass
 
     def _has_mtp_flag(self, exe):
-        try:
-            r = subprocess.run([exe, "--help"], capture_output=True, text=True, timeout=60)
-            return "draft-mtp" in (r.stdout + r.stderr)
-        except Exception:
-            return False
+        # (through _help: it asks once, and on Windows without a console window flashing up, which this did at every start)
+        return "draft-mtp" in self._help(exe)
 
     def _help(self, exe):
         """llama-server's --help text, asked once per program."""
