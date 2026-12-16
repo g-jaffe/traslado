@@ -182,6 +182,42 @@ def region_lines(lines, box, image):
     return lines
 
 
+_NUMBER = re.compile(r"^[\s.·…,;:()\[\]-]*(\d{1,4}|[ivxlcdm]{1,8})[\s.·…,;:()\[\]-]*$", re.I)
+
+
+def table_rows(lines):
+    """A table of contents, an index, a list of accounts: each entry has its page number or its sum at the far end of
+    its row, and a model often gives that number as a line of its own, or calls it a note in the margin. They are
+    not notes. A line that is only a number is joined to the entry it is level with (or, without places, the line
+    before it), and where a page still has many "marginal notes" (more than a third of its lines, and more than
+    three) they are taken back into the text: real marginal notes are few. -> the lines, renumbered."""
+    if len(lines) < 4:
+        return lines
+    out = []
+    for ln in lines:
+        text = ln.get("text") or ""
+        if _NUMBER.match(text) and out and ln.get("role") != "heading":
+            placed = [q for q in out if q.get("role") not in ("margin",) and q.get("top", -1) >= 0 and ln.get("top", -1) >= 0
+                      and min(q["bottom"], ln["bottom"]) - max(q["top"], ln["top"]) > 0.5 * min(q["bottom"] - q["top"], ln["bottom"] - ln["top"])
+                      and not _NUMBER.search(q["text"].split()[-1])]
+            # without places, only a number the model called a marginal note goes to the line before it (a page's own
+            # number, standing alone at its head or foot, stays a line)
+            prev = placed[-1] if placed else (out[-1] if ln.get("role") == "margin" and out[-1].get("role") != "margin" else None)
+            if prev is not None and prev.get("role") != "heading":
+                prev["text"] = prev["draft"] = f"{prev['text']} {text.strip()}"
+                if prev.get("right") is not None and ln.get("right") is not None:
+                    prev["right"] = max(prev["right"], ln["right"])
+                continue
+        out.append(ln)
+    notes = [ln for ln in out if ln.get("role") == "margin"]
+    if len(notes) > 3 and len(notes) > len(out) / 3.0:
+        for ln in notes:
+            ln["role"] = "text"
+    for k, ln in enumerate(out):
+        ln["id"] = k + 1
+    return out
+
+
 def margin_from_boxes(lines):
     """A note written in the margin stands outside the column the text is written in. Where the lines' boxes
     are trusted, a short line whose box lies wholly to the left or right of that column is taken as a
@@ -195,10 +231,16 @@ def margin_from_boxes(lines):
         return lines
     lefts, rights = sorted(ln["left"] for ln in full), sorted(ln["right"] for ln in full)
     col_l, col_r = lefts[len(lefts) // 4], rights[(3 * len(rights)) // 4]
+    found = []
     for ln in ok:
         outside = ln["right"] <= col_l + 12 or ln["left"] >= col_r - 12
-        if outside and ln["right"] - ln["left"] <= 0.35 * (col_r - col_l) and ln.get("role") in ("text", "para", "item"):
-            ln["role"] = "margin"
+        if outside and ln["right"] - ln["left"] <= 0.35 * (col_r - col_l) and ln.get("role") in ("text", "para", "item") \
+                and not _NUMBER.match(ln.get("text") or ""):         # a page or line number is not a note
+            found.append(ln)
+    if len(found) > max(3, len(lines) / 3.0):
+        return lines                                   # that many: a table or a list set in columns, not notes
+    for ln in found:
+        ln["role"] = "margin"
     return lines
 
 
@@ -322,6 +364,18 @@ def turned(q, deg, size):
         for k in ("top", "bottom", "left", "right"):
             ln.pop(k, None)
     return any(ln.get("status") in TOUCHED for ln in q.get("lines") or [])
+
+
+def stale_masks(q):
+    """Take off a page's automatic masks that were found on another picture of it: before it was turned (an earlier
+    version turned the fold's mask with the page, which left a band across it), or on a version that did not note
+    which picture a mask was found on while the page has been turned. The fold is looked for again. -> any taken off?"""
+    now, turn = int(q.get("img") or 0), int((q.get("reg") or {}).get("turn") or 0)
+    keep = [m for m in q.get("masks") or [] if m.get("by") != "auto" or (m["img"] == now if "img" in m else not turn)]
+    gone = len(keep) != len(q.get("masks") or [])
+    if gone:
+        q["masks"] = keep
+    return gone
 
 
 def read_again(q, who_asked=None):
@@ -792,6 +846,21 @@ class Engine:
         fold = layout.find_fold(path)
         found = layout.fold_mask(path) if fold and (not sure or fold["strips"] >= 8) else []
         if found:
+            # Two pages photographed together are both wanted: each is transcribed as a column, and a "facing page"
+            # masked there would hide one of them. And a picture is never masked as a facing page: on a title spread
+            # the mask lay over the illustration.
+            try:
+                from PIL import Image
+                with Image.open(path) as im:
+                    im = im.convert("RGB")
+                    if len(detect.columns(im)) >= 2:
+                        return []
+                    m = found[0]
+                    if any(figures.overlap(f, m) > 0.5 and not f.get("whole") for f in figures.find(im)):
+                        return []
+            except Exception:
+                log.exception("fold: the page could not be looked over")
+        if found:
             # A ruled frame or the edge of the leaves can look like a fold. If nothing is written beyond the line there
             # is nothing to keep out, and no mask is made.
             try:
@@ -818,7 +887,7 @@ class Engine:
                 return
             p.setdefault("masks", [])
             if found:
-                p["masks"] = copy.deepcopy(found)
+                p["masks"] = [dict(m, img=int(p.get("img") or 0)) for m in copy.deepcopy(found)]
                 added["yes"] = True
                 d["history"].append(new_event("", "masks", page=n, rev=p.get("rev"), data={"count": len(found), "auto": True}))
         self.store.mutate(doc_id, save)
@@ -869,6 +938,7 @@ class Engine:
         reg = self._regularise(doc_id, n)
         picture = bool(reg.get("picture"))
         fold = ((self.store.get(doc_id) or {}).get("options") or {}).get("fold") or "auto"
+        self.store.mutate(doc_id, lambda d: stale_masks(d["pages"][n - 1]))
         first = (self.store.get(doc_id) or {"pages": []})["pages"][n - 1]
         if fold in ("on", "auto") and not picture and not first.get("masks") and not first.get("mask_keep"):
             # before the page is transcribed: always when the document is set to look, and otherwise when the fold
@@ -904,6 +974,7 @@ class Engine:
                                            "column of a page), cut out. Transcribe this column only, from its top to its bottom."
                                            + schemas.page_note(doc["pages"][n - 1].get("note")), 4096,
                                            on_text=lambda t, before=before: self._live(doc_id, n, t, before))
+                part = table_rows(part)
                 margin_from_boxes(part)                # the margins and indentations of each column are its own
                 indent_from_boxes(part)
                 lines += part
@@ -930,6 +1001,8 @@ class Engine:
                 self.store.mutate(doc_id, lambda d: d["pages"][n - 1].update(state="waiting") if d["pages"][n - 1].get("state") == "reading" else None)
                 return
         lines, hints = normalize_lines(data.get("lines"))
+        joined = table_rows([dict(ln, _h=h) for ln, h in zip(lines, hints)])
+        lines, hints = [{k: v for k, v in ln.items() if k != "_h"} for ln in joined], [ln["_h"] for ln in joined]
         if lines and all_unclear(lines):
             # nothing on the page could be made out at all: a blank leaf, a cover, a photograph of something else.
             # It is taken as a page with no writing, not as lines to review one by one.
@@ -939,6 +1012,7 @@ class Engine:
         boxes, doubt, located = place_lines(lines, hints, ingest.masked(self.store.page_path(doc_id, n), masks) if masks else self.store.page_path(doc_id, n))
         if doubt and located and lines and adv.get("confirm_boxes", True):
             info = self._confirm_boxes(client, doc_id, n, lines, located, adv, info)
+        lines = table_rows(lines)                      # again with the measured places: notes that are really a column
         margin_from_boxes(lines)
         indent_from_boxes(lines)
         self._save_read(doc_id, n, lines, boxes, info, [])

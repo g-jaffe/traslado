@@ -86,6 +86,8 @@ Go from the top of the page to the bottom and give every line of text as one ent
 - role: "heading" for a title or a date standing on its own, "para" for the first line of a new paragraph, "item" for an entry in a list, "margin" for a note written in the margin beside the text (give it where it stands, as its own entry, not inside the line it is next to), "text" for a line that continues the paragraph above it
 - text: the words of that one line, exactly as written
 
+In a table of contents, an index or any list with numbers at the end of its rows, give each entry and its page number together as ONE line (role "item"), the number last: the numbers are part of their entries, never lines of their own and never "margin".
+
 Keep the writer's own spelling, punctuation, capitals and abbreviations. Do not correct, complete, translate or tidy anything, and do not join or split lines.
 {guess}
 Leave out ruled lines, decorations, pictures and marks that are not letters or numbers (a picture's caption is text: give it). If there is no text at all, give an empty list.

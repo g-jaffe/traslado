@@ -67,8 +67,15 @@ def create_app(settings=None, store=None, engine=None):
         return resp
 
     @app.errorhandler(KeyError)
-    def missing(_e):
-        return jsonify(error="That document no longer exists."), 404
+    def missing(e):
+        # A document that is not there is asked for by its id. Any other KeyError is a fault in the program: it used
+        # to be reported as a missing document too, which hid what had gone wrong (and where).
+        doc_id = (request.view_args or {}).get("doc_id")
+        if doc_id is None or store.get(doc_id) is None:
+            return jsonify(error="That document no longer exists."), 404
+        log.error("a fault while answering %s %s", request.method, request.path, exc_info=e)
+        return jsonify(error=f"Something went wrong inside Traslado here (a missing {e.args[0] if e.args else 'value'!r} while answering "
+                             f"{request.path.split('/')[-1]}). The details are in the log: please report them."), 500
 
     # -- the page itself
     @app.get("/")
@@ -921,8 +928,11 @@ def create_app(settings=None, store=None, engine=None):
             for p in doc["pages"]:
                 if any(m.get("by") == "user" for m in p.get("masks") or []):
                     skipped.append(p["n"])                 # masked by hand: left as the person made it
+                elif p.get("reg") is None and p.get("state") in ("new", "waiting"):
+                    continue                               # not yet turned upright: looked at when it is transcribed
                 else:
-                    found[p["n"]] = layout.fold_mask(store.page_path(doc_id, p["n"]))
+                    # the same look as before a transcription: not on a spread of two pages, not over a picture
+                    found[p["n"]] = [dict(m, img=int(p.get("img") or 0)) for m in engine._fold_found(store.page_path(doc_id, p["n"]), False)]
         changed = []
 
         def change(d):
@@ -964,7 +974,7 @@ def create_app(settings=None, store=None, engine=None):
             p["mask_keep"] = False
             if mask:
                 was = p.get("masks") or []
-                now = [m for m in was if m.get("by") != "auto"] + mask
+                now = [m for m in was if m.get("by") != "auto"] + [dict(m, img=int(p.get("img") or 0)) for m in mask]
                 if now != was:
                     p["masks"] = layout.clean_masks(now)
                     changed.append(n)
@@ -1413,16 +1423,19 @@ def create_app(settings=None, store=None, engine=None):
         def change(d):
             p = d["pages"][n - 1]
             ln = next((x for x in p["lines"] if x["id"] == lid), None)
-            if ln is None or not left or not right:
+            right_ = right or ("…" if body.get("blank") else "")     # a new, empty entry to type in: a placeholder to replace
+            if ln is None or not left or not right_:
                 return "That line cannot be split there."
             was = ln["text"]
-            new = dict(ln, id=max(x["id"] for x in p["lines"]) + 1, draft=right, text=right, status="edited", suggest=None,
-                       role="para", indent=0, box_ok=False)
+            new = dict(ln, id=max(x["id"] for x in p["lines"]) + 1, draft=right_, text=right_, status="edited", suggest=None,
+                       role="item" if body.get("role") == "item" else "para", indent=int(ln.get("indent") or 0) if body.get("role") == "item" else 0, box_ok=False)
+            for k in ("pin", "anchor", "cap", "grp"):
+                new.pop(k, None)
             ln.update(text=left, status="edited")
             p["lines"].insert(p["lines"].index(ln) + 1, new)
             ev = new_event(who, "region", page=n, rev=p.get("rev"),
                            data={"box": None, "lines": [dict(ln), dict(new)], "removed": [lid], "from": was[:1000],
-                                 "text": f"{left} / {right}"[:1000], "rid": p.get("rid") or ""})
+                                 "text": f"{left} / {right_}"[:1000], "rid": p.get("rid") or ""})
             p.setdefault("regions", []).append(ev["id"])
             d["history"].append(ev)
             made["id"] = new["id"]

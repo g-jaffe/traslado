@@ -1059,7 +1059,7 @@ async function viewReview(id, pageArg, tabArg) {
       try {
         if (dir < 0) { take(await api("POST", `/api/docs/${id}/pages/${en.page}/lines/remove`, { ids: [en.split.made] }));
           take(await api("POST", `/api/docs/${id}/pages/${en.page}/lines`, { changes: [Object.assign({ action: "set" }, en.split.was)] })); }
-        else { const r = await api("POST", `/api/docs/${id}/pages/${en.page}/lines/${en.split.was.id}/split`, { left: en.split.left, right: en.split.right }); take(r); en.split.made = r.made; }
+        else { const r = await api("POST", `/api/docs/${id}/pages/${en.page}/lines/${en.split.was.id}/split`, { left: en.split.left, right: en.split.right, role: en.split.role, blank: en.split.blank }); take(r); en.split.made = r.made; }
       } catch (e) { toast(e.message); draw(); return; }
       to.push(en); toast(dir < 0 ? "Line joined again." : "Line broken again."); editing = null; lineHist = null;
       if (en.page !== n) { goPage(en.page); return; }
@@ -2408,8 +2408,23 @@ async function viewReview(id, pageArg, tabArg) {
     /* the line the cursor is on, and how far into its words -> { l, span, off, text } or null */
     const s0 = window.getSelection(), el = flowEl();
     if (!el || !s0.rangeCount || !s0.isCollapsed) return null;
-    const fn = s0.focusNode, fe = fn && (fn.nodeType === 1 ? fn : fn.parentElement), span = fe && fe.closest("[data-line]");
-    if (!span || !el.contains(span)) return null;
+    const fn = s0.focusNode, fe = fn && (fn.nodeType === 1 ? fn : fn.parentElement);
+    let span = fe && fe.closest("[data-line]");
+    if (!span || !el.contains(span)) {
+      // the cursor stands between two lines (just before a line's first letter, or after its last): it counts as
+      // the start of the line after it, or else the end of the line before it
+      if (!fn || !el.contains(fn)) return null;
+      const all = [...el.querySelectorAll("[data-line]")], here = document.createRange();
+      here.setStart(s0.focusNode, s0.focusOffset); here.collapse(true);
+      const cmp = x => { const r = document.createRange(); r.selectNodeContents(x); return here.compareBoundaryPoints(Range.START_TO_START, r); };
+      const after = all.find(x => cmp(x) <= 0), before = all.filter(x => cmp(x) > 0).pop();
+      // just before a line's first letter: the start of that line; after a block's last letter: the end of its last line
+      const block = fe.closest("p, h3") || fe;
+      span = after && block.contains(after) ? after : (before || after);
+      if (!span) return null;
+      const l0 = page().lines.find(x => x.id === +span.getAttribute("data-line")); if (!l0) return null;
+      return { l: l0, span, off: span === after ? 0 : span.textContent.length, text: span.textContent };
+    }
     const l = page().lines.find(x => x.id === +span.getAttribute("data-line")); if (!l) return null;
     const r = document.createRange(); r.selectNodeContents(span); r.setEnd(s0.focusNode, s0.focusOffset);
     return { l, span, off: r.toString().length, text: span.textContent };
@@ -2437,11 +2452,19 @@ async function viewReview(id, pageArg, tabArg) {
     await flowSave(el);
     const l = page().lines.find(x => x.id === w.l.id); if (!l || n !== at0) return;
     const ls = page().lines, next = ls[ls.indexOf(l) + 1];
-    if (!left) { if (l.role === "text") await flowFormat(l, { role: "para" }, 0); return; }
-    if (!right) { if (next && next.role === "text") await flowFormat(next, { role: "para" }, 0); else if (next) flowPut(next.id, 0); return; }
+    // in a list, a break begins a new entry (a new bullet); elsewhere a new paragraph
+    let inList = false;
+    for (let k = ls.indexOf(l); k >= 0; k--) { const q = ls[k]; if (q.role === "margin") continue; if (q.role === "item") inList = true; if (q.role !== "text") break; }
+    const role = inList ? "item" : "para";
+    if (!left) { if (l.role === "text") await flowFormat(l, { role }, 0); else toast(l.role === "item" ? "This line already begins a list entry." : "This line already begins a new paragraph."); return; }
     const was = { id: l.id, text: l.text, status: l.status, role: l.role, indent: l.indent || 0 };
-    try { const r = await api("POST", `/api/docs/${id}/pages/${at0}/lines/${l.id}/split`, { left, right }); take(r);
-      undone.push({ page: at0, split: { was, left, right, made: r.made } }); redone.length = 0; flowPut(r.made, 0); } catch (e) { toast(e.message); }
+    if (!right && next && next.role === "text") { await flowFormat(next, { role }, 0); return; }
+    // inside a line: it is broken in two. At the end of a list entry or a paragraph: a new, empty one to type in
+    const blank = !right;
+    try { const r = await api("POST", `/api/docs/${id}/pages/${at0}/lines/${l.id}/split`, { left, right, role, blank }); take(r);
+      undone.push({ page: at0, split: { was, left, right, role, blank, made: r.made } }); redone.length = 0; flowPut(r.made, 0);
+      if (blank) { const sp = flowEl() && flowEl().querySelector(`[data-line="${r.made}"]`); if (sp) { const rg = document.createRange(); rg.selectNodeContents(sp); const s1 = window.getSelection(); s1.removeAllRanges(); s1.addRange(rg); } }
+    } catch (e) { toast(e.message); }
   }
   function flowKey(e) {
     if ((e.metaKey || e.ctrlKey) && !e.altKey && ["z", "y"].includes((e.key || "").toLowerCase())) { e.stopPropagation(); flowUndoAt = Date.now(); return; }      // the text's own undo

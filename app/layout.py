@@ -354,6 +354,8 @@ def clean_masks(raw):
             xs, ys = [q[0] for q in pts], [q[1] for q in pts]
             if len(pts) >= 3 and max(xs) - min(xs) >= 5 and max(ys) - min(ys) >= 5:
                 out.append({"x0": min(xs), "y0": min(ys), "x1": max(xs), "y1": max(ys), "pts": pts, "by": by})
+                if by == "auto" and isinstance(m.get("img"), int):
+                    out[-1]["img"] = m["img"]              # which picture of the page it was found on
             continue
         try:
             x0, y0, x1, y1 = (max(0, min(1000, int(round(float(m.get(k)))))) for k in ("x0", "y0", "x1", "y1"))

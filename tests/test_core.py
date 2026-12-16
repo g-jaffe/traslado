@@ -2147,6 +2147,19 @@ def test_figures_and_notes():
     # note numbers placed in a line
     assert exporter.with_marks("con licencia de los superiores", [(13, 1), (None, 2)]) == "con licencia [1]de los superiores[2]"
 
+    # a contents page: page numbers given as lines of their own, or as "marginal notes", go back onto their entries
+    from app.pipeline import table_rows, margin_from_boxes, stale_masks
+    L = lambda t, top, role="text", l=None, r=None: {"id": 0, "text": t, "draft": t, "top": top, "bottom": top + 20 if top >= 0 else -1, "left": l, "right": r, "role": role, "box_ok": True}
+    rows = [L("CONTENTS", 50, "heading")] + [x for k, (t, n) in enumerate([("Prelude", "1"), ("Prologue: To Kill", "9"), ("Part One", "19"), ("Interludes", "209"), ("Part Two", "225")])
+                                             for x in (L(t, 100 + 40 * k, "item", 100, 500), L(n, 100 + 40 * k, "margin", 800, 830))] + [L("ix", 900)]
+    assert [(x["role"], x["text"]) for x in table_rows(rows)] == [("heading", "CONTENTS"), ("item", "Prelude 1"), ("item", "Prologue: To Kill 9"), ("item", "Part One 19"),
+                                                                 ("item", "Interludes 209"), ("item", "Part Two 225"), ("text", "ix")], "the page's own number stays a line"
+    rows = [L("Entry number %d of the list" % k, 100 + 30 * k, "text", 100, 600) for k in range(8)] + [L("see p. %d" % k, 100 + 30 * k, "text", 800, 860) for k in range(6)]
+    margin_from_boxes(rows)
+    assert not any(x["role"] == "margin" for x in rows), "a column of short lines is not a column of marginal notes"
+    q = {"reg": {"turn": 90}, "img": 1, "masks": [{"by": "auto"}, {"by": "user"}, {"by": "auto", "img": 1}, {"by": "auto", "img": 0}]}
+    assert stale_masks(q) and q["masks"] == [{"by": "user"}, {"by": "auto", "img": 1}], "masks found on an earlier picture of the page are taken off"
+
     srv, st, url = mock_llm.start(delay=0.0)
     tmp = tempfile.mkdtemp(prefix="traslado-figs-")
     app = create_app(Settings(os.path.join(tmp, "settings.json")), Store(os.path.join(tmp, "docs")), manual=True)
@@ -2220,6 +2233,14 @@ def test_figures_and_notes():
         cl.post(f"/api/docs/{d['id']}/pages/1/lines/{note['id']}", headers=H, json={"action": "anchor", "line": target, "at": 5})
         md = cl.post(f"/api/docs/{d['id']}/export", headers=H, json={"format": "md", "figs": "off"}).get_data(as_text=True)
         assert "March[^1] 14" in md, md
+        # Enter in a list: the line is broken into a new entry; at an entry's end, a new empty one to type in
+        cl.post(f"/api/docs/{d['id']}/pages/1/lines", headers=H, json={"changes": [{"id": lines[-1]["id"], "action": "format", "role": "item"}]})
+        r = cl.post(f"/api/docs/{d['id']}/pages/1/lines/{lines[-1]['id']}/split", headers=H, json={"left": "and the", "right": "long-handled hoe.", "role": "item"}).get_json()
+        new = next(l for l in r["doc"]["pages"][0]["lines"] if l["id"] == r["made"])
+        assert new["role"] == "item" and new["text"] == "long-handled hoe."
+        r = cl.post(f"/api/docs/{d['id']}/pages/1/lines/{new['id']}/split", headers=H, json={"left": "long-handled hoe.", "right": "", "role": "item", "blank": True}).get_json()
+        assert next(l for l in r["doc"]["pages"][0]["lines"] if l["id"] == r["made"])["text"] == "…"
+        # a fault inside the program is reported as one, not as a missing document
         # several note lines back into the text at once
         two = [note["id"], lines[2]["id"]]
         cl.post(f"/api/docs/{d['id']}/pages/1/lines", headers=H, json={"changes": [{"id": two[1], "action": "format", "role": "margin", "grp": "g1"}]})

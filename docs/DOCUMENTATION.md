@@ -341,6 +341,30 @@ refused it ("request (16448 tokens) exceeds the available context size (16384 to
 - **Memory is shown as the system shows it**: 8 GB, not 8.6 (1024 x 1024 x 1024 bytes to the GB), in every place.
 - Settings names the card used, and any built-in graphics it is not using.
 
+## Contents pages, lists, folds and faults (0.37.2)
+
+- **A table of contents or index.** The model is told to give each entry with its page number as one line. Where it
+  still gives the numbers as lines of their own, or calls them notes in the margin, they are joined to the entry
+  they are level with (`table_rows`); a page's own number, standing alone, stays a line. A number alone is never
+  made a marginal note from its place on the page, and when more than a third of a page's lines (and more than
+  three) would be marginal notes, none are: that is a table or a list in columns.
+- **Lists in the page text.** Enter inside a list entry breaks it into a new entry (a new bullet), at the end of an
+  entry it makes a new, empty one to type in ("…", selected, so typing replaces it), and at the start of a
+  continuing line it makes that line a new entry. Outside a list the same gives paragraphs. A cursor standing
+  just before a line's first letter (between two lines) now counts as the start of that line: Enter did nothing
+  there before.
+- **No "facing page" on a spread or over a picture.** When the picture is two pages photographed together (it
+  divides into columns) no fold mask is made: both pages are wanted. A mask that would lie over a picture is not
+  made either (a title spread had its illustration masked). "Find fold" for the whole document uses the same
+  look, and leaves pages that have not been turned upright yet for when they are transcribed.
+- **Masks from before a turn.** Every automatic mask now notes which picture of the page it was found on. One
+  found on another picture is taken off before the page is transcribed, and the fold looked for again. Documents
+  from earlier versions: automatic masks on pages that were turned are taken off when the document is loaded
+  (they were the bands lying across turned pages).
+- **"That document no longer exists."** Any missing value inside the program was reported with this message,
+  whatever had gone wrong. It is now only said when the document is really gone; another fault says what was
+  missing and where, and is written to the log with its trace.
+
 ## Screenshots (0.37.1)
 
 `python tools/screenshots.py F11909.pdf Comedia.pdf` makes the four pictures in `docs/images` again from the

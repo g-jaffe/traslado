@@ -67,6 +67,10 @@ def upgrade(doc):
         if "boxes" not in p:
             p["boxes"] = "model" if p.get("bands") else None
         p.setdefault("stats", {})
+        # automatic masks from before the page was turned (earlier versions turned them with it: a band across the page)
+        turn = int((p.get("reg") or {}).get("turn") or 0)
+        if turn and any(m.get("by") == "auto" and "img" not in m for m in p.get("masks") or []):
+            p["masks"] = [m for m in p["masks"] if m.get("by") != "auto" or "img" in m]
         p.setdefault("checked", False)
         p.setdefault("error", "")
         for ln in p.get("lines", []):
