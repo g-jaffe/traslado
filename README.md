@@ -85,7 +85,7 @@ Things that help with difficult pages:
 - **Exclude area** hides part of a page from the model, such as a facing page or a book's fold.
 - **Two pages or columns in one picture** are found and transcribed separately.
 - **Marginal notes** are kept apart from the main text and exported as notes.
-- **Transcription settings** hold the instructions for the model, for one page or the whole document.
+- **Transcription controls** hold the notes to the model, for the whole document or one page, and a library of notes to reuse.
 - **Bookmarks** (press B) mark pages to come back to. Type `#` in the search to find them, and keywords, by name.
 - **The queue** (click the progress bar) shows what is in line for the model. The newest request goes first, and
   you can change the order or cancel.

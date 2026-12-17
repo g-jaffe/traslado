@@ -345,7 +345,7 @@ def test_app_flow():
         cl.post(f"/api/docs/{doc_id}/pages/2/reread", headers=H)
         wait_for(lambda: get_doc(doc_id)["summary"]["ready"] == 3, "page 2 read again")
         assert get_doc(doc_id)["doc"]["pages"][1]["rev"] == 2
-        cl.patch(f"/api/docs/{doc_id}", headers=H, json={"paused": True, "options": {"kind": "letters", "hints": "Albright, Thursday", "period": False}})
+        cl.patch(f"/api/docs/{doc_id}", headers=H, json={"paused": True, "options": {"notes": "Albright, Thursday", "period": False}})
         cl.post(f"/api/docs/{doc_id}/pages/3/reread", headers=H)
         time.sleep(1.0)
         assert get_doc(doc_id)["doc"]["pages"][2]["state"] == "waiting", "a paused document is left alone"
@@ -353,13 +353,13 @@ def test_app_flow():
         cl.patch(f"/api/docs/{doc_id}", headers=H, json={"paused": False})
         wait_for(lambda: get_doc(doc_id)["summary"]["ready"] == 3, "page 3 after resume")
         heads = read_heads(st)
-        assert len(heads) == 2 and all("a letter (it may have a date" in t and "Albright, Thursday" in t for t in heads), "document settings reach the prompt"
+        assert len(heads) == 2 and all("a page of a document, handwritten or printed" in t and "Notes from the editor about this document (follow them where they apply): Albright, Thursday" in t for t in heads), "the document's notes reach the prompt"
         assert not any("early modern Spanish" in t for t in heads), "the period rules can be switched off for a document"
         cl.patch(f"/api/docs/{doc_id}", headers=H, json={"options": {"period": True, "abbrev": "keep"}})
         assert "do not expand them" in schemas.doc_context(get_doc(doc_id)["doc"]["options"])
         r2 = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(as_bytes(img, "PNG")), "second.png")]}, content_type="multipart/form-data")
         o2 = get_doc(r2.get_json()["doc"]["id"])["doc"]["options"]
-        assert o2["period"] is True and o2["abbrev"] == "keep" and o2["kind"] == "letters" and o2["hints"] == "", o2
+        assert o2["period"] is True and o2["abbrev"] == "keep" and o2["hints"] == "" and o2["notes"] == "", o2
         cl.delete(f"/api/docs/{r2.get_json()['doc']['id']}", headers=H)
 
         # structure: edit it, lock a section, have the model rewrite the rest around it
@@ -373,9 +373,13 @@ def test_app_flow():
         st.bodies.clear()
         cl.post(f"/api/docs/{doc_id}/outline/build", headers=H)
         after = wait_for(lambda: (lambda d: d["doc"]["outline"] if d["summary"]["outline"] == "ready" and st.bodies else None)(get_doc(doc_id)), "the rewrite")["sections"]
-        sent = st.bodies[-1]["messages"][-1]["content"][-1]["text"]
+        asked = [b for b in st.bodies if "Work out the structure" in json.dumps(b)]         # (titles in doubt are looked at on their pages afterwards)
+        sent = asked[-1]["messages"][-1]["content"][-1]["text"]
         assert "LOCKED SECTIONS" in sent and "2.1 level 2: Segunda parte, de mi mano" in sent and "1.5 level 3: Sobre la helada" in sent, sent[:400]
-        assert "image_url" not in json.dumps(st.bodies[-1]), "the structure pass reads the text, not the images"
+        assert "image_url" not in json.dumps(asked[-1]), "the structure pass reads the text, not the images"
+        assert "March 14 - Seed trial, bed 3   [heading]" in sent, "lines set as headings are marked for it"
+        looked = [b for b in st.bodies if "one of its entries is said to begin on this page" in json.dumps(b)]
+        assert looked and all("image_url" in json.dumps(b) for b in looked), "a title in doubt is checked against the picture of its page"
         kept = {(x["page"], x["line"]): x for x in after}
         assert kept[(2, 1)]["title"] == "Segunda parte, de mi mano" and kept[(2, 1)]["level"] == 2 and kept[(2, 1)]["locked"]
         assert kept[(1, 5)]["title"] == "Sobre la helada" and kept[(1, 5)]["locked"]
@@ -388,10 +392,26 @@ def test_app_flow():
         st.bodies.clear()
         cl.post(f"/api/docs/{doc_id}/outline/build", headers=H, json={"keep": True})
         added = wait_for(lambda: (lambda d: d["doc"]["outline"] if d["summary"]["outline"] == "ready" and st.bodies else None)(get_doc(doc_id)), "the adding run")
-        assert "3.4 level 2: Solo mia" in st.bodies[-1]["messages"][-1]["content"][-1]["text"] and not added.get("keep")
+        assert "3.4 level 2: Solo mia" in [b for b in st.bodies if "Work out the structure" in json.dumps(b)][-1]["messages"][-1]["content"][-1]["text"] and not added.get("keep")
         got = {(x["page"], x["line"]): x for x in added["sections"]}
         assert all((x["page"], x["line"]) in got and got[(x["page"], x["line"])]["title"] == x["title"] and bool(got[(x["page"], x["line"])]["locked"]) == bool(x["locked"]) for x in now), added["sections"]
         cl.put(f"/api/docs/{doc_id}/outline", headers=H, json={"sections": [x for x in added["sections"] if (x["page"], x["line"]) != (3, 4)]})
+        # "Add summaries" puts each section's situations under it (one call a section), replacing the summaries
+        # it made before; the grouping into parts is checked with the structure's own tests (this document is short)
+        from app import outline as _ol
+        short_min, _ol.SCENE_MIN = _ol.SCENE_MIN, 40
+        before = len(get_doc(doc_id)["doc"]["outline"]["sections"])
+        for _ in range(2):
+            st.scene_calls = []
+            cl.post(f"/api/docs/{doc_id}/outline/build", headers=H, json={"scenes": True})
+            wait_for(lambda: (lambda d: d["summary"]["outline"] == "ready" and not d["doc"]["outline"].get("scenes") and getattr(st, "scene_calls", None))(get_doc(doc_id)), "the summaries")
+        after = get_doc(doc_id)["doc"]["outline"]["sections"]
+        made = [x for x in after if x.get("kind") == "scene"]
+        assert len(after) - before == len(made) and (not made or all(x["title"] in ("The beans are sown", "Frost is expected") for x in made)), (before, len(after), made[:3])
+        _ol.SCENE_MIN = short_min
+        assert made and {x["level"] for x in made} <= {2, 3} and any(x["title"] == "The beans are sown" for x in made) and len(st.scene_calls) >= 1, made[:4]
+        cl.put(f"/api/docs/{doc_id}/outline", headers=H, json={"sections": [x for x in after if x.get("kind") != "scene"]})
+
         md = cl.post(f"/api/docs/{doc_id}/export", headers=H, json={"format": "md", "layout": "reflow"}).get_data(as_text=True)
         assert "#### Sobre la helada\n\n<mark>Mrs. Allbright says frost is likely</mark>" in md, md[:600]
         early = cl.post("/api/docs", headers=H, data={"files": [(io.BytesIO(as_bytes(img, "PNG")), "early.png")]}, content_type="multipart/form-data").get_json()["doc"]["id"]
@@ -577,6 +597,12 @@ def test_sharing(app_a, a, HA, doc_id):
     from app.pipeline import margin_from_boxes
     mg = margin_from_boxes([mk(200, 900), mk(205, 905), mk(60, 180), mk(198, 902), mk(210, 600), mk(915, 990), mk(201, 899), mk(400, 520)])
     assert [x["role"] for x in mg] == ["text", "text", "margin", "text", "text", "margin", "text", "text"], [x["role"] for x in mg]
+    # a single word left alone on the last line of a paragraph is no note: it begins where the text's lines begin,
+    # whatever the model called it, also on a page of two columns; a note the model saw beside the column stays one
+    def mk2(l, r, role="text"):
+        return dict(mk(l, r), role=role)
+    two = [mk2(15, 470), mk2(20, 472), mk2(15, 468), mk2(15, 40, "margin"), mk2(15, 471), mk2(490, 945), mk2(495, 947), mk2(490, 946), mk2(490, 515, "margin"), mk2(490, 944), mk2(15, 22), mk2(955, 995, "margin")]
+    assert [x["role"] for x in margin_from_boxes(two)] == ["text"] * 11 + ["margin"], [x["role"] for x in two]
     note = L()[3]
     a.post(f"/api/docs/{doc_id}/pages/{n}/lines/{note['id']}", headers=HA, json={"action": "format", "role": "margin"})
     d_now = a.get(f"/api/docs/{doc_id}", headers=HA).get_json()["doc"]
@@ -634,7 +660,7 @@ def test_region_and_notes():
         third, fourth = p["lines"][2], p["lines"][3]
 
         # the line positions alone can be found again: no model call, the text untouched
-        page_calls = lambda: sum(1 for b in st.bodies if "image_url" in json.dumps(b))      # calls that send the page (the structure pass, which may run meanwhile, sends none)
+        page_calls = lambda: sum(1 for b in st.bodies if "image_url" in json.dumps(b) and "is said to begin on this page" not in json.dumps(b))      # calls that read the page (the structure pass, which may run meanwhile, sends the page only to check a title)
         calls = page_calls()
         app.store.mutate(doc_id, lambda d: [ln.update(top=5, bottom=9, left=1, right=2, box_ok=False) for ln in d["pages"][0]["lines"]])
         r = cl.post(f"/api/docs/{doc_id}/rebox", headers=H, json={"pages": [1, 7]}).get_json()
@@ -646,7 +672,15 @@ def test_region_and_notes():
         r = cl.patch(f"/api/docs/{doc_id}/pages/1", headers=H, json={"note": note}).get_json()
         assert r["doc"]["pages"][0]["note"] == note and r["doc"]["pages"][0]["checked"] is False
         s = cl.post("/api/settings", headers=H, json={"saved_notes": [note, note, "  ", "Second  note"]}).get_json()
-        assert s["saved_notes"] == [note, "Second note"]
+        assert s["saved_notes"] == [{"name": "THWL", "text": note}, {"name": "SN", "text": "Second note"}], s["saved_notes"]      # bare texts get a name from their first letters; one of a name
+        s = cl.post("/api/settings", headers=H, json={"saved_notes": [{"name": "ls", "text": note}, {"name": "LS", "text": "other"}, {"name": "marg", "text": "Second  note"}]}).get_json()
+        assert s["saved_notes"] == [{"name": "ls", "text": note}, {"name": "marg", "text": "Second note"}]
+        s = cl.post("/api/settings", headers=H, json={"saved_notes": [{"name": "ls", "title": " Long  s ", "text": note}]}).get_json()
+        assert s["saved_notes"] == [{"name": "ls", "text": note, "title": "Long s"}]
+        r = cl.patch(f"/api/docs/{doc_id}/pages/1", headers=H, json={"parts": [{"name": "marg", "text": "Second note"}, {"name": "x", "text": ""}]}).get_json()
+        assert r["doc"]["pages"][0]["parts"] == [{"name": "marg", "text": "Second note"}]
+        assert cl.post("/api/notes/name", headers=H, json={"text": "long s everywhere"}).get_json() == {"abbr": "LSE", "name": "Long s everywhere"} and cl.post("/api/notes/name", headers=H, json={"text": " "}).status_code == 400
+        cl.patch(f"/api/docs/{doc_id}/pages/1", headers=H, json={"parts": []})
 
         # mark an area over lines 3 and 4: it is read on its own, with the note, and nothing changes yet
         box = {"x0": 60, "y0": third["top"] - 8, "x1": 900, "y1": fourth["bottom"] + 8}
@@ -900,6 +934,11 @@ def test_keywords_and_tags():
                 self.said = instruction + "\n" + tail
                 return {"types": ["person"]}, {}
         seen = Seen()
+        # an entity is never named as its category is ("person" under person)
+        class Named:
+            def structured(self, *a, **k):
+                return {"items": [{"term": "Person", "type": "person", "about": ""}, {"term": "Ana", "type": "person", "about": ""}, {"term": "PLACE", "type": "person", "about": ""}]}, {}
+        assert [x["term"] for x in tags.vocab_step(Named(), [(1, "x")], "", ["person", "place"], [], 1)[0]] == ["Ana"]
         tags.types_step(seen, [(1, "x")], "", [], False)
         assert "four to eight" in seen.said and "EDITOR'S NOTES" not in seen.said
         # every entry has a definition, kept when the list is edited, and the export ends with an index
@@ -929,6 +968,9 @@ def test_keywords_and_tags():
         # the first question asked again on its own does not replace the one a conversation hangs on
         assert tags.chat_fits(turns, 8192, "x") and not tags.chat_fits(turns, 600, "x")
         assert cl.post(f"/api/docs/{doc_id}/jobs", headers=H, json={"kind": "search", "query": "x", "chat": "nosuchchat"}).status_code == 400
+        # a conversation can be named: the name is kept on its first question
+        nm = cl.patch(f"/api/docs/{doc_id}/searches/{first['id']}", headers=H, json={"title": "  Frost   dates "}).get_json()["doc"]["searches"]
+        assert [x.get("title") for x in nm if x["id"] == first["id"]] == ["Frost dates"] and cl.patch(f"/api/docs/{doc_id}/searches/nosuch", headers=H, json={"title": "x"}).status_code == 404
         # a conversation is forgotten whole
         left = cl.delete(f"/api/docs/{doc_id}/searches/{first['id']}", headers=H).get_json()
         assert not any((x.get("chat") or x["id"]) == first["id"] for x in get()["doc"]["searches"])
@@ -1219,7 +1261,7 @@ def test_structure_in_parts():
     class Fake:
         mode, calls = "grammar", []
 
-        def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop):
+        def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop, **more):
             self.calls.append(tail)
             pages = sorted({int(x) for x in __import__("re").findall(r"^(\d+)\.1: ", tail.split("THE TEXT", 1)[1], __import__("re").M)})
             return {"sections": [{"page": p, "line": 1, "level": 9, "title": f"Carta {p}"} for p in pages] +
@@ -1236,11 +1278,128 @@ def test_structure_in_parts():
     assert len(secs) == 40 and [s["page"] for s in secs] == list(range(1, 41)) and all(1 <= s["level"] <= 3 for s in secs)
     seven = next(s for s in secs if s["page"] == 7)
     assert (seven["id"], seven["title"], seven["locked"]) == ("keep", "Prologo de la autora", True)
+    # a later part is told it begins in the middle of a section, which one, and that an empty answer is right;
+    # only the first part is told that the document's first line starts a section
+    assert "THE DOCUMENT'S FIRST LINE" in fake.calls[0] and "THIS IS A LATER PART" not in fake.calls[0]
+    assert all("THIS IS A LATER PART" in t and "THE DOCUMENT'S FIRST LINE" not in t and '{"sections": []}' in t for t in fake.calls[1:])
+    last_before = max(int(x) for x in __import__("re").findall(r"^(\d+)\.1: ", fake.calls[0].split("THE TEXT", 1)[1], __import__("re").M))
+    assert (f'carry on the section "Carta {last_before}" (begun at {last_before}.1)' in fake.calls[1]) or last_before + 1 == 7, fake.calls[1][:400]
+    # ... and a model that gives the cut a section anyway ("Chapter One (continued)") has it dropped; a chapter
+    # that simply runs over the cut gets nothing; a real new chapter is kept; a wrongly marked new one loses the mark
+    class Carries:
+        mode = "grammar"
+
+        def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop, **more):
+            if name == "group":
+                return {"parts": [], "fold": [], "drop": []}, {"out_tokens": 5, "total_s": 0.1}
+            pages = sorted({int(x) for x in __import__("re").findall(r"^(\d+)\.1: ", tail.split("THE TEXT", 1)[1], __import__("re").M)})
+            if pages[0] == 1:
+                return {"sections": [{"page": 1, "line": 1, "level": 1, "title": "Chapter One"}]}, {"out_tokens": 9, "total_s": 0.1}
+            self.cut = getattr(self, "cut", None) or pages[0]
+            if pages[0] == self.cut:
+                return {"sections": [{"page": pages[0], "line": 1, "level": 1, "title": "Chapter One (continued)"}, {"page": pages[0] + 2, "line": 2, "level": 1, "title": "Chapter One cont."},
+                                     {"page": pages[-1], "line": 1, "level": 1, "title": "Chapter Two"}]}, {"out_tokens": 9, "total_s": 0.1}
+            return {"sections": [{"page": pages[0], "line": 1, "level": 1, "title": "Chapter Two"}, {"page": pages[0] + 1, "line": 1, "level": 1, "title": "Chapter Three (continued)"}]}, {"out_tokens": 9, "total_s": 0.1}
+    plain = {"pages": doc["pages"], "outline": {"sections": []}}
+    got = [(x["title"]) for x in outline.build(Carries(), plain, n_ctx=4096)[0]]
+    assert got[:2] == ["Chapter One", "Chapter Two"] and "Chapter Three" in got and not any("ontinued" in t or "cont." in t for t in got) and got.count("Chapter Two") == 1, got
+    kept = outline.continuations_dropped([{"page": 2, "line": 1, "level": 1, "title": "Carta primera (continuación)"}], [{"page": 1, "line": 1, "level": 1, "title": "Carta primera"}],
+                                         {"pages": [{"n": 2, "lines": [{"id": 1, "text": "Continuación de la carta primera"}]}]}, part_start=2)
+    assert len(kept) == 1, "a heading that says so in the document's own words stays"
+    # the second step: from the whole list, the document's top level. Parts go over what was found (which moves a
+    # level down), an epigraph is folded into its chapter, a "(continued)" entry dropped; a preview's chapters at
+    # the end stay under the back matter; the editor's locked section is neither moved nor changed in level
+    class Groups:
+        mode, asked = "grammar", []
+
+        def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop, **more):
+            self.asked.append((name, instruction, tail))
+            return {"parts": [{"first": 1, "title": "Front matter"}, {"first": 3, "title": "The Novel"}, {"first": 8, "title": "Back matter"}], "fold": [3], "drop": [6, 99]}, {"out_tokens": 30, "total_s": 0.5}
+    book = {"pages": [{"n": n, "lines": [{"id": i, "text": f"line {i} of page {n}"} for i in range(1, 9)]} for n in range(1, 13)]}
+    flat = [("Title Page", 1, 1), ("Dedication", 2, 1), ("Epigraph: The Codex", 3, 1), ("Chapter One", 3, 5), ("Chapter Two", 5, 1), ("Chapter Two (continued)", 6, 1), ("Chapter Three", 7, 1),
+            ("Acknowledgments", 9, 1), ("Chapter One: Royo", 10, 1)]
+    secs = [{"id": f"s{k}", "title": t, "level": 1, "page": pg, "line": ln, "locked": t == "Chapter Three", "by": "model"} for k, (t, pg, ln) in enumerate(flat)]
+    secs.insert(5, {"id": "sub", "title": "A letter", "level": 2, "page": 5, "line": 4, "locked": False, "by": "model"})
+    g = Groups()
+    out, call = outline.group(g, [dict(x) for x in secs], book, 8192)
+    out = outline.tidy([x for x in out if not x.get("locked")], [x for x in secs if x["locked"]], book, secs)
+    shape = [(x["level"], x["title"], x["page"], x["line"]) for x in out]
+    assert shape == [(1, "Front matter", 1, 1), (2, "Title Page", 1, 1), (2, "Dedication", 2, 1), (1, "The Novel", 3, 1), (2, "Chapter One", 3, 1), (2, "Chapter Two", 5, 1), (3, "A letter", 5, 4),
+                     (1, "Chapter Three", 7, 1), (1, "Back matter", 9, 1), (2, "Acknowledgments", 9, 1), (2, "Chapter One: Royo", 10, 1)], shape
+    assert "1. Title Page @ 1.1" in g.asked[0][2] and "7. Chapter Three @ 7.1 [fixed by the editor]" in g.asked[0][2] and "- A letter" in g.asked[0][2]
+    assert outline.group(g, [dict(x) for x in secs[:4]], book, 8192)[1] is None, "a short list is not grouped (no call)"
+    # the editor's own text of it, and the export, take two sections beginning at one line
+    assert [(x["level"], x["title"]) for x in outline.clean_user_sections(out, book)][:2] == [(1, "Front matter"), (2, "Title Page")]
+    # the third step: inside every long section that has none of its own, its situations with a summary each;
+    # short sections (a dedication) get none; summaries made before are replaced, a locked one stays
+    class Scenes:
+        mode, asked = "grammar", []
+
+        def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop, **more):
+            self.asked.append(instruction.split('"')[1])
+            first = __import__("re").findall(r"^(\d+)\.(\d+): ", tail, __import__("re").M)
+            return {"scenes": [{"page": int(first[2][0]), "line": int(first[2][1]), "title": "She crosses the parapet."}, {"page": int(first[9][0]), "line": int(first[9][1]), "title": "The first night"},
+                               {"page": 99, "line": 1, "title": "not here"}]}, {"out_tokens": 20, "total_s": 0.3}
+    long_book = {"pages": [{"n": n, "lines": [{"id": i, "text": f"line {i} of page {n} " + "word " * 40} for i in range(1, 9)]} for n in range(1, 13)],
+                 "outline": {"sections": out + [{"id": "old", "title": "An old summary", "level": 3, "page": 4, "line": 2, "locked": False, "by": "model", "kind": "scene"},
+                                                {"id": "mine", "title": "My own summary", "level": 3, "page": 4, "line": 6, "locked": True, "by": "user", "kind": "scene"}]}}
+    long_book["pages"][1]["lines"] = long_book["pages"][1]["lines"][:1]          # the dedication: one line
+    long_book["pages"][1]["lines"][0]["text"] = "To Ana"
+    sc = Scenes()
+    new, info = outline.scenes(sc, long_book, 8192)
+    assert "Dedication" not in sc.asked and "The Novel" not in sc.asked and "Acknowledgments" not in sc.asked and "Chapter Two" not in sc.asked and {"Chapter One", "Chapter Three", "Chapter One: Royo"} == set(sc.asked) and info["calls"] == len(sc.asked), sc.asked
+    one = [x for x in new if x["page"] in (3, 4)]
+    assert [(x["level"], x["title"], x["page"], x["line"], x["kind"]) for x in one] == [(3, "She crosses the parapet", 3, 1, "scene"), (3, "The first night", 4, 2, "scene")], one
+    assert all(x["level"] == 2 for x in new if x["page"] >= 7 and x["page"] < 9), "under a main section the summaries are one level down"
+    # work that takes many calls steps aside between calls when something newer is in line, and is taken up again
+    # where it stopped: no page is sent twice, and what was found before the pause is kept
+    fake2 = Fake(); fake2.calls = []
+    asked = {"n": 0}
+    def pause():
+        asked["n"] += 1
+        return asked["n"] == 1
+    try:
+        outline.build(fake2, doc, n_ctx=4096, hooks={"pause": pause})
+        raise AssertionError("it should have been put down")
+    except outline.Paused as e:
+        state = e.state
+    assert state["stage"] == "parts" and len(fake2.calls) == 1 and state["found"] and state["next"] > 1, state
+    grown = []
+    secs2, info2 = outline.build(fake2, doc, n_ctx=4096, hooks={"resume": state, "live": lambda f: grown.append(len(f))})
+    seen2 = [int(x) for t in fake2.calls for x in __import__("re").findall(r"^(\d+)\.1: ", t.split("THE TEXT", 1)[1], __import__("re").M)]
+    assert seen2 == list(range(1, 41)) and [x["title"] for x in secs2] == [f"Carta {p}" if p != 7 else "Prologo de la autora" for p in range(1, 41)] and info2["calls"] == len(fake2.calls), (seen2[:6], info2)
+    assert grown == sorted(grown) and len(grown) == len(fake2.calls) - 1 and "SECTIONS ALREADY FOUND" in fake2.calls[1], "what is found is reported as it grows"
+    # a title in doubt is looked at on its page. An epigraph listed as a section, with the chapter's heading listed
+    # a few lines under it, becomes one section that begins at the epigraph under the heading's title; an entry
+    # that is no section goes; a title that already stands at its line is not looked at
+    class Looks:
+        mode, shown = "grammar", []
+
+        def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop, **more):
+            self.shown.append((instruction, image, tail))
+            if "Captain Ormerod" in instruction:
+                return {"kind": "lead_in", "heading": 6, "title": "Chapter Two"}, {"out_tokens": 9, "total_s": 0.2}
+            if "A stray line" in instruction:
+                return {"kind": "none", "heading": 3, "title": ""}, {"out_tokens": 9, "total_s": 0.2}
+            return {"kind": "section", "heading": 1, "title": "CHAPTER THREE"}, {"out_tokens": 9, "total_s": 0.2}
+    novel = {"pages": [{"n": 1, "lines": [{"id": 1, "text": "A harbour is only ever lent to the ships that use it"}, {"id": 2, "text": "—CAPTAIN ORMEROD'S NOTES FOR THE PILOTS OF THE BAR"},
+                                           {"id": 6, "text": "CHAPTER", "role": "heading"}, {"id": 7, "text": "TWO", "role": "heading"}, {"id": 8, "text": "I will not die today."}],
+                        "figures": [{"after": 2}]},
+                       {"n": 2, "lines": [{"id": 1, "text": "had they been successful."}, {"id": 3, "text": "Rhiannon is still ahead of me."}]},
+                       {"n": 3, "lines": [{"id": 1, "text": "Chapter Three", "role": "heading"}, {"id": 2, "text": "The courtyard is full."}]}]}
+    text = dict(outline.document_text(novel))
+    assert "1.6: CHAPTER   [heading]" in text[1] and text[1].split("\n")[2] == "[a picture or ornament stands here]", text[1]
+    listed = [{"page": 1, "line": 1, "level": 1, "title": "Captain Ormerod's Notes for the Pilots of the Bar"}, {"page": 1, "line": 6, "level": 1, "title": "Chapter Two"},
+              {"page": 2, "line": 3, "level": 1, "title": "A stray line"}, {"page": 3, "line": 1, "level": 1, "title": "Chapter Three"}]
+    look = Looks()
+    got, more = outline.review_titles(look, [dict(x) for x in listed], novel, lambda n: b"jpeg-of-%d" % n)
+    assert [(x["page"], x["line"], x["title"]) for x in got] == [(1, 1, "Chapter Two"), (3, 1, "Chapter Three")] and more["calls"] == 2, (got, more)
+    assert look.shown[0][1] == b"jpeg-of-1" and "6: CHAPTER   [heading]" in look.shown[0][2] and '"Captain Ormerod\'s Notes for the Pilots of the Bar", at line 1' in look.shown[0][0]
     # the first pages are never left outside the structure: the model is asked what they are
     class Late:
         mode, asked, fail = "grammar", [], False
 
-        def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop):
+        def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop, **more):
             if name == "opening":
                 self.asked.append(tail)
                 if self.fail:
@@ -1267,6 +1426,77 @@ def test_structure_in_parts():
     same = outline.tidy([{"page": 1, "line": 1, "level": 1, "title": "Uno"}, {"page": 2, "line": 1, "level": 2, "title": "Nota"}, {"page": 3, "line": 1, "level": 1, "title": "Dos"}, {"page": 4, "line": 1, "level": 2, "title": "Nota"}], [], doc3)
     assert [x["title"] for x in same] == ["Uno", "Nota", "Dos", "Nota"], "the same title in different branches is fine"
     ok("structure: long documents go in parts; locked sections are kept exactly; the opening pages always get a section; no repeated titles in a branch")
+
+    # one streamed call shows its sections one by one as the model writes them (ordinary keys and short ones)
+    from app import llm
+    srv, st, url = mock_llm.start()
+    try:
+        st.pace = 0.001
+        live_doc = {"pages": [{"n": n, "lines": [{"id": 1, "text": f"Part {n}: March {n}", "role": "heading"}] + [{"id": i, "text": "Sowed beans and watched the frost.", "role": "text"} for i in range(2, 9)]}
+                              for n in range(1, 7)], "outline": {"sections": []}}
+        for sk in (False, True):
+            sizes = []
+            got, info = outline.build(llm.Client(url), live_doc, n_ctx=8192, grouping=False, short_keys=sk, hooks={"live": lambda f: sizes.append(len(f))})
+            assert info["calls"] == 1 and sizes[:6] == [1, 2, 3, 4, 5, 6] and len(got) == 6, (sk, sizes)
+        assert llm._so_far(llm.Client(url).squeezer("outline", outline.SCHEMA, False), '{"sections":[{"page":1,"line":1,"level":1,"title":"A"},{"page":2,"li')["sections"] == [{"page": 1, "line": 1, "level": 1, "title": "A"}]
+    finally:
+        srv.shutdown()
+    # a request for everything: decided from the request alone; the full reply keeps every item, in its groups
+    from app import tags as _tags
+    srv, st, url = mock_llm.start()
+    try:
+        for sk in (False, True):
+            c = llm.Client(url)
+            assert _tags.intent_step(c, "find all instances of frost and organise them by time", sk)[0] is True and _tags.intent_step(c, "when is frost expected?", sk)[0] is False
+            hits = [{"page": n, "why": "mentions the frost", "quotes": ["Mrs. Allbright says frost is likely"]} for n in range(1, 13)]
+            got, _info = _tags.summary_step(c, "find all instances of frost and organise them by time", hits, 8192, sk, full=True)
+            assert got["full"] and len(got["points"]) == 12 and [p["group"] for p in got["points"]] == ["Early in the notebook"] * 6 + ["Later"] * 6, got
+        # more pages than one answer holds: the reply is written in parts, each told the groups so far; every page is
+        # in it, filed under the same titles, and a last call writes the sentences that open it
+        c = llm.Client(url)
+        many = [{"page": n, "why": "mentions the frost", "quotes": ["Mrs. Allbright says frost is likely"] * 4} for n in range(1, 93)]
+        parts, room = _tags.full_plan(many, 8192)
+        assert len(parts) > 3 and sum(len(p) for p in parts) == 92 and room <= 8192 * 0.35 + 1, (len(parts), room)
+        st.full_calls, st.lead_calls, seen = [], [], []
+        got, _info = _tags.summary_step(c, "find all instances of frost and organise them by time", many, 8192, full=True, progress=lambda k, n: seen.append((k, n)))
+        assert sorted({r["page"] for p in got["points"] for r in p["refs"]}) == list(range(1, 93)) and {p["group"] for p in got["points"]} == {"Early in the notebook", "Later"}, got["parts"]
+        assert got["parts"] == len(parts) == len(st.full_calls) and len(st.lead_calls) == 1 and got["answer"] == "Frost is spoken of throughout the notebook.", (got["parts"], got["answer"])
+        assert "THE GROUPS MADE SO FAR" not in st.full_calls[0] and "“Early in the notebook”; “Later”" in st.full_calls[1] and seen[0][0] == 1 and seen[-1] == (len(parts), len(parts))
+        # a part whose answer still runs past its tokens is written in two halves, not given up
+        st.full_cap, st.full_calls = 3, []
+        got, _info = _tags.summary_step(c, "find all instances of frost and organise them by time", many[:10], 8192, full=True)
+        assert sorted({r["page"] for p in got["points"] for r in p["refs"]}) == list(range(1, 11)) and got["parts"] >= 4, got["parts"]
+        st.full_cap = 0
+        # everything asked for: a page may give many passages, and long ones
+        assert _tags.SEARCH_FULL_SCHEMA["properties"]["hits"]["items"]["properties"]["quotes"]["maxItems"] == _tags.FULL_QUOTES == 24
+        long_page = "Item one. " + "word " * 120 + "the end of it."
+        assert _tags.check_quotes(long_page, [{"start": "Item one", "end": "the end of it"}], 24, _tags.FULL_QUOTE_LEN)[0] and not _tags.check_quotes(long_page, [{"start": "Item one", "end": "the end of it"}])[0]
+    finally:
+        srv.shutdown()
+    # the editor's notes for a whole document go into the part of the prompt every page shares
+    assert "Notes from the editor about this document (follow them where they apply): long s throughout" in schemas.doc_context({"notes": " long  s throughout "}) and "Notes from the editor" not in schemas.doc_context({})
+    # abbreviations have a switch of their own; prompts from the library travel with the notes; old documents read as before
+    assert schemas.abbr_on({"period": True, "abbrev": "expand"}) and not schemas.abbr_on({"period": True, "abbrev": "keep"}) and not schemas.abbr_on({"period": False}) and schemas.abbr_on({"period": False, "abbr": True})
+    ctx = schemas.doc_context({"period": False, "abbr": True, "notes": "x", "parts": [{"name": "LS", "text": "long s is s"}, {"name": "LS", "text": "long s is s"}]})
+    assert "Abbreviations: expand them" in ctx and ctx.endswith("(follow them where they apply): x long s is s") and "early modern Spanish" not in ctx
+    assert "leave them exactly as written" in schemas.doc_context({"period": True, "abbr": False}) and schemas.page_note("", [{"name": "a", "text": "t"}]).endswith(": t")
+    # a note keeps its lines: in what is stored, and in what the model is given
+    assert schemas.note_text("  one  two \r\n\n\n three\n ") == "one two\n\nthree"
+    ctx = schemas.doc_context({"notes": "First rule.\n- second  rule", "parts": [{"name": "A", "text": "x\ny"}]})
+    assert ctx.endswith("(follow them where they apply):\nFirst rule.\n- second rule\nx\ny") and schemas.clean_parts([{"name": "A", "text": "x \n y"}]) == [{"name": "A", "text": "x\ny"}]
+    assert schemas.page_note("a\nb") == "\n\nNote from the editor about this page (follow it where it applies):\na\nb"
+    # nothing in the interface is lettered smaller than the least size (the one fitted to a line of handwriting apart)
+    import re as _re
+    web = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app", "web")
+    css, js = open(os.path.join(web, "app.css"), encoding="utf-8").read(), open(os.path.join(web, "app.js"), encoding="utf-8").read()
+    small = [m for m in _re.findall(r"font-size:\s*([\d.]+)px", css + js) + _re.findall(r"font:\s*[^;{}]*?\s([\d.]+)px", css) if float(m) < 13]
+    assert not small and "--min-font: 13px" in css, small
+    # the table of contents of an export: the levels asked for, set in by their place among them
+    toc_doc = {"name": "N", "pages": [{"n": 1, "lines": [{"id": 1, "text": "hello", "status": "ok"}]}], "outline": {"sections": [
+        {"id": "a", "title": "Novel", "level": 1, "page": 1, "line": 1}, {"id": "b", "title": "Chapter One", "level": 2, "page": 1, "line": 1}, {"id": "c", "title": "A summary", "level": 3, "page": 1, "line": 1}]}}
+    assert [(r["depth"], r["title"]) for r in exporter.contents(toc_doc, [1, 3])] == [(0, "Novel"), (1, "A summary")]
+    assert "CONTENTS" in exporter.to_text(toc_doc, toc=[1, 2, 3]) and "    Chapter One" in exporter.to_text(toc_doc, toc=[1, 2, 3]) and "CONTENTS" not in exporter.to_text(toc_doc)
+    assert "## Contents\n\n- Chapter One, 1\n" in exporter.to_markdown(toc_doc, toc=[2]) and "## Contents" not in exporter.to_markdown(toc_doc, toc=[])
 
 
 def test_temperature_limit():
@@ -1419,7 +1649,8 @@ def test_embedding_search():
     try:
         find = lambda q: cl.post(f"/api/docs/{doc['id']}/find", headers=H, json={"q": q}).get_json()
         assert cl.post(f"/api/docs/{doc['id']}/find", headers=H, json={"q": " "}).status_code == 400
-        assert find("tempestad en la mar")["state"] == "indexing"
+        first = find("tempestad en la mar")
+        assert first["state"] == "indexing", first
         wait_for(lambda: find("tempestad en la mar")["state"] == "ready", "the document to be prepared for searching", 30)
         r = find("tempestad en la mar")
         assert r["hits"] and r["hits"][0]["page"] == 2 and r["hits"][0]["line"] == 1 and "tempestad" in r["hits"][0]["why"], r
@@ -1428,7 +1659,8 @@ def test_embedding_search():
         find("Lima madre")
         assert st.embed_calls == calls + 1, "a prepared document costs one call a question"
         store.mutate(doc["id"], lambda d: d["pages"][0]["lines"][0].update(text="Sali de la villa de Potosi con mi madre"))
-        assert find("Potosi")["state"] == "indexing"
+        again = find("Potosi")
+        assert again["state"] == "indexing", again
         wait_for(lambda: find("Potosi")["state"] == "ready", "the changed page to be done again", 30)
         assert find("villa de Potosi")["hits"][0]["page"] == 1 and st.embed_calls <= calls + 6, "only the changed page is embedded again"
         st.embeddings = False                              # a server with no embedding model, and no engine of the app's own
@@ -1556,13 +1788,15 @@ def test_context_fit():
         def __init__(self, ctx):
             self.ctx, self.sent, self.refused = ctx, [], 0
 
-        def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop):
+        def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop, **more):
             asked = int((len(instruction) + len(tail) + len(system)) / 1.5)
             if asked > self.ctx:
                 self.refused += 1
                 raise LLMError(f"The server returned an error: HTTP 400: request ({asked} tokens) exceeds the available context size ({self.ctx} tokens), try increasing it")
             if name == "opening":
                 return {"title": "Principio"}, {"out_tokens": 5, "total_s": 0.1}
+            if name == "group":
+                return {"parts": [], "fold": [], "drop": []}, {"out_tokens": 5, "total_s": 0.1}
             self.sent.append(tail)
             pages = sorted({int(x) for x in _re.findall(r"^(\d+)\.1: ", tail.split("THE TEXT", 1)[1], _re.M)})
             return {"sections": [{"page": p, "line": 1, "level": 1, "title": f"Carta {p}"} for p in pages]}, {"out_tokens": 50, "total_s": 1.0}
@@ -1573,7 +1807,7 @@ def test_context_fit():
     secs, info = outline.build(tight, doc, n_ctx=16384)
     seen = [int(x) for t in tight.sent for x in _re.findall(r"^(\d+)\.1: ", t.split("THE TEXT", 1)[1], _re.M)]
     assert tight.refused >= 1 and seen == list(range(1, 61)), (tight.refused, seen[:5])
-    assert [s["page"] for s in secs] == list(range(1, 61)) and info["calls"] == len(tight.sent) and llm.cpt() < 3.0, (info, len(tight.sent), llm.cpt(), len(secs))
+    assert [s["page"] for s in secs] == list(range(1, 61)) and info["calls"] == len(tight.sent) + 1 and llm.cpt() < 3.0, (info, len(tight.sent), llm.cpt(), len(secs))
     # one page that is longer than the context by itself: shown with shorter lines; never an endless loop
     llm.FIT["cpt"] = 3.0
     big = {"pages": [{"n": 1, "lines": [{"id": i, "text": "palabra " * 14} for i in range(1, 400)]}], "outline": {"sections": []}}
@@ -1838,6 +2072,12 @@ def test_manual_start_and_queue():
         assert cl.post(f"/api/docs/{b}/reread", headers=H, json={"pages": [1, 2]}).status_code == 200
         q = cl.get("/api/queue", headers=H).get_json()["items"]
         assert [(i["name"], i["kind"], i["left"]) for i in q] == [("B", "transcribe", 2), ("A", "transcribe", 6)], q
+        # each request says how far it has come and, once a page's time is known, what it needs and when it is done:
+        # a later request ends after the ones before it
+        assert all(0.0 <= i["frac"] <= 1.0 and i["total"] >= i["left"] for i in q) and "work" not in q[0] and "started" not in q[0], q
+        app.engine._measure(10.0)
+        q2 = cl.get("/api/queue", headers=H).get_json()["items"]
+        assert all(i["left_s"] is not None and i["eta_s"] is not None for i in q2) and q2[1]["eta_s"] >= q2[0]["eta_s"] + q2[1]["left_s"] - 0.2 and q2[0]["eta_s"] == q2[0]["left_s"], q2
         assert get(b)["doc"]["pages"][2]["state"] == "new", "the page of B that was not asked for stays as it was"
         wait_for(lambda: get(b)["doc"]["pages"][0]["state"] in ("reading", "checking", "ready"), "the newest request to be started", 30)
         assert get(a)["summary"]["ready"] <= 1, "A, asked for first, waits behind the request made after it"
@@ -2372,6 +2612,23 @@ def test_figures_and_notes():
         srv.shutdown()
 
 
+def test_anim_setting():
+    """The marking of work in progress: only known styles and weights, a #rrggbb colour and a speed in range are kept."""
+    from app import settings as sm
+    assert sm.clean_anim(None) == sm.DEFAULTS["anim"]
+    got = sm.clean_anim({"style": "comet", "color": "#0f766e", "speed": "2", "weight": "bold"})
+    assert got == {"style": "comet", "color": "#0F766E", "speed": 2.0, "weight": "bold"}, got
+    kept = sm.clean_anim({"style": "nope", "color": "red;x", "speed": 99, "weight": 3}, got)
+    assert kept == {"style": "comet", "color": "#0F766E", "speed": 4.0, "weight": "bold"}, kept
+    with open(os.path.join(ROOT, "app", "web", "app.css"), encoding="utf-8") as f:
+        css = f.read()
+    for k in sm.ANIM_STYLES:
+        assert f'.orbit.orbit[data-anim="{k}"]::after' in css, k      # (each style has its sample, and so its picture)
+    with open(os.path.join(ROOT, "app", "web", "app.js"), encoding="utf-8") as f:
+        js = f.read()
+    assert all(f"{k}:" in js.split("const ANIM_BASE = {")[1].split("}")[0] for k in sm.ANIM_STYLES)
+
+
 def test_no_console_windows():
     """On Windows a console program started without CREATE_NO_WINDOW flashes a black window. Every program the app
     starts must carry the flag (or be one that only exists on a Mac or Linux, or a window program)."""
@@ -2406,7 +2663,7 @@ if __name__ == "__main__":
     skipped = []
     for fn in (test_squeezer, test_client_modes, test_free_mode_parse, test_line_logic, test_line_boxes, test_reflow_rules,
                test_structure_in_parts, test_temperature_limit, test_no_model_yet, test_runaway_recovery, test_app_flow,
-               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all, test_delete_models_and_uninstall, test_regularise, test_model_tasks, test_figures_and_notes, test_no_console_windows):
+               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all, test_delete_models_and_uninstall, test_regularise, test_model_tasks, test_figures_and_notes, test_anim_setting, test_no_console_windows):
         if os.name == "nt" and fn in POSIX_ONLY:
             # said out loud, never silently: this check is not run on Windows, and the reason
             skipped.append(fn.__name__)

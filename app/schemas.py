@@ -83,7 +83,7 @@ READ_INSTRUCTION = """Transcribe this page exactly as it is written.
 
 Go from the top of the page to the bottom and give every line of text as one entry, in reading order. Transcribe ALL the text on the page, handwritten or printed: title pages, headings, printed text, indexes and tables of contents, page numbers and running heads, captions, stamps and notes. A printed page is transcribed just like a handwritten one.
 - top, bottom: where the line sits on the page, on a scale from 0 (top edge) to 1000 (bottom edge)
-- role: "heading" for a title or a date standing on its own, "para" for the first line of a new paragraph, "item" for an entry in a list, "margin" for a note written in the margin beside the text (give it where it stands, as its own entry, not inside the line it is next to), "text" for a line that continues the paragraph above it
+- role: "heading" for a title or a date standing on its own, "para" for the first line of a new paragraph, "item" for an entry in a list, "margin" for a note written in the margin beside the text (give it where it stands, as its own entry, not inside the line it is next to; a note is outside the column of the text: a short line inside the column, even one word that ends a paragraph, is "text"), "text" for a line that continues the paragraph above it
 - text: the words of that one line, exactly as written
 
 In a table of contents, an index or any list with numbers at the end of its rows, give each entry and its page number together as ONE line (role "item"), the number last: the numbers are part of their entries, never lines of their own and never "margin".
@@ -127,13 +127,69 @@ ABBREV_KEEP = ("- Abbreviations: leave them exactly as written and do not expand
                "dropped and a superscript letter is written on the line: q with a mark above -> q, dho -> dho.")
 
 
+def abbr_on(options):
+    """Are abbreviations expanded for this document? Its own switch ("abbr") since 0.48; a document from before has
+    none, and then it is as it was: expanded when the early modern hand is on and they were not set to be kept."""
+    options = options or {}
+    if isinstance(options.get("abbr"), bool):
+        return options["abbr"]
+    return bool(options.get("period")) and options.get("abbrev") != "keep"
+
+
 def period_rules(options):
     """The extra instructions for early modern Spanish hands, or '' when the document's switch is off."""
     options = options or {}
     if not options.get("period"):
         return ""
-    return PERIOD_RULES.format(abbrev=ABBREV_KEEP if options.get("abbrev") == "keep" else ABBREV_EXPAND)
+    return PERIOD_RULES.format(abbrev=ABBREV_EXPAND if abbr_on(options) else ABBREV_KEEP)
 
+
+def note_text(text, limit=800):
+    """A note as it is kept: its lines stay lines (a note is often a list of instructions), spaces inside a line are
+    made single, more than one empty line becomes one, and the ends are trimmed."""
+    rows = [" ".join(r.split()) for r in str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    out = []
+    for r in rows:
+        if r or (out and out[-1]):
+            out.append(r)
+    return "\n".join(out).strip()[:limit].rstrip()
+
+
+DOC_LEAD = "Notes from the editor about this document (follow them where they apply):"
+PAGE_LEAD = "Note from the editor about this page (follow it where it applies):"
+
+
+def _said(pieces, lead):
+    """The notes given to the model: on the line of their lead-in when all are single lines, else under it."""
+    pieces = [x for x in pieces if x]
+    if not pieces:
+        return ""
+    return lead + ((" " + " ".join(pieces)) if not any("\n" in x for x in pieces) else ("\n" + "\n".join(pieces)))
+
+
+def clean_parts(parts):
+    """Prompts added to a notes box from the library -> [{name, text}], each once, at most 8."""
+    out = []
+    for x in parts if isinstance(parts, list) else []:
+        if not isinstance(x, dict):
+            continue
+        name, text = " ".join(str(x.get("name") or "").split())[:24], note_text(x.get("text"), 1200)
+        title = " ".join(str(x.get("title") or "").split())[:60]
+        if text and not any(y["text"] == text for y in out):
+            out.append(dict({"name": name, "text": text}, **({"title": title} if title else {})))
+    return out[:8]
+
+
+def preset_texts():
+    """The two prompts Traslado comes with, as they are given to the model (shown in the notes box when switched on)."""
+    return {"esp": PERIOD_RULES.format(abbrev="").replace("\n\n", "\n").strip(), "abbr": ABBREV_EXPAND.lstrip("- ")}
+
+
+NOTE_NAME_SCHEMA = {"type": "object", "properties": {"abbr": {"type": "string", "minLength": 1, "maxLength": 4}, "name": {"type": "string", "minLength": 2, "maxLength": 40}},
+                    "required": ["abbr", "name"]}
+NOTE_NAME_INSTRUCTION = """An editor keeps a note of instructions for transcribing documents, to use again. Give it two things to find it by:
+- "abbr": ONE to FOUR capital letters, an abbreviation of what the note is about (for example LS for a note about the long s, MARG for one about marginal notes). Letters only.
+- "name": a short name in plain words, two to five words, saying what the note is about (for example "Long s as s", "Marginal notes by another hand"). No full stop."""
 
 CONFIRM_SCHEMA = {
     "type": "object",
@@ -171,26 +227,34 @@ def lines_so_far(partial):
     return out[:200]
 
 
-def page_note(note):
-    """The editor's own note for one page, as a paragraph added to the prompt ('' when there is none)."""
-    note = " ".join(str(note or "").split())
-    return ("\n\nNote from the editor about this page (follow it where it applies): " + note[:800]) if note else ""
+def page_note(note, parts=None):
+    """The editor's own notes for one page, as a paragraph added to the prompt ('' when there are none): what was
+    typed, then the prompts added from the library."""
+    said = _said([note_text(note)] + [x["text"] for x in clean_parts(parts)], PAGE_LEAD)
+    return ("\n\n" + said) if said else ""
 
 
 def doc_context(options):
     """The lines of the prompt that depend on the document's settings (the same for every page of a document, so
-    they sit before the image and stay in the server's prompt cache)."""
+    they sit before the image and stay in the server's prompt cache): the early modern hand's rules and the rule
+    for abbreviations when those two are switched on, then the editor's notes and the prompts added to them."""
     options = options or {}
-    out = ["The page is " + DOC_KINDS.get(options.get("kind") or "other", DOC_KINDS["other"]) + "."]
+    out = ["The page is " + DOC_KINDS["other"] + "."]
     period = period_rules(options)
     if period:
         out.append(period)
+    elif abbr_on(options):
+        out.append(ABBREV_EXPAND.lstrip("- "))
+    # (documents made before 0.48 could name a language and words to expect: they are still given, until the notes are next saved)
     lang = (options.get("language") or "").strip()
     if lang and not (period and lang.lower() in ("spanish", "espa\u00f1ol", "castellano")):
         out.append(f"It is written in {lang[:60]}.")
     hints = " ".join((options.get("hints") or "").split())
     if hints:
         out.append("Names and words that may appear (use them only where the writing matches): " + hints[:600])
+    said = _said([note_text(options.get("notes"), 1400)] + [x["text"] for x in clean_parts(options.get("parts"))], DOC_LEAD)
+    if said:
+        out.append(said)
     return "\n".join(out)
 
 

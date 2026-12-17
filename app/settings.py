@@ -39,8 +39,32 @@ DEFAULTS = {
     "text_speed": {},          # {"model": label, "sec_per_kchar": seconds to read 1000 characters of text, "n": steps measured}
     "check_updates": True,     # look on GitHub for a newer version when the app starts (only if app/repo.py names one)
     "update_skip": "",         # a version the user chose not to be told about again
+    "anim": {"style": "beads", "color": "#7C3AED", "speed": 1.0, "weight": "medium"},      # how work in progress is marked on pages and sections
     "doc_defaults": {},        # the reading settings last chosen for a document: new documents start with them
 }
+
+
+ANIM_STYLES = ("beads", "dashes", "comet", "glow", "still")
+ANIM_WEIGHTS = ("thin", "medium", "bold")
+
+
+def clean_anim(x, base=None):
+    """The marking of work in progress as it is kept: a known style and weight, a #rrggbb colour, a speed from 0.25 to 4."""
+    out = dict(DEFAULTS["anim"], **(base or {}))
+    x = x if isinstance(x, dict) else {}
+    if x.get("style") in ANIM_STYLES:
+        out["style"] = x["style"]
+    if x.get("weight") in ANIM_WEIGHTS:
+        out["weight"] = x["weight"]
+    c = str(x.get("color") or "")
+    if len(c) == 7 and c[0] == "#" and all(ch in "0123456789abcdefABCDEF" for ch in c[1:]):
+        out["color"] = c.upper()
+    try:
+        if "speed" in x:
+            out["speed"] = round(max(0.25, min(4.0, float(x["speed"]))), 2)
+    except (TypeError, ValueError):
+        pass
+    return out
 
 
 class Settings:

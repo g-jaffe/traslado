@@ -16,6 +16,7 @@ from flask import Flask, Response, abort, jsonify, request, send_file, g
 
 from . import APP_NAME, __version__, detect, tags, export as exporter, ingest, keychain, models, outline, package, thermal
 from . import download
+from . import schemas
 from . import embed
 from . import hardware
 from . import layout
@@ -30,6 +31,7 @@ from .paths import IS_MAC, machine_arch, web_dir
 from .pipeline import Engine, NoModel, engine_info, replace_region
 from .schemas import DOC_KINDS, FIX_REASONS, ROLES
 from .settings import Settings
+from . import settings as settings_mod
 from .store import DEFAULT_OPTIONS, Store, new_event
 
 log = logging.getLogger("traslado.server")
@@ -126,6 +128,22 @@ def create_app(settings=None, store=None, engine=None):
         if out.get("state") == "unavailable" and out.get("error") == "download":
             out["download"] = embedder.downloader.state()
         return jsonify(out)
+
+    @app.patch("/api/docs/<doc_id>/searches/<sid>")
+    def name_search(doc_id, sid):
+        """A conversation's name (kept on its first question). An empty one puts the question back as the name."""
+        title = " ".join(str((request.get_json(force=True) or {}).get("title") or "").split())[:80]
+
+        def change(d):
+            for x in d.get("searches") or []:
+                if x.get("id") == sid:
+                    x["title"] = title
+                    return None
+            return "That conversation is no longer there."
+        problem = store.mutate(doc_id, change)
+        if problem:
+            return jsonify(error=problem), 404
+        return send_doc(doc_id)
 
     @app.delete("/api/docs/<doc_id>/searches/<sid>")
     def forget_search(doc_id, sid):
@@ -366,7 +384,8 @@ def create_app(settings=None, store=None, engine=None):
                 "engine": engine.snapshot(), "bundled": engine_info(), "arch": machine_arch(),
                 "native": app.native["window"] is not None, "kinds": list(DOC_KINDS), "reasons": FIX_REASONS,
                 "formats": exporter.NAMES, "user_name": settings.who, "user_name_set": bool(s.get("user_name")),
-                "posix": os.name == "posix", "saved_notes": s.get("saved_notes") or [], "detector": detect.available(), "download": dl_state(), "update": updates.state(), "windows": os.name == "nt", "mac": IS_MAC}
+                "posix": os.name == "posix", "saved_notes": [x if isinstance(x, dict) else {"name": "".join(w[0] for w in str(x).split()[:4]).upper(), "text": str(x)} for x in s.get("saved_notes") or []],
+                "anim": settings_mod.clean_anim(s.get("anim")), "anim_styles": list(settings_mod.ANIM_STYLES), "presets": schemas.preset_texts(), "leads": {"doc": schemas.DOC_LEAD, "page": schemas.PAGE_LEAD}, "detector": detect.available(), "download": dl_state(), "update": updates.state(), "windows": os.name == "nt", "mac": IS_MAC}
 
     def spp():
         sp = engine.speed()
@@ -409,12 +428,16 @@ def create_app(settings=None, store=None, engine=None):
         if isinstance(body.get("user_name"), str):
             patch["user_name"] = " ".join(body["user_name"].split())[:60]
         if isinstance(body.get("saved_notes"), list):
-            notes = []
-            for x in body["saved_notes"][:40]:
-                x = " ".join(str(x or "").split())[:800]
-                if x and x not in notes:
-                    notes.append(x)
+            notes = []                                 # the library of prompts: [{name, text}] (a bare text from before 0.48 gets a name from its first letters)
+            for x in body["saved_notes"][:60]:
+                text = schemas.note_text((x.get("text") if isinstance(x, dict) else x), 1200)
+                name = " ".join(str((x.get("name") if isinstance(x, dict) else "") or "").split())[:24] or "".join(w[0] for w in text.split()[:4]).upper()
+                title = " ".join(str((x.get("title") if isinstance(x, dict) else "") or "").split())[:60]
+                if text and not any(y["name"].lower() == name.lower() for y in notes):
+                    notes.append(dict({"name": name, "text": text}, **({"title": title} if title else {})))
             patch["saved_notes"] = notes
+        if isinstance(body.get("anim"), dict):
+            patch["anim"] = settings_mod.clean_anim(body["anim"], settings.get().get("anim"))
         if "check_updates" in body:
             patch["check_updates"] = bool(body["check_updates"])
             embedder.works.clear()
@@ -527,9 +550,28 @@ def create_app(settings=None, store=None, engine=None):
         rate = engine.text_speed()
         summary["ask"] = {"chars": chars, "calls": len(tags.parts(text, ctx, len(tags.SEARCH_INSTRUCTION) + 500, 900)) if ctx and text else None,
                           "seconds": round(rate * chars / 1000.0, 1) if rate and chars else None}
-        for j in doc["jobs"].values():                 # the working lists stay on the server
-            j.pop("todo", None)
-            j.pop("acc", None)
+        for kind, j in doc["jobs"].items():            # the working lists stay on the server
+            todo = j.pop("todo", None)
+            # (but for the pages the step in hand reads, which the page list marks)
+            if kind in ("vocab", "types", "tag", "search") and j.get("state") == "working" and todo and isinstance(todo[0], list) and all(isinstance(n, int) for n in todo[0]):
+                j["reading"] = todo[0]
+            # (while an answer is written, every page it is written from, not the pages of the step last read)
+            src = j.pop("src", None)
+            if kind == "search" and j.get("state") == "working" and j.get("writing") and src:
+                j["reading"] = src
+            acc = j.pop("acc", None)
+            stream = j.pop("stream", None) or []
+            if kind == "search" and j.get("state") == "working" and isinstance(acc, list):
+                # a question being answered: the pages found so far, with their notes and quotes, as each step ends
+                j["live"] = [{"page": x.get("page"), "why": x.get("why") or "", "quotes": x.get("quotes") or []}
+                             for x in acc + [y for y in stream if y not in acc] if isinstance(x, dict) and x.get("page")]
+            if kind in ("vocab", "types") and j.get("state") in ("queued", "working"):
+                # ... but what has been found so far is shown as it grows, with what the call in hand has written
+                j["live"] = (acc or []) + [x for x in stream if x not in (acc or [])]
+        if isinstance(doc.get("outline"), dict):
+            doc["outline"].pop("resume", None)
+            if doc["outline"].get("state") != "working":
+                doc["outline"].pop("reading", None)
         return jsonify(doc=doc, history_total=total, summary=summary, engine=engine.snapshot(), **extra)
 
     @app.get("/api/docs")
@@ -652,6 +694,11 @@ def create_app(settings=None, store=None, engine=None):
                             p.pop("urgent", None)
                             unchecked.append(p["n"])
                 o["language"], o["hints"] = str(o.get("language") or "")[:60], str(o.get("hints") or "")[:600]
+                o["notes"] = schemas.note_text(o.get("notes"), 1400)
+                o["parts"] = schemas.clean_parts(o.get("parts"))
+                o["abbr"] = o["abbr"] if isinstance(o.get("abbr"), bool) else None
+                if o["abbr"] is not None:
+                    o["abbrev"] = "expand" if o["abbr"] else "keep"
                 changed = {k: o[k] for k in DEFAULT_OPTIONS if o[k] != before.get(k)}
                 if changed:
                     d["history"].append(new_event(who, "options", data={"options": changed}))
@@ -661,7 +708,7 @@ def create_app(settings=None, store=None, engine=None):
                         if p.get("state") in ("reading", "checking"):
                             requeue(p)
                             redo.append(p["n"])
-                remember = {k: o[k] for k in DEFAULT_OPTIONS if k != "hints"}       # hints belong to one document
+                remember = {k: o[k] for k in DEFAULT_OPTIONS if k not in ("hints", "notes", "parts", "language")}       # notes belong to one document
             return remember
         remember = store.mutate(doc_id, change)
         if remember:
@@ -1135,10 +1182,64 @@ def create_app(settings=None, store=None, engine=None):
             it["now"] = (st.get("state") in ("working", "cooling") and st.get("doc") == it["doc"]
                          and ((st.get("page") in it.get("pages", [])) if it["kind"] in ("transcribe", "check") else st.get("step") == ("outline" if it["kind"] == "outline" else "job")))
             it.pop("made", None)
-        return {"items": items, "engine": engine.snapshot()}
+        # how far each request has come (0 to 1), how long it still needs, and when it will be done: the requests
+        # are worked on in this order, so each one's end is the sum of what stands before it and itself
+        sp, now, ahead = engine.speed(), time.time(), 0.0
+        rate = engine.text_speed()                         # seconds for a thousand characters of transcription, as measured
+        per = sp["sec_per_page"] if sp else None
+        for it in items:
+            frac, left = 0.0, None
+            if it["kind"] in ("transcribe", "check"):
+                share = 1.0 if it["kind"] == "transcribe" else 0.3          # a check alone is the smaller part of a page's work
+                total = max(1, it.get("total") or it["left"])
+                frac = max(0.0, 1.0 - (it.get("work") or 0.0) / total)
+                left = (it.get("work") or 0.0) * per * (share if it["kind"] == "check" else 1.0) if per else None
+            elif it["kind"] == "outline":
+                done, parts = max(0, it.get("part", 0) - 1) + (max(0, it.get("sub", 0) - 1) / it["subs"] if it.get("subs") else 0), it.get("parts") or 0
+                frac = done / parts if parts else 0.0
+                left = (now - it["started"]) / done * (parts - done) if it.get("started") and done and parts else None
+            else:
+                done, total = it.get("done") or 0, it.get("of") or 0
+                steps = total + (1 if it["kind"] == "search" else 0)        # an answer is written after the reading
+                frac = (done + (0.5 if it.get("writing") else 0)) / steps if steps else 0.0
+                left = (now - it["started"]) / done * (steps - done) if it.get("started") and done and steps else None
+            if left is None and it["kind"] not in ("transcribe", "check") and rate:
+                # before its first step is done: from how fast this model reads transcribed text, and how much there is
+                # (the index reads it once and groups it; summaries read it once more; a search reads it and writes)
+                left = rate * store.text_chars(it["doc"]) / 1000.0 * (1.0 - frac) * {"outline": 1.2, "types": 0.4}.get(it["kind"], 1.0)
+            it["frac"] = round(min(1.0, frac), 3)
+            it["left_s"] = None if left is None else round(max(0.0, left), 1)
+            if it["paused"]:
+                it["eta_s"] = None
+                continue
+            ahead = None if (ahead is None or left is None) else ahead + left
+            it["eta_s"] = None if ahead is None else round(ahead, 1)
+            for k in ("started", "work"):
+                it.pop(k, None)
+        return {"items": items, "engine": engine.snapshot(), "now": now}
 
     @app.get("/api/queue")
     def queue_get():
+        return jsonify(queue_state())
+
+    @app.post("/api/notes/name")
+    def note_name():
+        """A short name for a prompt kept in the library: the model suggests one to four capital letters. {text}"""
+        text = schemas.note_text((request.get_json(force=True) or {}).get("text"), 1200)
+        if not text:
+            return jsonify(error="There is nothing to name yet."), 400
+        try:
+            return jsonify(**engine.name_note(text))
+        except Exception as e:
+            return jsonify(error=str(e) or "The model could not be asked. Type a name."), 400
+
+    @app.post("/api/queue/hold")
+    def queue_hold():
+        """Pause the whole queue, or let it go on. {on}. Paused, nothing new is started: the call in hand is
+        finished (a page, one part of an index, one step of other work) and what is left waits as it stands."""
+        body = request.get_json(force=True) or {}
+        engine.held = bool(body.get("on"))
+        engine.wake.set()
         return jsonify(queue_state())
 
     @app.post("/api/queue")
@@ -1249,8 +1350,12 @@ def create_app(settings=None, store=None, engine=None):
                 p["checked"] = bool(body.get("checked"))
                 d["history"].append(new_event(who, "checked", page=n, rev=p.get("rev"),
                                               data={"checked": p["checked"], "rid": p.get("rid") or ""}))
+            if "parts" in body:                        # prompts added to this page's notes from the library
+                parts = schemas.clean_parts(body.get("parts"))
+                if parts != (p.get("parts") or []):
+                    p["parts"] = parts
             if "note" in body:
-                note = " ".join(str(body.get("note") or "").split())[:800]
+                note = schemas.note_text(body.get("note"))
                 if note != (p.get("note") or ""):
                     p["note"] = note
                     d["history"].append(new_event(who, "note", page=n, rev=p.get("rev"), data={"note": note}))
@@ -1639,7 +1744,10 @@ def create_app(settings=None, store=None, engine=None):
                 return "No page has been transcribed yet, so there is nothing to work a structure out from."
             if d["outline"].get("state") != "working":
                 # keep: every section there is stays as it is, and the model only adds what is missing
-                d["outline"].update(state="queued", error="", qat=time.time(), keep=bool(body.get("keep")))
+                d["outline"].update(state="queued", error="", qat=time.time(), keep=bool(body.get("keep")), scenes=bool(body.get("scenes")), part=0, parts=0, sub=0, subs=0, started=0, resume=None, paused=False,
+                                    # written anew: the list is emptied (but for what is locked) and fills as the model answers
+                                    live=None if body.get("keep") or body.get("scenes") else [dict(x) for x in d["outline"].get("sections") or [] if x.get("locked")],
+                                    cleared=not (body.get("keep") or body.get("scenes")))
         problem = store.mutate(doc_id, change)
         if problem:
             return jsonify(error=problem), 400
@@ -1665,7 +1773,8 @@ def create_app(settings=None, store=None, engine=None):
                       zip(exporter.document_blocks(doc, request.args.get("layout") or "reflow", plain, "[{}]", figs), doc["pages"])]
         return jsonify(blocks=exporter.page_blocks(page, request.args.get("layout") or "reflow", plain, secs, earlier), page=n, sheets=sheets,
                        pages=len(doc["pages"]), unreviewed=exporter.unreviewed_count(doc), name=doc["name"],
-                       period=bool((doc.get("options") or {}).get("period")),
+                       contents=exporter.contents(doc), 
+                       period=bool((doc.get("options") or {}).get("period")) or schemas.abbr_on(doc.get("options")),
                        ready=sum(1 for p in doc["pages"] if p.get("state") == "ready"),
                        changes=sum(1 for e in doc["history"] if e.get("kind") in ("line", "checked", "outline", "rename")),
                        people=people, index=[{"type": exporter.type_title(t), "rows": rows} for t, rows in exporter.index_entries(doc)], figures=[{"num": it["num"], "page": it["page"], "id": it["fig"]["id"], "caption": it["fig"].get("caption") or "",
@@ -1686,7 +1795,8 @@ def create_app(settings=None, store=None, engine=None):
                 doc = store.get(doc_id)
             data, name, mime = exporter.export(doc, store, fmt, body.get("layout") or "reflow",
                                                bool(body.get("mark", True)), bool(body.get("images")),
-                                               bool(body.get("plain")), settings.who, source=source, figs=body.get("figs") or "inline", index=body.get("index", True) is not False)
+                                               bool(body.get("plain")), settings.who, source=source, figs=body.get("figs") or "inline", index=body.get("index", True) is not False,
+                                               toc=[x for x in (body.get("toc") or []) if x in (1, 2, 3)] if isinstance(body.get("toc"), list) else ())
         except Exception:
             log.exception("export failed")
             return jsonify(error="The export could not be written."), 500

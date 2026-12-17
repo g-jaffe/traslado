@@ -15,6 +15,7 @@ Three passes, all over the transcription (no images), all with structured answer
 The work is cut into steps (one part, one group of pages) so the engine can do other things between them, stop
 at once, and wait for the machine to cool.
 """
+import json
 import re
 import unicodedata
 import uuid
@@ -61,6 +62,12 @@ SEARCH_SCHEMA = {
         "required": ["page", "why", "quotes"]}}},
     "required": ["hits"],
 }
+SEARCH_FULL_SCHEMA = json.loads(json.dumps(SEARCH_SCHEMA))
+FULL_QUOTES = 24                  # passages a page may give when everything of a kind is asked for (3 otherwise)
+FULL_QUOTE_LEN = 900              # ... and how long one may be, in characters (420 otherwise): a whole entry of a list, not a few words of it
+FULL_WHY_LEN = 360                # ... and the note on the page
+SEARCH_FULL_SCHEMA["properties"]["hits"]["items"]["properties"]["quotes"]["maxItems"] = FULL_QUOTES
+SEARCH_FULL_SCHEMA["properties"]["hits"]["items"]["properties"]["why"]["maxLength"] = FULL_WHY_LEN
 REQUOTE_SCHEMA = {
     "type": "object",
     "properties": {"quotes": {"type": "array", "minItems": 1, "maxItems": 3, "items": QUOTE}},
@@ -296,8 +303,9 @@ def plan(doc, items, n_ctx, batch=True, only=None):
 
 
 # ----------------------------------------------------------------------------------------------------- steps
-def vocab_step(client, part, prompt, types, so_far, total_pages, short_keys=False, stop=None):
-    """One part of the transcription -> (new entries [{term, type}], call info)."""
+def vocab_step(client, part, prompt, types, so_far, total_pages, short_keys=False, stop=None, on_part=None):
+    """One part of the transcription -> (new entries [{term, type}], call info). `on_part(entries)` is given the
+    entries so far while the model is still writing."""
     instruction = VOCAB_INSTRUCTION.format(prompt=(prompt or "Names of people, places and institutions, and the main subjects of the text.")[:1200],
                                            types=", ".join(types))
     tail = []
@@ -308,16 +316,22 @@ def vocab_step(client, part, prompt, types, so_far, total_pages, short_keys=Fals
     if (prompt or "").strip():
         # said again after the text: by the end of several pages a model has let go of what stood before them
         tail.append("BEFORE YOU ANSWER, THE EDITOR'S NOTES AGAIN. Every entry you give must be one they ask for:\n" + prompt.strip()[:1200])
-    data, info = client.structured("vocab", VOCAB_SCHEMA, instruction, None, "\n\n".join(tail), SYSTEM, short_keys, 1500, stop)
-    have = {norm(t) for t in so_far}
-    out = []
-    for x in data.get("items") or []:
-        term = " ".join(str(x.get("term") or "").split())[:60]
-        typ = " ".join(str(x.get("type") or "").split()).lower()
-        if term and norm(term) not in have:
-            have.add(norm(term))
-            out.append({"term": term, "type": typ if typ in types else types[-1], "about": " ".join(str(x.get("about") or "").split())[:ABOUT_LEN]})
-    return out, info
+    def made(data):
+        have = {norm(t) for t in so_far}
+        cats = {norm(t) for t in types}                    # a category's own name is never an entity ("person" under person)
+        out = []
+        for x in (data or {}).get("items") or []:
+            if not isinstance(x, dict):
+                continue
+            term = " ".join(str(x.get("term") or "").split())[:60]
+            typ = " ".join(str(x.get("type") or "").split()).lower()
+            if term and norm(term) not in have and norm(term) not in cats:
+                have.add(norm(term))
+                out.append({"term": term, "type": typ if typ in types else types[-1], "about": " ".join(str(x.get("about") or "").split())[:ABOUT_LEN]})
+        return out
+    more = {"on_part": lambda d: on_part(made(d))} if on_part else {}
+    data, info = client.structured("vocab", VOCAB_SCHEMA, instruction, None, "\n\n".join(tail), SYSTEM, short_keys, 1500, stop, **more)
+    return made(data), info
 
 
 def tag_step(client, doc, group, items, short_keys=False, stop=None):
@@ -413,13 +427,13 @@ def find_quote(text, start, end="", most=420):
     return " ".join(re.sub(r"(?<=\w)-[ \t]*\n[ \t]*(?=\w)", "", text[first:last]).split())     # a word split over two lines is one word
 
 
-def check_quotes(text, quotes):
+def check_quotes(text, quotes, most=3, longest=420):
     """The model's quotes for a page -> (the passages found in the page, those that are not there as "start … end")."""
     good, bad = [], []
-    for q in (quotes or [])[:3]:
+    for q in (quotes or [])[:most]:
         if not isinstance(q, dict):
             continue
-        got = find_quote(text, q.get("start"), q.get("end"))
+        got = find_quote(text, q.get("start"), q.get("end"), longest)
         if got and got not in good:
             good.append(got)
         elif not got:
@@ -427,17 +441,39 @@ def check_quotes(text, quotes):
     return good, bad
 
 
+def too_long(e):
+    """Was the call given up because the answer did not fit the tokens it was allowed?"""
+    return "longer than the limit" in str(e)
+
+
+def _sum_info(a, b):
+    return dict(a, **{k: (a.get(k) or 0) + (b.get(k) or 0) for k in ("out_tokens", "total_s", "write_s", "read_s")})
+
+
 REQUOTES = 2                      # times a page's quotes are asked for again when none of them is in the page
 
 
-def search_step(client, part, query, short_keys=False, stop=None):
+def search_step(client, part, query, short_keys=False, stop=None, full=False):
     """One part of the transcription -> ([{page, why, quotes: [passages of the page], unverified?}], call info).
     Every quote is looked up in the page. A page none of whose quotes is there is asked about again, on its own,
     until the model gives one that is (REQUOTES times at most; then the page is kept, marked as without a quote)."""
     query = " ".join(str(query or "").split())[:400]
-    instruction = SEARCH_INSTRUCTION.format(query=query)
+    instruction = SEARCH_INSTRUCTION.format(query=query) + (SEARCH_FULL if full else "")
     tail = "\n\n".join(f"=== PAGE {n} ===\n{t}" for n, t in part)
-    data, info = client.structured("search", SEARCH_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 400 + 260 * min(len(part), 8), stop)
+    if full:                                               # everything asked for: more quotes a page, and room to write them
+        try:
+            data, info = client.structured("searchfull", SEARCH_FULL_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 800 + 900 * min(len(part), 8), stop)
+        except llm.LLMError as e:
+            if not too_long(e):
+                raise
+            if len(part) > 1:                              # more was found than one answer holds: the pages are read in two halves
+                half = len(part) // 2
+                a, ia = search_step(client, part[:half], query, short_keys, stop, True)
+                b, ib = search_step(client, part[half:], query, short_keys, stop, True)
+                return a + b, _sum_info(ia, ib)
+            return search_step(client, part, query, short_keys, stop, False)      # one page, still too much: its best passages
+    else:
+        data, info = client.structured("search", SEARCH_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 400 + 260 * min(len(part), 8), stop)
     texts = dict(part)
     out, seen = [], set()
     for x in data.get("hits") or []:
@@ -448,8 +484,8 @@ def search_step(client, part, query, short_keys=False, stop=None):
         if n not in texts or n in seen:
             continue
         seen.add(n)
-        hit = {"page": n, "why": " ".join(str(x.get("why") or "").split())[:WHY_LEN]}
-        good, bad = check_quotes(texts[n], x.get("quotes"))
+        hit = {"page": n, "why": " ".join(str(x.get("why") or "").split())[:FULL_WHY_LEN if full else WHY_LEN]}
+        good, bad = check_quotes(texts[n], x.get("quotes"), FULL_QUOTES if full else 3, FULL_QUOTE_LEN if full else 420)
         tries = 0
         while not good and tries < REQUOTES:
             tries += 1
@@ -481,13 +517,13 @@ def summary_listing(hits, room):
     return "\n\n".join(out) + (f"\n\n({left} more matching pages are not listed here for want of room.)" if left else "")
 
 
-def check_summary(data, hits):
+def check_summary(data, hits, limit=8, text_len=260):
     """The model's closing answer -> (it, cleaned: only points whose references exist; what was wrong, as text for the
     model, or "")."""
     quotes = {h["page"]: len(h.get("quotes") or []) for h in hits}
     wrong, points = [], []
-    for pt in (data.get("points") or [])[:8]:
-        text = " ".join(str((pt or {}).get("text") or "").split())[:260]
+    for pt in (data.get("points") or [])[:limit]:
+        text = " ".join(str((pt or {}).get("text") or "").split())[:text_len]
         refs = []
         for r in (pt or {}).get("refs") or []:
             try:
@@ -501,7 +537,7 @@ def check_summary(data, hits):
             elif {"page": n, "quote": k} not in refs:
                 refs.append({"page": n, "quote": k})
         if text and refs:
-            points.append({"text": text, "refs": refs})
+            points.append(dict({"text": text, "refs": refs}, **({"group": pt["group"]} if isinstance(pt, dict) and pt.get("group") else {})))
         elif text:
             wrong.append(f"the point “{text[:60]}” has no reference that exists")
     kind = data.get("kind") if data.get("kind") in ("answer", "find") else "answer"
@@ -511,11 +547,159 @@ def check_summary(data, hits):
     return {"kind": kind, "answer": answer, "points": points}, "; ".join(dict.fromkeys(wrong))
 
 
-def summary_step(client, query, hits, n_ctx, short_keys=False, stop=None, turns=None):
+# ---- a short reply, or everything: decided from the request before any page is read
+INTENT_SCHEMA = {"type": "object", "properties": {"full": {"type": "boolean"}}, "required": ["full"]}
+INTENT_INSTRUCTION = """An editor asks something of a transcribed manuscript. Decide what kind of reply they want.
+
+THE EDITOR'S REQUEST: {query}
+
+"full": true when they ask for EVERYTHING of a kind: all instances, every mention, each occurrence, a complete list or catalogue, or to have what is found sorted, organised or grouped (for example "find all instances of X and organise them into groups Y", "list every letter that mentions money", "all the places named, by region", "every time she writes of her sister"). The reply must then leave nothing out and may be long.
+"full": false for a question, a request to explain, compare or sum up, or to find where something is said: a short, direct reply is wanted."""
+SEARCH_FULL = """
+
+THE EDITOR WANTS EVERYTHING, NOT THE BEST EXAMPLES. Give EVERY page that matches, however slightly, and for each page EVERY passage in it that matches, each as its own quote (up to twenty-four a page). A quote may be long here: give the WHOLE of each instance (the whole entry of a list, the whole sentence or passage), its first words as "start" and its last as "end". In "why", say what the page has of it and how much. Leave nothing out because it resembles something already given."""
+_REFS = SUMMARY_SCHEMA["properties"]["points"]["items"]["properties"]["refs"]
+SUMMARY_FULL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "answer": {"type": "string", "maxLength": 500},
+        "groups": {"type": "array", "maxItems": 30, "items": {
+            "type": "object",
+            "properties": {"title": {"type": "string", "maxLength": 120},
+                           "items": {"type": "array", "maxItems": 120, "items": {
+                               "type": "object",
+                               "properties": {"text": {"type": "string", "maxLength": 320}, "refs": _REFS},
+                               "required": ["text", "refs"]}}},
+            "required": ["title", "items"]}},
+    },
+    "required": ["answer", "groups"],
+}
+SUMMARY_FULL_INSTRUCTION = """An editor asked for everything of a kind in a transcribed manuscript. The pages that match were found one by one; each has a note on what it says and numbered quotes from its text. From these alone, write the complete reply.
+
+THE EDITOR'S REQUEST: {query}
+
+The reply is a full list, organised:
+- "groups": the groups the editor asked for, each with a short "title". If they named how to group (by person, by kind, by place, by date ...), group that way. If they named none, make the groups that best order what was found. If no grouping makes sense, give one group with an empty title.
+- each group's "items": ONE item for EACH instance found: a short statement of that instance (who, what, where: enough to tell it from the others), with "refs" to where it stands: {{"page": n, "quote": k}} for quote k of page n, or {{"page": n, "quote": 0}} for the page's note as a whole.
+- "answer": one or two sentences in the editor's language saying what was found and how much of it, before the list.
+
+Be exhaustive. Go through EVERY page below and EVERY quote: each instance in them belongs in the list, once, in the group it fits. Do not stop at the most important ones, do not merge different instances into one item, and do not sum several up as "and others". The reply may be long. Use only pages and quote numbers given below, and say nothing the notes and quotes do not support."""
+
+
+def intent_step(client, query, short_keys=False, stop=None):
+    """Does the request ask for everything (a full, grouped list) or for a short reply? -> (full: bool, call info).
+    One small call with the request alone; when it cannot be had, the short reply is assumed."""
+    query = " ".join(str(query or "").split())[:400]
+    data, info = client.structured("intent", INTENT_SCHEMA, INTENT_INSTRUCTION.format(query=query), None, None, SYSTEM, short_keys, 24, stop)
+    return bool(data.get("full")), info
+
+
+SUMMARY_PART = """
+
+THIS IS ONE PART OF THE REPLY: the pages below are some of those that match, and the others are written up in other parts. Give every instance in THESE pages.
+{groups}Leave "answer" empty."""
+SUMMARY_LEAD_SCHEMA = {"type": "object", "properties": {"answer": {"type": "string", "maxLength": 500}}, "required": ["answer"]}
+SUMMARY_LEAD_INSTRUCTION = """An editor asked for everything of a kind in a transcribed manuscript, and the full list has been made. Write the one or two sentences that open the reply, in the editor's language: what was found and how much of it. Say nothing the list does not support.
+
+THE EDITOR'S REQUEST: {query}
+
+THE LIST, BY GROUP (the number of entries, and the first few):
+{groups}"""
+PER_INSTANCE = 95                 # tokens one entry of the full reply takes, roughly: its statement, its reference, the keys round them
+
+
+def full_plan(hits, n_ctx):
+    """The matching pages -> (the parts the full reply is written in, the tokens each answer may take). A part holds as
+    many pages as one answer has room to list every instance of (a page counts for as many as it has quotes), and no
+    more than its listing fits the context beside that answer."""
+    room_out = int(min(6000, max(1200, (n_ctx or 8192) * 0.35)))
+    most = max(6, int(room_out * 0.75 / PER_INSTANCE))
+    chars = max(1500, _room(n_ctx, len(SUMMARY_FULL_INSTRUCTION) + 1400, room_out))
+    parts, cur, n, used = [], [], 0, 0
+    for h in hits:
+        k = max(1, len(h.get("quotes") or []))
+        size = len(h.get("why") or "") + sum(len(q) + 14 for q in h.get("quotes") or []) + 14
+        if cur and (n + k > most or used + size > chars):
+            parts.append(cur)
+            cur, n, used = [], 0, 0
+        cur.append(h)
+        n, used = n + k, used + size
+    if cur:
+        parts.append(cur)
+    return parts, room_out
+
+
+def summary_full(client, query, hits, n_ctx, short_keys=False, stop=None, turns=None, progress=None):
+    """Everything of a kind, in groups -> ({kind, answer, points (each with its group), full}, call info).
+    However many pages match, the reply is complete: it is written a part of the pages at a time, each part told the
+    groups made so far so that it files its instances under the same titles, and a last small call writes the
+    sentences that open it. A part whose answer still does not fit is written in two halves."""
+    queue, room_out = full_plan(hits, n_ctx)
+    before = ("THE CONVERSATION SO FAR:\n" + history_text(turns)[:1500] + "\n\n") if turns else ""
+    groups, order, info, lead, done, wrote, corrected = {}, [], {}, "", 0, 0, False
+    while queue:
+        part = queue.pop(0)
+        if progress:
+            progress(done + 1, done + 1 + len(queue))
+        alone = not groups and not queue
+        said = ("THE GROUPS MADE SO FAR: " + "; ".join(f"“{t}”" for t in order if t)[:900] + ". Put an instance under one of these, with EXACTLY that title, wherever it fits; make a new group only for what fits none.\n") if any(order) else ""
+        instruction = SUMMARY_FULL_INSTRUCTION.format(query=query) + ("" if alone else SUMMARY_PART.format(groups=said))
+        tail = before + "THE MATCHING PAGES:\n\n" + summary_listing(part, 10 ** 9)
+
+        def flat(d):
+            pts = [dict(it, group=" ".join(str(g.get("title") or "").split())[:120]) for g in (d.get("groups") or []) if isinstance(g, dict)
+                   for it in (g.get("items") or []) if isinstance(it, dict)]
+            return check_summary({"kind": "answer", "answer": d.get("answer") or "", "points": pts}, part, limit=None, text_len=320)
+        try:
+            data, more = client.structured("summaryfull", SUMMARY_FULL_SCHEMA, instruction, None, tail, SYSTEM, short_keys, room_out, stop)
+        except llm.LLMError as e:
+            if not too_long(e) or len(part) < 2:
+                raise
+            half = len(part) // 2                          # more instances than one answer holds: this part, in two
+            queue[:0] = [part[:half], part[half:]]
+            continue
+        info = _sum_info(info, more) if info else dict(more)
+        got, wrong = flat(data)
+        if wrong and not got["points"]:
+            again, more = client.structured("summaryfull", SUMMARY_FULL_SCHEMA, instruction, None,
+                                            tail + "\n\nYOUR FIRST ANSWER HAD THESE FAULTS, WHICH MUST BE PUT RIGHT: " + wrong[:600], SYSTEM, short_keys, room_out, stop)
+            info = _sum_info(info, more)
+            better, _still = flat(again)
+            if len(better["points"]) >= len(got["points"]):
+                got = better
+            corrected = True
+        for pt in got["points"]:
+            t = pt.get("group") or ""
+            if t not in groups:
+                groups[t] = []
+                order.append(t)
+            groups[t].append(pt)
+        lead = lead or (got.get("answer") or "")
+        done, wrote = done + 1, wrote + 1
+    points = [pt for t in order for pt in groups[t]]
+    if wrote > 1 and points:
+        # written in parts: the opening sentences come last, from the whole list
+        listing = "\n".join(f"- {t or '(no title)'}: {len(groups[t])} — " + "; ".join(p["text"][:90] for p in groups[t][:3]) for t in order)[:6000]
+        try:
+            d, more = client.structured("summarylead", SUMMARY_LEAD_SCHEMA, SUMMARY_LEAD_INSTRUCTION.format(query=query, groups=listing), None, None, SYSTEM, short_keys, 220, stop)
+            info = _sum_info(info, more)
+            lead = " ".join(str(d.get("answer") or "").split())[:500] or lead
+        except llm.LLMError as e:
+            if str(e) == "stopped" or getattr(e, "retryable", False):
+                raise
+    out = {"kind": "answer", "answer": lead, "points": points, "full": True, "parts": wrote}
+    if corrected:
+        out["corrected"] = True
+    return out, info
+
+
+def summary_step(client, query, hits, n_ctx, short_keys=False, stop=None, turns=None, full=False, progress=None):
     """The closing call of a search: the request, every matching page's note and quotes -> ({kind, answer, points},
     call info). References to pages or quotes that do not exist are sent back to be corrected, once; what is still
     wrong after that is left out."""
     query = " ".join(str(query or "").split())[:400]
+    if full:
+        return summary_full(client, query, hits, n_ctx, short_keys, stop, turns, progress)
     instruction = SUMMARY_INSTRUCTION.format(query=query) + (SUMMARY_FOLLOW if turns else "")
     before = ("THE CONVERSATION SO FAR:\n" + history_text(turns) + "\n\n") if turns else ""
     tail = before + "THE MATCHING PAGES:\n\n" + summary_listing(hits, max(1500, _room(n_ctx, len(instruction) + len(before) + 600, 900)))
@@ -635,7 +819,7 @@ TYPES_FREE = """The editor gave no notes, so this is a general index: four to ei
 """
 
 
-def types_step(client, part, prompt, so_far, keep, short_keys=False, stop=None):
+def types_step(client, part, prompt, so_far, keep, short_keys=False, stop=None, on_part=None):
     """One part of the text -> (types to add to so_far, call info)."""
     prompt = " ".join(str(prompt or "").split())[:1200]
     have = ""
@@ -646,6 +830,7 @@ def types_step(client, part, prompt, so_far, keep, short_keys=False, stop=None):
     tail = "THE TEXT:\n" + "\n".join(f"=== PAGE {n} ===\n{t}" for n, t in part)
     if prompt:                                             # said again after the text, where a model weighs it most
         tail += "\n\nBEFORE YOU ANSWER, THE EDITOR'S NOTES AGAIN. The categories you give must be the ones they ask for:\n" + prompt
-    data, info = client.structured("types", TYPES_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 200, stop)
+    more = {"on_part": lambda d: on_part([t for t in clean_types(d.get("types")) if t not in so_far] if d.get("types") else [])} if on_part else {}
+    data, info = client.structured("types", TYPES_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 200, stop, **more)
     got = [t for t in clean_types(data.get("types")) if t not in so_far] if data.get("types") else []
     return got, info

@@ -341,6 +341,663 @@ refused it ("request (16448 tokens) exceeds the available context size (16384 to
 - **Memory is shown as the system shows it**: 8 GB, not 8.6 (1024 x 1024 x 1024 bytes to the GB), in every place.
 - Settings names the card used, and any built-in graphics it is not using.
 
+## Dragging a divider does not redraw the screen at every move (0.56.3)
+
+Resizing a panel (worst with the keyword and entity panel and a long list of entities) was slow because every move
+of the pointer drew the whole review screen again: about 65 ms a move here with 320 entities, each a "long task".
+Now the pane is given its new width straight on its element at each frame (`sizeShow`), and the screen is drawn
+again only when the pointer rests for 90 ms and when it lets go. What depends on a drawing (how many pages go
+across the page list, the scan's fit to its pane, which chart labels fit) therefore settles when the hand
+pauses, not continuously. Timed in headless Chromium, 40 moves of the divider with 320 entities: 39 long tasks
+(2.6 s blocked) before, none after.
+
+## The Transcription controls button keeps its outline (0.56.2)
+
+It is outlined like the other panel buttons again (blue when open); only the line that joins it to the Transcribe
+button is in the animation's colour.
+
+## A section's title in the text does not open the index (0.56.1)
+
+Clicked, it chooses the section and takes the page list to its pages. An index that is open is scrolled to the
+entry; one that is folded away stays folded (`toIndex`).
+
+## Full answers of any length; the pages an answer is written from (0.56.0)
+
+- **"The answer was longer than the limit"** on a request for everything (92 pages matched) was the model running
+  out of the tokens the one closing call allowed: neither the grammar nor the browser. The full reply is now
+  written a part of the pages at a time (`tags.summary_full`). `full_plan` sizes a part by how many instances one
+  answer has room for (a page counts for as many as it has quotes; about 95 tokens an instance; an answer may
+  take 35% of the context, 6000 tokens at most). Each part is told the titles of the groups made so far and files
+  its instances under them; a last small call writes the opening sentences from the whole list. A part whose
+  answer still does not fit is written in two halves. The status says "writing the answer (part k of n)".
+- **More from each page when everything is asked for** (`full`, decided by the model from the request, as
+  before): a page may give 24 passages (it was 8), each up to 900 characters (it was 420), and its note may be 360
+  characters (it was 180). If a step's answer does not fit, its pages are read in two halves.
+- **While an answer is written, every page it is written from is marked** in the page list (the job's `src`, sent
+  as `reading`). Until now the marks stayed on the pages of the last step read, which is what looked stale.
+
+## The ring meets itself; one colour for the model's work (0.56.0)
+
+- **Beads and dashes no longer jump or run backwards at a corner.** The marks were 12px apart on an outline whose
+  length is no multiple of 12, so they did not meet where the outline begins and ends. `fitRings` (after every
+  drawing) gives each box a picture made for its own size and corner radius, whose outline is declared
+  `n x 12` long (`pathLength`), n being its real length over 12: the marks divide it exactly.
+- **Having the model transcribe or rewrite** is in the animation's colour everywhere: the button in the top bar,
+  Transcribe page in Transcription controls, Rewrite sections. A short line in that colour joins the top bar's
+  button to the Transcription controls button beside it (it is a shortcut for the one in that panel).
+- **Icons**: lines are 1.5 wide (1.8 before); the three panel buttons are drawn on the pixel grid at 1.3. The
+  Transcription controls button is a feather quill.
+
+## Slow dragging and a highlight left behind (0.55.2)
+
+- **Dragging the page list's width** was slow in a long document since 0.55.0: `fitCaps` measured each page's
+  caption and changed its class in turn, so the browser laid the list out again for every page, every frame. It
+  now reads everything first and writes after, and measures each wording once. (Timed here after the change, in
+  headless Chromium with 150 pages: 60 moves of the divider in 3.4 s at about 63 frames a second. It was not
+  timed before the change, nor on Windows.)
+- **The index's mark for where the page list is scrolled** (`.here`) was a white box: beside the chosen entry and
+  the row under the pointer it looked like highlights left behind, and it stays until the list scrolls. It is
+  now a short grey mark at the row's left. `markRail` also finds the first page in view by where the rows are
+  on the screen (it used `offsetTop`, which counts from the section's box since sections became boxes).
+
+- **The animation is one clean ring.** The moving styles were four strips of dots or dashes along the sides of
+  a box: they piled up at the corners and ignored rounded ones. Every style is now a picture made in `animImage`
+  (`app.js`): a rounded rectangle whose stroke is dotted, dashed or a single streak and slides along its own
+  length, in the chosen colour, weight and speed, one picture for each corner radius the app's boxes have
+  (`--an-img-4` ... on the root; `--an-s-<style>` for the samples). Nothing else is drawn in its path: the faint
+  line under the beads is gone, a page keeps its own border colour, the open page's violet highlight is not shown
+  under the ring, and the ring stands a few pixels clear of the box it is round. Glow is the plain ring with a
+  shadow breathed on it.
+- **The marks of work on a group of pages** (the blinking dashed line of a page waiting, the line and glow of a
+  page at work) take the animation's colour, as does the index entry being read.
+
+## No Help button in Transcription controls (0.55.1)
+
+The Help button is gone. What it showed under each switch is now that switch's tooltip (Mask occluded pages, Split
+columns into separate images, Model auto review after transcription), and the note on excluded areas is the
+tooltip of their list. The panel's button in the toolbar is a control knob, where it was three sliders.
+
+## The animation is yours to set; quieter pages; symbols for states (0.55.0)
+
+- **Work in progress animation** (Settings): the ring round a page, a section or the scan while the model works
+  on it has a style (beads, dashes, comet, glow, still), a colour, a speed (a quarter to four times) and a
+  weight, chosen on a card whose preview wears the app's own `.orbit` class. Kept as `anim` in the settings
+  (`settings.clean_anim`); `applyAnim` in `app.js` puts it on the root element as `data-anim` and the variables
+  `--an-c`, `--an-t`, `--an-k`, which the style sheet draws from. Each style is written out whole in `app.css`.
+  The ring of the open page (violet) is a different thing and does not change.
+- **A section at work is ringed alone**: its pages carry neither the ring nor the marks of a group of pages.
+- **Add summaries** is green while the document has no summaries yet.
+- **Page tiles**: a bar stands between the page's number and its state, and the state is centred in its part.
+- **States as symbols**: where a state's words would be cut short under a page, its symbol is shown instead
+  (`STATE_ICO`; lines to review keep their count, as a flag and the number). `fitCaps` measures after drawing and
+  remembers by page.
+- **Transcription**: "Review highlighting" is offered only on a page with something to mark; "Index titles"
+  switches the index's titles in the text off and on (kept in the browser's storage, like the other).
+
+- **A section's title in the transcription** (the chip over its first line), clicked, shows that entry in the
+  index (`toIndex`: the entry is chosen and scrolled to, the folded index opens); it no longer opens the editor,
+  which a double click on the index does.
+- **The index editor** stands where the list stands, to lessen the jump in and out of it: the same two header
+  rows (Done where Edit was), its first line at the list's first row, 25px from line to line, the list's type,
+  its text beginning at the list's left edge. (It is still wider than the list.) Its notes are folded behind a
+  line with "Info" in it and show the three levels as an indented example, the `@ page.line` part in the colour
+  of the insert button, which is now solid. "Saved as you type" is gone (trouble and "Saving…" are still said).
+  The text panel has a colour of its own.
+
+## The group progress under a narrow page list (0.54.3)
+
+The progress of work on a group of pages (tagging, locating lines) under the page list was laid out for a wide
+list: narrowed, the bar shrank beside Stop and the line under it wrapped. In `.gbar` it is now a grid at any
+width: the name on its own line, the bar across the whole box, and under it what is being done ("Page 3/12")
+with Stop at the end of that line. When the work is finished the bar is full and says "Done" (`aiBar(..., fin)`),
+where it used to say "almost done…" over a second "Done".
+
+## No label on the column divider (0.54.2)
+
+Where a picture was divided into columns, the scan shows the dashed divider only; its "columns" label is gone.
+
+## The connectors, in whole pixels (0.54.1)
+
+- One conduit (`.nblane`) runs from the library's panel through the custom note's panel to the box of the page of
+  notes, covering the 2px borders where it meets them. Its width is worked out in `notesBox` in whole pixels: 1px
+  walls, 8px of room, the wires (3px, 4px apart), then a place for the custom note's own wire (6px).
+- The library wires (`.nbthru`) run from the outer edge of the library's list to the outer edge of the page.
+- The custom note's own wire (`.nbownw`, inside `.nbta` with the input) leaves the middle of the input's left
+  side, turns a corner in the conduit and goes down to the page.
+- The toolbar and the lines of text in these panels have whole-pixel heights, so none of this is drawn half a
+  pixel off (checked at 1400 by 900 with the app's own fonts; another zoom or font can still give fractions).
+- The page of notes is headed "Notes sent to the transcription model" and nothing else. Its height is set by
+  `fitSheet` so the page's row of actions ends 22px above the bottom of the panel (at least 120px tall, at most 900).
+- The page's row of actions, the tree to it and the box of the page of notes take the colour of the notes (blue
+  for the document, green for a page); the row is shaded darker than the panels above it.
+
+## Library, custom note, and the notes as sent (0.54.0)
+
+In Transcription controls the notes are now three things in a column, joined by wires (`notesBox` in `app.js`):
+
+1. the **Note Library** (its list shows four whole rows before it scrolls);
+2. the **Custom Note** panel (the "Notes to AI" title, the PROMPT panel and the cards of switched-on notes are
+   gone; a note is taken out by unticking it in the library);
+3. **Notes sent to the model**: the notes as they are given with this page, set like a printed page in a box that
+   scrolls. It shows the document's notes and then the page's, with the lead-in sentences the model is given
+   (`schemas.DOC_LEAD`, `schemas.PAGE_LEAD`, sent to the page in the settings as `leads`), each piece in the colour
+   it has in the library.
+
+One wire for each library note that is switched on runs from the library's list through the custom note's panel
+(`.nbthru`; the panel's left padding grows with the number of wires so the input never lies over them) to the
+page. The custom note sends a thick wire of its own (`.nbownw`, blue for the document, green for a page; faint
+while the note is empty). The page is composed in the browser from the same pieces and order as
+`schemas.doc_context` and `schemas.page_note`; it shows the notes only, not Traslado's fixed instructions, and
+where the server joins one-line notes into a single paragraph the page still shows them piece by piece.
+
+The page's row of actions has its three buttons as equal tiles across the full width, icon over name.
+
+## The entity chart uses its height (0.53.3)
+
+The chart kept its upper part empty for names, most of it unused. Its height is still fixed (so the panel does
+not jump), but the bars now rise through whatever the names do not need: rows over the tallest bar are added one
+at a time until every entity that is switched on has its name (`kwPlots`: a loop over the number of rows, the
+placing done anew at each). With nothing switched on the bars fill nearly the whole drawing; as entities are
+switched on, the bars are scaled down just enough to seat their names.
+
+## The switch over the library (0.53.2)
+
+The switch between **Document Wide Note** and **Page Specific Note** is a row of its own at the top of
+Transcription controls, over the Note Library (it decides what the library and everything under it show). The
+custom note's row has its title "Custom Note" again. In the library, "Load" is called **Edit**, and the words
+"for the document" / "for page N" beside the library's name are gone.
+
+## The prompt being built: a pipe and wires from the library (0.53.1)
+
+- **"Notes to AI"** is a centred title in larger letters; the line "for the document: given to the model with every
+  page" is gone (for a page, "page N only" stands under the title).
+- **The prompt's panel.** What the model will be given (the notes in use and the custom note) stands in a sheet
+  with a double rule, marked PROMPT.
+- **From the library to the prompt:** a wide shaded pipe joins the library's panel to the outer frame of the notes,
+  and is there even when nothing is switched on. Inside it runs one wire for each note that is on, in that note's
+  colour, from the edge of the library's list down to the edge of the prompt's panel. The pipe widens with the
+  number of wires. (The wires are laid out in CSS from three fixed sizes on `.tcbox`: the library's lower padding,
+  the title's height, the frame's padding.)
+
+## One notes box with a switch: document wide or page specific (0.53.0)
+
+- The separate "Page specific notes" box (and its "+" button) is gone. The notes box has a switch on the custom
+  note's row, **Document Wide Note | Page Specific Note**, that says which note is being written; a dot on either
+  side shows that it holds something. The choice is remembered.
+- **The box shows which it is:** a whole blue frame for the document, a broken green frame on a green ground for
+  the page, with the caption saying "for page N only (the document wide notes are given too)".
+- **The Note Library follows the switch:** its ticks are the notes switched on for the document, or for this
+  page, and its head says which. For a page, notes already in the document's notes (the built-in ones included)
+  are shown ticked and greyed out and cannot be added again: the model would be told them twice.
+
+## Small things (0.52.3)
+
+- **Categories, edited by hand:** the boxes that opened between two categories as the pointer passed are gone;
+  a new category is typed in the one box at the end and dragged to its place.
+- **Books:** "Books photographed open" with its three choices is now "Books" with one switch, **Mask occluded
+  pages** (on = the facing page is masked when the model sees a book; off = never). "Always look for the fold"
+  is no longer offered; a document set to it keeps it until the switch is moved.
+- **The rows of what the model is asked to do** (Sections, Summaries, Page ...), at the end of the tree from the
+  notes, have a darker frame and a shaded ground.
+- **A page's note library is folded** to its name and a bookshelf until that head is clicked; then its search box
+  and list open. Every library's head carries the bookshelf.
+- In the index's head, the word "Depth" comes before its sign.
+- **A page's note library lists the two built-in notes too** (ESP, ABBR). For the document they are its two
+  switches; for a page they are added to that page's notes like any other note from the library.
+
+## The index editor saves as it is typed in (0.52.1)
+
+- **No Apply button.** What is typed in the index's editor is saved 0.7 s after the typing stops (`autoStruct`;
+  Ctrl+Enter saves at once), and only when every line can be read: a line half typed is left alone, shown in red,
+  and a line under the box says how many such lines keep the text from being saved. The text is not set out
+  again while the box has the focus (the cursor stays where it is); that happens when the box is left. Discard is
+  gone with Apply; the box's own undo takes typing back.
+- **The explanation** under the box now says what the # signs are: the level of an entry in the hierarchy, # the
+  top level, ## a subsection of the # above it, ### a subsection of that ##; then the title and "@ page.line".
+- **"Insert selected line's position at cursor"** replaces "Add at the selected line": it puts the place of the
+  line selected in the transcription ("@ 12.3") into the text where the cursor is. On an empty line it begins a
+  whole entry ("# New section @ 12.3", or the line's own words when it is a heading).
+- In conversations, the count under "Conversations" ("N about this document") is gone.
+
+## A least size for lettering; the library over the notes; live selection from the scan; chart names (0.52.0)
+
+- **Nothing is lettered smaller than 13 px.** 134 rules of the styles (and a few sizes set in the script and the
+  drawings) asked for 9 to 12.5 px: page counts, hints, capitals over sections, chips, the chart's axis. All are
+  13 px now (`--min-font`), and a check in the tests keeps it so. The one exception is transcription laid over
+  the scan, which is fitted to the height of the written line.
+- **`--white` was never defined.** Thirty-nine rules used it as a background and got none. It is defined (#FFFFFF),
+  so cards, boxes and panels meant to be white are.
+- **The Note Library has a panel of its own over the notes to the AI** (for the document), on a solid ground, joined
+  to the notes' frame by a connector in four of the notes' colours; the notes' frame has a solid ground too.
+- **Selecting from the scan.** While a box is dragged over the scan, the lines it has taken in are framed there
+  and marked in the text as they come and go. On release, in the page text, the lines are selected as a selection
+  made there by hand is (the browser's own selection over them, with the text focused), when they follow one
+  another; otherwise they keep the marking.
+- **Names in the entity chart.** Every entity switched on is named when there is room: a name stands just over
+  its own bar (the bars to its right are no taller), and goes a row higher only where names or their lines would
+  cross. Before, names stood in a staircase wholly above the tallest bar, and only six beyond the categories'
+  tops were named. The drawing's height stays fixed; names that still cannot fit are left out, those of the
+  categories' tops before those switched on.
+
+## Entity switches filter the page list; tagging in a panel of its own (0.51.1)
+
+- **One switch for the chart and the page list.** Switching an entity on (in the list, or by its bar) also adds it
+  to the page list's tag filter, and switching it off takes it out (`kwSet`). Removing the filter's chip in the
+  page list switches the entity off too. The tag filter now shows pages tagged with **any** of the entities that
+  are on (it used to ask for all of them, which with several on showed almost nothing). An entity no page is
+  tagged with is shown in the chart only: it would filter every page away. "Show their pages" and "Show every
+  page" are gone; "Switch off" clears both.
+- **Tagging** ("Tag all pages", "Tag selected pages", its progress) stands in a panel of its own at the top of the
+  keyword panel, over the plots, its buttons centred.
+
+## Transcription controls as an AI box; dragging on the scan selects lines (0.51.0)
+
+- **The look of the other notes to the AI.** "Notes to AI" is the topmost label; the notes (library, notes in
+  use, custom note, the page's notes) stand in a blue frame, and a tree runs from it down to a row for the page:
+  **Transcribe page** first, orange like every action that writes over what is there (blue when the page has
+  nothing yet), with the page sign of the top bar; **Focus on area** (a square with short strokes round it) and
+  **Exclude area** (a square crossed out). The same two, with their signs, are in the scan's toolbar.
+- **Dragging on the scan selects lines.** A box dragged over the scan now selects the lines of writing it runs
+  over and shows them selected in the transcription (the counterpart of selecting text there, which frames its
+  lines on the scan). A line counts when the box covers its middle or two fifths of its height. To transcribe a
+  part of the page again, press **Focus on area** (in the controls or the scan's toolbar) and then drag: that
+  one drag marks the area, as every drag did before.
+
+## Notes keep their lines; saving comes alive while typing (0.50.1)
+
+- **Line breaks in notes are kept.** Notes were stored with every run of white space, line breaks included, made
+  one space. `schemas.note_text` now keeps the lines (spaces inside a line single, several empty lines one) for the
+  document's notes, a page's notes, the notes in the library and the copies added to a document or page. The model
+  is given them the same way: on the lead-in's line when every note is a single line, else under it, line by line.
+- **Save and Save to library** are enabled as soon as there is something to save, while the box still has the
+  focus (the panel is drawn again at each keystroke).
+- **Switching a note on in the library while it is open in the Custom Note box** closes it there: the box is
+  emptied, or, if it held changes not yet saved, keeps them as a custom note.
+
+## Notes with an abbreviation and a name; editing a loaded note; panels; the index's head (0.50.0)
+
+- **A library note has an abbreviation and a name** (`name` is the abbreviation, as before; `title` the name, up
+  to 60 characters). Both are typed in the row that appears on "Save to library", and **Suggest** fills both
+  (`/api/notes/name` now answers `{abbr, name}`). The library shows the name before the text and searches it;
+  a note's card is headed "ABBR · Name".
+- **Load** takes the note out of the notes in use (it is in the box to be changed, not also added as it was) and
+  the Custom Note row says which note is being worked on ("editing LS · Long s"), with **Save** (written back to
+  that note), **Save as…** (another note, with an abbreviation and name of its own) and **Close**.
+- A note's card has its arrow, and opens on a click, only when its text does not fit on its one line.
+- **Three panels** in Transcription controls: the Note Library on a solid blue-grey ground; the notes in use, the
+  custom note and the page's own notes (with their smaller library) on white; the controls under them (this page,
+  masking, columns, review) on grey with ruled rows.
+- **The index's head** is two rows: Pin at the far left with "Index" as a centred title in the serif face; under
+  it the depth of levels ("Depth") at the left and Edit at the right.
+- **Unpinning** the index with the pointer still on it left it open until the pointer came back: the clicked
+  button kept the keyboard focus, which held it open. It now folds as soon as the pointer passes its right edge.
+
+## The index: Pin at the far left, held open by where the pointer is (0.49.1)
+
+- **Pin** is the first thing in the index's head, at the far left, before the word "Index"; **Edit** stays at the
+  right. Both are wider (72 px with their word, 44 px as an icon), and the index is never narrower than 320 px, so
+  both words fit.
+- **Unpinned, the index no longer folds when the pointer leaves it upwards or downwards.** It opens when the
+  pointer comes onto it and stays open until the pointer goes past its right edge (`onRailMove`: the class `show`
+  on the rail, in place of the `:hover` rule). Moving up into the top bar while reaching for Pin keeps it open.
+
+## Transcription controls: one panel, the library first (0.49.0)
+
+- The panel is called **Transcription controls**; its button says "Close". "Whole document" is gone as a card:
+  its two settings are switches at the foot of the one card, **Split columns into separate images** (under "Text layout
+  extraction"; off = the picture is transcribed in one go) and **Model auto review after transcription** (under
+  "Review settings"; the checking pass). "The pictures" and "Figures" are no longer listed. The buttons for one
+  page (Focus on area, Exclude an area, Transcribe whole page) stand under "This page".
+- **The notes widget**, for the document ("Notes to LLM for Document") and for a page ("Page specific notes"),
+  top to bottom: the **Note Library**, always shown, in a short list of its own that scrolls (about four rows; three
+  for a page) with a box that searches names and texts; the cards of what is switched on; then **Custom Note**, with
+  "Save to library" on the same row as that title. The name box and "Suggest" appear only once "Save to library"
+  is pressed (Enter saves, Esc cancels).
+- **Cards of notes that are on** show one line; a click anywhere on a card opens it in full and a second click
+  folds it (an arrow at its left shows which). The cross that takes a note out is red, in a box of its own.
+- **Borders**: the three light greys used for borders are a step darker (`--line` #D3D3DB, `--line2` #CBCBD4,
+  `--line3` #B8B8C3).
+
+## Notes with a library of prompts; settings regrouped; the entity list in columns (0.48.0)
+
+**The notes widget** (`notesBox` in app.js) is one piece of interface used twice: for the whole document
+("Notes to LLM") and for one page ("Page specific notes"). In each:
+- what is typed is given to the model; under and over the box stand the prompts switched on from the library,
+  each in full and in a colour of its own, so everything the model is told can be read;
+- **Save to library** keeps what is typed under a short name. The name is typed (any length up to 24), or
+  **Suggest** has the model give one of one to four capital letters (`POST /api/notes/name`, a 16-token call that
+  waits up to 25 s for the model to be free). A name that is already there is replaced only after a second click;
+- **Library** lists the prompts kept (`saved_notes` in the settings, now `[{name, text}]`; bare texts from before
+  get a name from their first letters). A tick adds a prompt to these notes or takes it out (a copy is stored with
+  the document or the page, `options.parts` / the page's `parts`, so a shared document carries it and a later
+  change to the library does not alter it). **Load** puts a prompt in the box to change it, asking first when
+  something else is typed. **Delete** removes it from the library.
+- For the document, the library begins with two prompts that come with Traslado: **ESP** (early modern Spanish
+  hand) and **ABBR** (abbreviations expanded, the added letters in brackets). They are the former checkbox and
+  select; they are stored as before (`period`) and as `abbr`, which no longer depends on the Spanish hand
+  (`schemas.abbr_on`; a document from before behaves as it did).
+
+**Taken out of the settings:** the kind of document (the prompt now always says "a page of a document,
+handwritten or printed"), the language and the names and words to expect (what a document had there is moved
+into its notes when it is opened), "Have the model look over the document", "Find the figures / Find them again",
+and "Look for the fold on every page now".
+
+**Regrouped:** "Domain specific masking" (books photographed open) stands under the transcription controls and
+the excluded areas; "Whole document" holds "Text layout extraction" (two pages or columns in one picture, with
+what is known of the pictures and figures) and "Review settings" (the checking pass).
+
+**The scan alone.** An eye button in the scan's toolbar hides everything drawn over the picture (lines, excluded
+areas, figures, column divisions); it is remembered. While an area is being drawn or marked, they are shown.
+
+**The entity list** is set in columns that line up down the list: name, a wide switch, definition, category,
+pages. The switch turns the entity on in the chart (its bar marked and named, the others dimmed), in the solid
+colour of its category, with the name in that colour too; pressing it and dragging over others switches them the
+same way. A click on a definition opens it in full, and again closes it. "Switch off" and "Show their pages"
+(the page list filtered to pages tagged with all that are on) stand over the list. The chart no longer changes
+height: room is kept for the top entity of each category and six more names, and when more are on, the six
+tallest are named.
+
+## Transcription settings rearranged; notes for the whole document (0.47.0)
+
+- **Notes to LLM** stands at the top of the settings panel and is now for the whole document (`options.notes`, up
+  to 800 characters): it is given to the model with every page, in the part of the prompt that is the same for
+  all pages ("Notes from the editor about this document ..."). "+ Page specific notes" opens a second box under
+  it for the page that is open (the page's `note`, as before, given after the document's). The instruction
+  library adds to the document's notes. Changing the notes does not transcribe finished pages again.
+- **Transcription controls**: "Focus on area" (drag a box on the scan; that part alone is shown to the model,
+  enlarged, and what it reads can replace lines, be added, or become a marginal note or a figure), "Exclude an
+  area" (drawn corner by corner and painted over before the model sees the page) and "Transcribe whole page".
+  Excluded areas are listed under the buttons when there are any.
+- Taken out: the page's "Find the fold on this page" and "Locate the lines again" buttons; the dashed underline
+  on the scan for lines whose position is only approximate (nothing could be done about it there); "Follow the
+  model" among the whole-document settings (the Follow switch in the top bar does it).
+
+## Full answers in groups; what a question finds, as it finds it (0.46.0)
+
+- **A short reply or everything.** Before a question's pages are read, one small call (`tags.intent_step`, the
+  request alone, 24 tokens) has the model set `full`: true when the request asks for everything of a kind (all
+  instances, every mention, a complete list, or to have what is found organised into groups), false for a
+  question. It is kept on the job (`full`) and decides the rest:
+  - the reading of the pages (`search_step(full=True)`) asks for every page that matches and every passage in
+    it, up to eight quotes a page (three otherwise);
+  - the closing call (`summary_step(full=True)`) has its own schema and instruction: an opening sentence and
+    `groups`, each with a title and one item for each instance with its references; up to 30 groups of 120
+    items, and an answer of up to two fifths of the model's context (at most 8000 tokens). The short reply's
+    limits (8 points, 700 characters) were what cut such lists down. The groups are stored as points with a
+    `group`, and the conversation shows each group's title with its count over its points.
+  A follow-up that asks for everything gets the same reply from the pages the conversation already holds, when
+  those are enough. If the small call fails, the short reply is given.
+- **While a question is answered**, the pages found so far are listed under its progress bar with the model's note
+  and quotes for each (`live` on the search job), growing with every step.
+- **What is being read is marked at the largest whole thing**: a part of the document when all of it is read, else
+  a chapter, else a section's box, else single pages; this holds for every kind of work, a question included.
+  The page list is brought to where the reading begins, at once (a smooth scroll was cut short by the next
+  redraw, which is why pages being read were sometimes out of view), and again for the next two updates.
+- **The index, scrolled.** The titles of the levels above stay at the top of the index list: the part, and under
+  it the chapter when summaries are listed.
+- Two classes named `live` clashed with an older rule of that name (a fixed height of 300 px): the running lists
+  of entities and of a question's pages are now `sofar`.
+
+## A table of contents in exports; the index editor follows summaries (0.45.0)
+
+- **Table of contents.** Word, Markdown and plain-text exports can begin with a table of contents made from the
+  document's index of sections, each with the page of the original it begins on (`export.contents(doc, levels)`;
+  the export request's `toc`, a list of levels). It is on by default with every level; each level present has
+  its own switch, and entries are set in by their place among the levels shown. In Word it is set like a printed
+  book's (dots to a right-aligned page number) and the text begins on a new page. Changing any of the switches
+  scrolls the preview to the contents. The searchable PDF and the Traslado file have none.
+- **Following summaries in the index editor.** With Follow on and the editor open, the editor's text is kept on
+  the line of the section being summarised, and so is the index list, at every update: each summary added above
+  pushes the place further down, which is why following only when the model moved on fell behind.
+
+## Pausing the whole queue; the settings line lets go of its button (0.44.0)
+
+- **Pause queue / Resume queue** stands beside the model in the top bar of the library and of every document.
+  Paused (`engine.held`, `POST /api/queue/hold {on}`), nothing new is started in any document: the call in hand
+  is finished (a page, one part of an index, one step of other work), an index is put down as it stands (the same
+  way it gives way to newer work) and goes on from there when the queue is let go. The model stays loaded and its
+  widget says "Paused" ("Finishing" while the last call ends). The pause is not kept when Traslado is closed.
+  The button that pauses one document's transcription is now called "Pause document".
+- **The settings line.** The line that runs from a settings button to its panel ended in a piece from the panel's
+  right edge to the "Close settings" button, which stayed. That piece is now drawn and then taken away again, from
+  the edge towards the button, so the button stands free with its blue border.
+
+## The Follow switch during any work of the model (0.43.1)
+
+The Follow switch stood only in the transcription progress block, so it could not be seen or changed while the
+model was at other work. It is now shown in the top bar, beside the queue, whenever the index, summaries,
+entities, categories, tagging or a question are in line or running on the document (and F switches it, as during
+transcription). Switched on in the middle of such work, it acts at once: the panel opens and the lists go to what
+is being read (`followAi`, `followNow` in app.js).
+
+## Following the model's other work; steadier times (0.43.0)
+
+- **Lists follow new lines.** While the index is written, the index list and the editor's text follow the newest
+  line if they stood at their end (within 30 px) before it came; scrolled up, they are left where they are.
+- **Time left no longer jumps.** Every time shown (the progress bars, the queue, the document's time left, the
+  library) goes through `steady(key, left, done)` in app.js. The raw figure, time gone / steps done x steps left,
+  climbs while a step runs and drops when it ends. Now the *end time* is kept: between steps the clock only runs
+  down; when a step ends the end time moves half way to the new figure; figures with no step count are followed
+  slowly (about ten seconds to take one in). Work past its end time shows a second left until the next step.
+- **Follow covers the other work.** With the document's Follow setting on: when the entities, categories or
+  tagging start, the entity panel opens; when a question is asked, its conversation opens; when the index or the
+  summaries start, the index opens (as if pinned, until the work ends or Pin is clicked). Each is opened once, at
+  the start, so a panel closed by hand stays closed. The page list is scrolled to the pages being read, and while
+  summaries are written the index is scrolled to the section they go under, which is marked.
+- **The pages being read are marked** with the moving border of a page at work (`outline.reading`, and `reading`
+  on a running job, in what the server sends): each page, or the section's box when all of its pages are read.
+- **Entities and categories appear as the model writes them** (`on_part` in `tags.vocab_step` / `types_step`;
+  the job's `stream`, joined to its `live` list). A question's answer is not streamed: its conversation shows the
+  step it is on, then the whole answer.
+- **Index head.** "Edit" (a pencil, opens the editor) and "Pin" are ordinary small buttons with icon and word;
+  under 330 px of rail the word Pin goes, under 285 px the word Edit too. Only the buttons are clickable.
+
+## Padlocks clear of the scrollbar (0.42.4)
+
+In the index editor the padlocks were drawn at the right edge of the text box, under its scrollbar when the list
+was long. They now stand left of it: the scrollbar's width is measured on the box (`syncStruct`), and where the
+system draws scrollbars over the content only while scrolling (macOS), 12 px are left for one all the same.
+
+## The index editor's two rows (0.42.3)
+
+The model's work in the index editor is two rows, each always on one line: **Sections** with "Add sections" and
+"Rewrite sections" (or "Create sections" when there are none), and under it **Summaries** with "Add summaries"
+(off until there are sections). The editor is never narrower than 440 px, which is what the first row needs.
+
+## Note boxes tall enough for their hint (0.42.2)
+
+The "Notes to AI" box of the index editor showed two rows, and its hint text was cut off when the pane was narrow.
+A text box marked `data-fit` (the notes boxes of the index, of the entities, of the page, and the hints in the
+settings) is now given a least height that fits all of its hint text at the box's present width, and what is typed
+in it up to 240 px (`fitAreas` in app.js: a hidden copy of the box lays the text out; it runs after every redraw,
+on typing and when the window is resized).
+
+## The index as it is written; a steady count of steps (0.42.1)
+
+- **Rewriting the sections empties the list first** (but for locked sections: `outline.live` is set when the run is
+  asked for) and the entries then appear one by one *while the model writes its answer*, not only after each call:
+  `Client.structured(..., on_part=)` hands on the answer so far, as data, each time one more item of its list is
+  complete (`llm._so_far` closes the unfinished JSON after the last complete item). The index calls and the
+  summaries use it. What is shown is unchecked and may change when the call ends.
+- **The count of steps no longer grows midway.** The check of titles on the scans was counted as one part per
+  look, so "part 2 of 5" became "of 17" when it began. It is now one step, counted from the start, with its own
+  text ("checking title 3 of 12 on its page") and the bar moving inside it (`outline.sub`, `subs`). The count
+  can still grow in one case: a call that proves longer than the model's context, after which the rest of the
+  text is divided again into smaller parts.
+- **The index's progress is shown while its editor has the focus.** The document was not fetched again while a
+  text box had the focus; the editor's text is held apart from the document, so the rail is now exempt.
+
+## Work that gives way, titles checked on the scan, results as they come (0.42.0)
+
+**Putting work down for newer work.** The queue does the newest request first. The index and its summaries used
+to finish all their model calls before anything else could start. Now, between two calls, the index asks whether
+anything newer is waiting (`store.newer_than`); if so it raises `outline.Paused` with what it has so far, the
+engine stores that under `outline.resume`, marks the index "queued" and `paused`, and does the newer work. The
+index then goes on from the call it had reached (stages: parts, review, group, summaries); nothing is asked twice.
+Entities, categories, tagging, search and the other jobs were already done a step at a time and give way between
+steps in the same way. What cannot be interrupted is a single model call: the newer work starts when the call in
+hand ends. Starting the index anew clears a stored `resume`.
+
+**Epigraphs and headings.** A quotation set before a chapter heading was being taken as the chapter's title.
+Three things changed. (1) In the text given to the model, lines the transcription marked as headings carry
+`[heading]`, and a row says where a picture or ornament stands; the instruction says that a title is the heading's
+words joined, that an epigraph belongs to the heading after it (the section begins at the epigraph and is titled
+by the heading), and gives a worked example. (2) In code: a title that is only a copied line of running text, with
+no heading there, is dropped (`running_text`); a second entry repeating an open section's title where no such
+heading stands is dropped; layout marks copied into a title are removed. (3) `review_titles`: an entry whose title
+is in doubt (it does not match a heading line where it starts, or it starts on a non-heading line while a heading
+follows close by) is looked at once on its page picture, with the lines around it, and the model answers: a
+section (with its heading's line and title), a lead-in to the next section, or no section. At most 60 looks for
+one index; a model that cannot be shown pictures leaves the titles as they are.
+
+**Shown while the model works.** The index, the entity list ("Found so far") and the category names are shown as
+they stand after each model call (`outline.live`, and `live` on the running job in what the server sends), and
+may still be revised when the work ends. This costs no model time. It is per call, not per word: a short document
+read in one call shows nothing until that call ends.
+
+**Time for work other than pages.** Before its first step ends, an index, category or entity run gets a first
+estimate from the model's measured reading speed and the amount of text. Page work has always used the measured
+seconds per page for the model in use (kept in settings, across documents), so one page asked for alone shows a
+time unless that model has never finished a page.
+
+**Marginal notes.** A line was taken as a note when it was short and set apart; a paragraph's last word alone on
+a line could qualify. Now a line the model calls a note is made text again when its left edge is that of at least
+three full lines of the column and it ends inside the column, and a note at the left must begin clearly left of
+the column (15 units or more). The transcription prompt says the same. The rule is about position relative to
+the column, not about any one document's layout.
+
+**The index.** The rail opens as wide as its longest line needs (up to the window less 420 px), and every entry is
+one line. Two entries that share a page (summaries, most often) can each be chosen: a click selects the entry and
+its line, and the current entry follows the selected line. Choosing an entry scrolls the page list so that the
+entry begins under the titles that stay at the top; none is hidden under the filter row.
+
+**The page list.** Each top-level section is a bordered panel. Its title stays at the top of the list while its
+pages are scrolled, with the chapter's title under it where the chapter has a title line of its own, and each
+box's title under those. (Markup: `.stop.part > .phd.l1`, then `.srun > .phd.l2` and `.sgrid` of boxes; a grid
+item cannot be held past its own row, which is why titles are not in the grid.)
+
+**Library.** The drop zone runs the full width of the window; the queue, the model and Import are at the right.
+
+## Steady progress for the index; the queue shows progress and times (0.41.1)
+
+- **The index's bar.** The part it is on was read from the engine's message, which changes with every pause to cool
+  or rest, so "part N of M" only flashed. The part, the number of parts (the grouping step counted from the start)
+  and the time it began are now kept with the document (`outline.part`, `parts`, `started`), and the bar shows them
+  steadily with the time left worked out from the parts done.
+- **The selected-pages bar** shows no progress of its own for *Transcribe again* and *Review again*: the queue shows
+  those, and the bar is free for the next request. Tagging selected pages keeps its bar.
+- **The queue.** `/api/queue` gives each request `frac` (how far it has come), `left_s` (what it still needs) and
+  `eta_s` (when it is done, counting what stands before it): pages from the measured seconds per page, the model's
+  other work from its steps done so far. Each row shows a bar with the count in it ("5 of 12 pages · 41%"), then
+  "needs 6 min · done about 14:32", or "time not known yet" before a first step is done. The order buttons are ↑ and ↓.
+- A click anywhere else closes the queue; moving the pointer off it does not.
+
+## The index in three steps: units, top level, summaries (0.41.0)
+
+The structure used to come from one pass that read the text a few pages at a time and gave every section a level.
+No part of that pass saw the whole document, so a novel came out flat: title page, dedication and forty chapters all
+at level 1. It is now three steps (`app/outline.py`), each doing what it can see:
+
+1. **The units** (`build`, as before, a few pages a call): chapters, letters, title pages, as they stand, flat. The
+   prompt now says not to gather them into larger parts, and that an epigraph or motto before a heading belongs to
+   that heading's section (the section begins at the epigraph).
+2. **The top level** (`group`, one call, no text: the numbered list of what step 1 found): the document's two to five
+   largest divisions (what comes before the main text, the main text, what comes after; or the document's own Parts),
+   each by the number of its first section and a name. The parts become level-1 sections and everything found moves
+   one level down. The same answer may `fold` a lead-in (an epigraph listed on its own) into the section after it and
+   `drop` entries that are no sections. Skipped under six main sections, and in *+ Add sections*; if the call fails
+   the flat list stands. Locked sections are never moved, dropped or changed in level, and no part is put over a
+   main section the editor locked at its start.
+3. **Summaries** (`scenes`, the new *+ Add summaries* button; one call for each section that has none inside it and
+   is at least `SCENE_MIN` characters long): the situations the section is made of, one entry or several, each a
+   phrase of at most twelve words, a level under the section. They are marked `kind: "scene"`; running it again
+   replaces the ones the model made and keeps locked ones.
+
+Two sections may now begin at the same line when one stands inside the other (a part and its first chapter, a
+chapter and its first summary): sections are told apart by place and level throughout (`tidy`,
+`clean_user_sections`, the editor's text, the padlocks), are ordered outermost first, and the export writes each
+one's heading.
+
+Also: page cards are the same size in every section's box, however many pages a box holds (the gap between cards
+inside a box now equals what parts cards of neighbouring boxes).
+
+**0.40.2.** A section's title over its page cards is one line, cut with an ellipsis (it could take two, which made the
+cards of neighbouring sections start at different heights); the whole title is in its tooltip.
+
+## The index: no sections for continuations (0.40.1)
+
+A long document's structure is worked out in parts. Every part was sent the same instruction, which ended "Every page
+belongs to a section. The document's first line always starts one…": for a later part the model read "first line" as
+the part's own and gave it a section, "Chapter One (continued)". Nothing said that an empty answer is a right one.
+
+- That sentence now goes only with the part that holds the document's first page (`FIRST_PART`).
+- A later part is told (`LATER_PART`) that it is cut at a page break, that its first lines carry on the section
+  "<title>" begun at <page.line> (the last one found before it), that this section is not to be given again, and
+  that `{"sections": []}` is a common and correct answer.
+- The instruction says for every part that a section runs on over as many pages as it takes, and that "(continued)"
+  and the like are never written unless the document's own heading says so.
+- In code (`continuations_dropped`): a section titled as one already open, with or without a continuation mark, is
+  dropped, as is one at the very place a later part starts that only repeats the open section. A new section wrongly
+  marked "(continued)" keeps its place and loses the mark. A heading that says "continued" in the page's own text is kept.
+
+## Ask the model: a list of conversations, each in its own panel (0.40.0)
+
+Opening *Ask the model* shows the conversations there are as cards (name, the last answer, date, how many
+questions), newest first; the chat bar under the list starts a new one. A card opens its conversation as a panel of
+its own: a header with *‹ All* (Esc goes back too) and the conversation's name, the turns, and a chat bar that asks a
+follow-up. The two buttons that used to stand over the chat (*+ New conversation*, *Conversations · n*) are gone.
+
+- The header's *···* menu holds *Rename* (`PATCH …/searches/<id>` with `title`, kept on the conversation's first
+  question), *Show its pages in the page list* (every page cited in the conversation; it replaces the per-answer
+  *Filter pages*) and *Forget this conversation*, which is no longer beside the row that opens one.
+- An answer that arrives while its conversation is not open puts a dot on its card until it is opened; a conversation
+  being answered shows "Answering…" on its card, first in the list.
+- State (`askView` list|chat, `askChat`, `askUnseen`) lives for the session: coming back to the panel returns to
+  where it was left.
+
+## One status bar for the model's work (0.39.7)
+
+Every piece of work the model does for a document shows the same thing (`aiBar` in app.js): a bar that fills with
+the time left counted down inside it, a line under it saying what is being done, and Stop where the work can be
+stopped. It is used for categories, entities, tagging (all pages, and the run over selected pages in the page list),
+the index's sections, figures, the look over the document, preparing a search by meaning, and an answer in *Ask the
+model*. The time left comes from the steps done so far (`aiTrack`), else from what a step took the last time that kind
+of work ran in the session; with neither the bar says "working…" and moves on its own. The buttons that start such
+work share the `aibtn` styles (✦ create, + add, ↻ again).
+
+Also: the top bar's status keeps its text ("Transcribing page N of M") through a pause to cool and the model starting
+again, and only says "Waiting for the model" when there is none; *Several pages in one call* is always on and its
+checkbox is gone; *Select these* reads *Select shown*; the model's entities never include one named as a category
+is; the chart's y axis reads *Counts (pages)*; a name at the right end of the chart stands to the left of its bar's
+line, which ends at the name.
+
+**0.39.8.** The tagging buttons have their space under the line that parts them from the *Entities* title again (a rule
+of 0.39.7 had taken it away), and the first reads *Tag all pages*.
+
+**Entities panel, rearranged (0.39.7).** Under the charts: the *Categories* row (bold, with the category names and the
+*Edit* and *✦ AI assisted* buttons), then *Entities* with its summary, the two tagging buttons, and only then the list
+(which can be long). The entity chart is drawn at the pane's own width (one unit a pixel, redrawn when the width
+changes), so its names, ticks and axis title stay at 12 px or more however narrow the pane is.
+
+## A search's first answer (0.39.6)
+
+The first search by meaning of a document answers "indexing" and prepares the document on a thread. The answer was
+copied from the job after the thread had started, so on a busy computer a small document could be prepared before
+the copy was made and the first answer already said "ready" with no hits (the Intel build's check caught it). The
+answer is now copied before the thread starts. The check prints what it got when it fails.
+
+**Guide lines over the scan (0.39.6).** A roughly placed line (`box_ok` false, drawn with a dashed underline) that
+falls on a picture is no longer drawn there, unless it is the selected line: the lettering in a cover or a map gave a
+clutter of lines across it. A line whose sides are not known is drawn as wide as the page's writing (from the lines
+whose sides are known), not across the whole picture.
+
+**Shift-click in the page list (0.39.6).** The run goes over the pages as they are listed: with a filter on, hidden
+pages are not taken (the count matched no longer what was shown), and it works towards earlier pages too. With nothing
+chosen yet the run starts at the page last clicked, else at the open page.
+
+**Category bars (0.39.6).** A category's name stands inside its bar only where it fits; with a short bar it stands
+beside the bar in dark text (it was white on white).
+
 ## Figures on dark pages; hover, search and toolbar fixes (0.39.5)
 
 **Figures on a flat dark ground** (`app/figures.py`: `_dark_ground`, `_blocks`, `_on_dark`). E-book pages shown light

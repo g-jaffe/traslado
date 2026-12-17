@@ -31,6 +31,36 @@ function pageRuns(list) {
   if (a != null) out.push(a === b ? `${a}` : `${a}–${b}`);
   return out.join(", ");
 }
+/* A text box marked data-fit is always tall enough for all of its hint text (and for what is typed in it, up to a
+   limit): the text is laid out in a hidden copy of the box's width and type, and the box given that height. */
+function fitAreas() {
+  const boxes = document.querySelectorAll("textarea[data-fit]");
+  if (!boxes.length) return;
+  let m = document.getElementById("fitmirror");
+  if (!m) { m = document.createElement("div"); m.id = "fitmirror"; m.setAttribute("aria-hidden", "true");
+    m.style.cssText = "position:absolute;left:-9999px;top:0;visibility:hidden;white-space:pre-wrap;overflow-wrap:break-word;pointer-events:none"; document.body.append(m); }
+  boxes.forEach(t => { if (!t.clientWidth) return;
+    const c = getComputedStyle(t);
+    for (const k of ["fontFamily", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth", "boxSizing"]) m.style[k] = c[k];
+    m.style.width = t.getBoundingClientRect().width + "px";
+    const tall = text => { m.textContent = text + "\u200b"; return m.getBoundingClientRect().height; };
+    const need = Math.ceil(Math.max(tall(t.placeholder || ""), Math.min(tall(t.value || ""), 240))) + 4;
+    if (Math.abs((parseFloat(t.style.minHeight) || 0) - need) > 1) t.style.minHeight = need + "px"; });
+}
+/* The page of notes in Transcription controls is as tall as lets the page's row of actions under it end a comfortable
+   margin above the bottom of the panel (never shorter than a few lines). */
+function fitSheet() {
+  const sh = document.querySelector(".nbsheet"), row = document.querySelector(".tcbox .airow.big"), sc = sh && sh.closest(".cfgpanel");
+  if (!sh || !row || !sc || !sc.clientHeight) return;
+  const end = row.getBoundingClientRect().bottom - sc.getBoundingClientRect().top + sc.scrollTop;
+  const want = Math.round(Math.max(120, Math.min(900, sh.offsetHeight + sc.clientHeight - 22 - end)));
+  if (Math.abs(want - (window.__sheetH || 0)) > 1 || Math.abs(sh.offsetHeight - want) > 1) { window.__sheetH = want; sh.style.height = want + "px"; }
+}
+if (!window.__fitWatch) { window.__fitWatch = true;
+  let due = false; const soon = () => { if (!due) { due = true; requestAnimationFrame(() => { due = false; fitAreas(); fitSheet(); fitCaps(); fitRings(); }); } };
+  new MutationObserver(soon).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["style", "class"] });
+  window.addEventListener("resize", soon); document.addEventListener("input", soon, true); }
+
 function h(tag, attrs, ...kids) {
   const e = document.createElement(tag);
   e.__on = {}; e.__props = {};
@@ -52,7 +82,7 @@ function h(tag, attrs, ...kids) {
 const svg = (path, size = 16) => {
   const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   s.setAttribute("viewBox", "0 0 16 16"); s.setAttribute("width", size); s.setAttribute("height", size);
-  s.setAttribute("fill", "none"); s.setAttribute("stroke", "currentColor"); s.setAttribute("stroke-width", "1.8");
+  s.setAttribute("fill", "none"); s.setAttribute("stroke", "currentColor"); s.setAttribute("stroke-width", "1.5");
   s.setAttribute("stroke-linecap", "round"); s.setAttribute("stroke-linejoin", "round"); s.setAttribute("aria-hidden", "true");
   const p = document.createElementNS("http://www.w3.org/2000/svg", "path"); p.setAttribute("d", path); s.append(p);
   return s;
@@ -130,7 +160,62 @@ function morphKids(o, n) {
   }
   while (cur) { const next = cur.nextSibling; if (!cur.__persist || !n.contains(cur)) cur.remove(); cur = next; }
 }
+/* How work in progress is marked (the ring round a page, a section, the scan): its style, colour, speed and weight are
+   the user's (Settings), kept on the root element as an attribute and variables the style sheet draws from. */
+const ANIM_BASE = { beads: 0.5, dashes: 0.6, comet: 2.2, glow: 1.3, still: 1 };
+const ANIM_NAMES = { beads: ["Beads", "Small dots travel round a thin line"], dashes: ["Dashes", "A dashed line marches round"], comet: ["Comet", "One bright streak circles the edge"], glow: ["Glow", "A ring that breathes in and out"], still: ["Still", "A plain ring, no movement"] };
+/* The moving styles are drawn as a picture: a rounded rectangle whose stroke is dotted or dashed and slides along its
+   own length, so the marks follow the corners and never pile up there (strips of dots along four straight sides did).
+   The picture is made here in the chosen colour, weight and speed, once for each corner radius the app's boxes have,
+   and handed to the style sheet as variables (--an-img-4 ... for the app's setting, --an-s-<style> for the samples). */
+const ANIM_RADII = [4, 8, 9, 11, 14];
+function animImage(style, color, k, t, r, n) {
+  const still = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const d = +(3 * k).toFixed(2), h = Math.ceil((d + 2) / 2) + 0.5, rr = Math.max(1, r);
+  const geo = `rect{fill:none;x:${h}px;y:${h}px;width:calc(100% - ${2 * h}px);height:calc(100% - ${2 * h}px);rx:${rr}px;ry:${rr}px}`;
+  const move = (len, name) => still ? "" : `.m{animation:${name} ${t}s linear infinite}@keyframes ${name}{to{stroke-dashoffset:-${len}}}`;
+  let body = "", css = "";
+  /* (n: how many marks go round this box. The outline is told it is n x 12 long, so the marks divide it exactly:
+     where it begins and ends is then no different from anywhere else, and nothing jumps or runs backwards there.) */
+  const pl = n ? ` pathLength='${n * 12}'` : "";
+  if (style === "beads") { css = move(12, "b");
+    body = `<rect class='m'${pl} stroke='white' stroke-width='${d + 2}' stroke-linecap='round' stroke-dasharray='0.01 11.99'/><rect class='m'${pl} stroke='${color}' stroke-width='${d}' stroke-linecap='round' stroke-dasharray='0.01 11.99'/>`; }
+  else if (style === "dashes") { css = move(12, "b");
+    body = `<rect class='m'${pl} stroke='${color}' stroke-width='${+(1.8 * k).toFixed(2)}' stroke-dasharray='7 5'/>`; }
+  else if (style === "comet") { css = move(100, "c"); const w = +(2.4 * k).toFixed(2);
+    body = [[34, 0.18, 0], [22, 0.4, -12], [10, 1, -24]].map(([len, op, off]) => `<g transform='translate(0 0)'><rect class='m' pathLength='100' stroke='${color}' stroke-opacity='${op}' stroke-width='${w}' stroke-linecap='round' stroke-dasharray='${len} ${100 - len}' style='animation-delay:${(off / 100 * t).toFixed(3)}s'/></g>`).join(""); }
+  else body = `<rect stroke='${color}' stroke-width='${+(1.8 * k).toFixed(2)}'/>`;      // glow, still: the plain ring (the glow is breathed on it by the style sheet)
+  const svgText = `<svg xmlns='http://www.w3.org/2000/svg' width='100%' height='100%'><style>${geo}${css}</style>${body}</svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svgText)}")`;
+}
+function applyAnim(a) {
+  a = a || {}; const el = document.documentElement, style = ANIM_BASE[a.style] ? a.style : "beads", sp = Math.max(0.25, Math.min(4, +a.speed || 1));
+  const k = { thin: 0.7, medium: 1, bold: 1.5 }[a.weight] || 1, color = /^#[0-9a-f]{6}$/i.test(a.color || "") ? a.color : "#7C3AED", sig = [style, color, sp, k].join("|");
+  if (el.__anim === sig) return; el.__anim = sig;
+  const t = +(ANIM_BASE[style] / sp).toFixed(3);
+  window.__an = { style, color, k, sp, cache: new Map() };
+  el.setAttribute("data-anim", style);
+  el.style.setProperty("--an-c", color); el.style.setProperty("--an-t", t + "s"); el.style.setProperty("--an-k", String(k));
+  ANIM_RADII.forEach(r => el.style.setProperty("--an-img-" + r, animImage(style, color, k, t, r)));
+  Object.keys(ANIM_BASE).forEach(st => el.style.setProperty("--an-s-" + st, animImage(st, color, k, +(ANIM_BASE[st] / sp).toFixed(3), 4)));
+}
+/* Each box that wears the ring gets the picture made for its own size and corners (after every drawing, before it is
+   shown): the number of marks is its outline's length over 12, so they are about 12px apart on any box and meet exactly. */
+function fitRings() {
+  const an = window.__an; if (!an) return;
+  const todo = [];
+  document.querySelectorAll(".orbit").forEach(el => {
+    const cs = getComputedStyle(el, "::after"), w = parseFloat(cs.width), h = parseFloat(cs.height); if (!(w > 8 && h > 8)) return;
+    const style = el.getAttribute("data-anim") || an.style, r = Math.max(1, Math.min(parseFloat(cs.borderTopLeftRadius) || 4, w / 2 - 4, h / 2 - 4));
+    const d = 3 * an.k, hh = Math.ceil((d + 2) / 2) + 0.5, len = 2 * (w - 2 * hh + h - 2 * hh) - 8 * r + 2 * Math.PI * r;
+    const n = style === "beads" || style === "dashes" ? Math.max(4, Math.round(len / 12)) : 0, key = [style, Math.round(r), n].join("|");
+    let url = an.cache.get(key); if (!url) { url = animImage(style, an.color, an.k, +(ANIM_BASE[style] / an.sp).toFixed(3), Math.round(r), n); an.cache.set(key, url); }
+    if (el.__ring !== url || !el.style.getPropertyValue("--an-el")) todo.push([el, url]);
+  });
+  for (const [el, url] of todo) { el.__ring = url; el.style.setProperty("--an-el", url); }
+}
 function mount(...nodes) {
+  applyAnim(typeof S !== "undefined" && S.app ? S.app.anim : null);
   const list = nodes.flat(Infinity).filter(x => x != null && x !== false);
   if (S.fresh || !root.firstChild) { S.fresh = false; root.replaceChildren(...list); return; }
   const next = document.createElement("div");
@@ -144,7 +229,7 @@ const Q = { open: false, items: null, timer: null, redraw: null };
 function queueWord(it) {
   if (it.kind === "transcribe") return it.left >= it.of && it.of > 1 ? `Transcribe all ${it.of} pages` : (it.left === 1 ? `Transcribe page ${it.first}` : `Transcribe ${it.left} pages`);
   if (it.kind === "check") return it.left === 1 ? `Check page ${it.first} again` : `Check ${it.left} pages again`;
-  return { vocab: "Build the keyword list", tag: "Tag the pages with keywords", search: `Ask the model: “${it.query || ""}”`, title: "Suggest a title", outline: "Work out the structure", survey: "Look over the document", compare: "Compare models" }[it.kind] || it.kind;
+  return { vocab: "Find the entities", types: "Choose the categories", tag: "Tag the pages", search: `Ask the model: “${it.query || ""}”`, title: "Suggest a title", outline: it.scenes ? "Summarise the chapters" : "Work out the index", survey: "Look over the document", figures: "Find the figures", compare: "Compare models" }[it.kind] || it.kind;
 }
 async function queueLoad() {
   try { const r = await api("GET", "/api/queue"); Q.items = r.items; } catch (e) { /* the next try may do better */ }
@@ -156,6 +241,11 @@ function queueToggle(redraw, on) {
   if (Q.open) queueLoad();
   redraw();
 }
+// A click anywhere else closes the queue (moving the pointer off it does not); the control that opens it toggles it itself.
+document.addEventListener("pointerdown", e => {
+  if (!Q.open || !(e.target instanceof Element) || e.target.closest(".qpop, .tprog, [aria-expanded][title*='in line for the model']")) return;
+  queueToggle(Q.redraw || (() => {}), false);
+}, true);
 async function queueDo(it, action) {
   try { const r = await api("POST", "/api/queue", { doc: it.doc, q: it.q, action }); Q.items = r.items; } catch (e) { toast(e.message); await queueLoad(); }
   if (Q.redraw) Q.redraw();
@@ -168,15 +258,45 @@ function queueBox(here) {
       h("button", { class: "btn link small", onclick: () => queueToggle(Q.redraw, false) }, "Close")),
     !items ? h("div", { class: "hint", style: "padding:14px" }, "Looking…")
       : !items.length ? h("div", { class: "hint", style: "padding:14px" }, "Nothing is in line.")
-      : h("div", { class: "qlist" }, items.map((it, i) => h("div", { class: "qrow" + (it.now ? " now" : "") + (it.paused ? " held" : ""), "data-q": it.doc + ":" + it.q },
+      : h("div", { class: "qlist" }, items.map((it, i) => { const pct = Math.round(100 * (it.frac || 0)), live = items.filter(x => !x.paused);
+          // each request: a bar of how far it has come with the count in it, then how long it needs and when it will be done
+          const count = it.kind === "transcribe" || it.kind === "check" ? `${Math.max(0, (it.total || it.left) - it.left)} of ${it.total || it.left} pages`
+            : it.kind === "outline" ? (it.parts ? `part ${Math.min(it.parts, Math.max(1, it.part))} of ${it.parts}` : "") : (it.of ? `step ${Math.min(it.of, (it.done || 0) + 1)} of ${it.of}` : "");
+          const qk = `${it.doc || ""}|${it.kind}|${it.id || it.name || ""}`, ls = steady("ql:" + qk, it.left_s, it.frac), es = steady("qe:" + qk, it.eta_s);
+          const need = ls == null ? null : queueDur(ls), by = es == null ? null : queueClock(es);
+          return h("div", { class: "qrow" + (it.now ? " now" : "") + (it.paused ? " held" : ""), "data-q": it.doc + ":" + it.q },
           h("span", { class: "qn" }, it.now ? h("span", { class: "spinner" }) : String(i + 1)),
-          h("div", { class: "grow" }, h("b", {}, queueWord(it)),
-            h("div", { class: "hint" }, it.doc === here ? "This document" : h("a", { href: `#/review/${it.doc}/${it.first || 1}`, onclick: () => queueToggle(Q.redraw, false) }, it.name),
-              it.now ? " · the model is on it now" : (it.paused ? " · paused" : ""))),
-          i > 0 && !it.paused ? h("button", { class: "btn small", title: "Do this next, before the others", onclick: () => queueDo(it, "first") }, "Do first") : null,
-          i < items.filter(x => !x.paused).length - 1 && !it.paused ? h("button", { class: "btn small", title: "Do this after everything else", onclick: () => queueDo(it, "last") }, "Do last") : null,
-          h("button", { class: "btn small danger", title: it.kind === "transcribe" ? "Take these pages out of line. Pages not yet transcribed stay untranscribed." : "Call this off", onclick: () => queueDo(it, "cancel") }, "Cancel")))));
+          h("div", { class: "grow qmain" },
+            h("div", { class: "qtop" }, h("b", {}, queueWord(it)),
+              h("span", { class: "qdoc" }, it.doc === here ? "this document" : h("a", { href: `#/review/${it.doc}/${it.first || 1}`, onclick: () => queueToggle(Q.redraw, false) }, it.name))),
+            h("div", { class: "qbar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pct), "aria-label": `${queueWord(it)}: ${pct}% done` },
+              h("span", { class: "fill", style: `width:${Math.max(it.now ? 3 : 0, pct)}%` }), h("span", { class: "qin" }, [count, pct ? `${pct}%` : ""].filter(Boolean).join(" · "))),
+            h("div", { class: "qeta" }, it.paused ? "Paused" : need == null ? (it.now ? "Working · time not known yet" : "Waiting · time not known yet")
+              : [it.now ? `${need} left` : `needs ${need}`, by ? h("b", {}, ` · done about ${by}`) : " · after what is before it"])),
+          h("span", { class: "qacts" },
+            i > 0 && !it.paused ? h("button", { class: "btn small", "aria-label": "Do this next, before the others", title: "Do this next, before the others", onclick: () => queueDo(it, "first") }, "↑") : null,
+            live.indexOf(it) > -1 && live.indexOf(it) < live.length - 1 ? h("button", { class: "btn small", "aria-label": "Do this after everything else", title: "Do this after everything else", onclick: () => queueDo(it, "last") }, "↓") : null,
+            h("button", { class: "btn small danger", "aria-label": "Cancel this request", title: it.kind === "transcribe" ? "Take these pages out of line. Pages not yet transcribed stay untranscribed." : "Call this off", onclick: () => queueDo(it, "cancel") }, "Cancel"))); })));
 }
+/* A time left that does not jump about. Every estimate shown goes through here, by a key for the work it is of.
+   The raw figure (time gone / steps done x steps left) swings: it climbs while a step runs and drops when the step
+   ends, and one slow or fast step moves it a lot. So the end time is kept, not the time left: between two steps
+   the clock simply runs down; when a step ends (`done` changed) the end time moves half way to the new figure;
+   where no step count is given, it follows the new figures slowly (about ten seconds to take one in). Work that
+   runs past its end time shows a second or two left until the next step tells more. */
+const etaMem = new Map();
+function steady(key, left, done) {
+  if (left == null || !isFinite(left)) { etaMem.delete(key); return null; }
+  const now = Date.now(), raw = now + left * 1000, m = etaMem.get(key);
+  if (!m || now - m.seen > 120000) { etaMem.set(key, { end: raw, done, seen: now }); return left; }
+  if (done !== undefined) { if (done !== m.done) { m.end += (raw - m.end) * (m.steps ? 0.5 : 0.8); m.done = done; m.steps = (m.steps || 0) + 1; } }
+  else m.end += (raw - m.end) * (1 - Math.exp(-(now - m.seen) / 10000));
+  m.seen = now;
+  if (etaMem.size > 200) etaMem.delete(etaMem.keys().next().value);
+  return Math.max(1, (m.end - now) / 1000);
+}
+function queueDur(sec) { return sec < 50 ? `${Math.max(1, Math.round(sec))} s` : sec < 3300 ? `${Math.max(1, Math.round(sec / 60))} min` : `${Math.floor(sec / 3600)} h ${String(Math.round(sec % 3600 / 60)).padStart(2, "0")} min`; }
+function queueClock(sec) { const d = new Date(Date.now() + sec * 1000), t = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }); return d.toDateString() === new Date().toDateString() ? t : `${d.toLocaleDateString(undefined, { weekday: "short" })} ${t}`; }
 
 function guard() {
   /* Each screen asks for one of these when it opens. alive() turns false the moment another screen is opened,
@@ -199,6 +319,15 @@ function fmtDur(sec) {
 }
 const fmtWhen = t => new Date(t * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
+/* The whole queue paused or let go, from any screen: beside the model in the top bar. Paused, the model finishes the
+   call it is on (a page, one part of an index, one step of other work) and starts nothing new, in any document. */
+function holdBtn(engine, redraw) {
+  const held = S.heldAt && Date.now() - S.heldAt < 4000 ? S.held : !!(engine && engine.held);
+  return h("button", { class: "btn holdbtn" + (held ? " on" : ""), "aria-pressed": String(held), "aria-label": held ? "The queue is paused. Let it go on" : "Pause the queue",
+    title: held ? "The queue is paused: nothing new is started, in any document. Click to let it go on." : "Pause the queue: the model finishes what it is on and starts nothing new, in any document, until you let it go on.",
+    onclick: async () => { try { await api("POST", "/api/queue/hold", { on: !held }); S.held = !held; S.heldAt = Date.now(); } catch (e) { toast(e.message); } if (redraw) redraw(); } },
+    svg(held ? "M5 3.2v9.6l8-4.8z" : "M5 3v10M11 3v10", 14), h("span", {}, held ? "Resume queue" : "Pause queue"));
+}
 function engineChip(engine) {
   /* The model, in the toolbar: a small button that reads "Model", with an animated mark for what it is doing and a
      gear that turns when the pointer is on it, since it opens the model settings. It always takes the same space,
@@ -211,7 +340,8 @@ function engineChip(engine) {
   const ms = engine && engine.managed ? engine.managed.state : "";
   const kind = { nomodel: "warn", waiting: "warn", cooling: "cool", starting: "spin", connecting: "spin", working: "busy" }[st]
     || (be.mode === "managed" && ms !== "running" ? "off" : "ready");
-  const word = { warn: st === "nomodel" ? "No model yet" : "Not reachable", cool: "Cooling", spin: "Starting", busy: "Working", off: "Off", ready: "Ready" }[kind];
+  const heldNow = S.heldAt && Date.now() - S.heldAt < 4000 ? S.held : !!(engine && engine.held);
+  const word = heldNow && (kind === "ready" || kind === "busy") ? (kind === "busy" ? "Finishing" : "Paused") : { warn: st === "nomodel" ? "No model yet" : "Not reachable", cool: "Cooling", spin: "Starting", busy: "Working", off: "Off", ready: "Ready" }[kind];
   const say = { nomodel: (engine && engine.message) || "No model is set up yet. Pages wait until one is.",
     waiting: "The model cannot be reached. " + ((engine && engine.message) || "") + " Pages continue as soon as it answers.",
     cooling: (engine && engine.message) || "Paused to cool.", starting: (engine && engine.message) || "Starting the model.",
@@ -584,6 +714,43 @@ async function viewSettings() {
         h("button", { class: "btn", disabled: u.busy, onclick: () => upSet("/api/update/check") }, "Look now"),
         u.found ? h("button", { class: "btn primary", onclick: () => upSet("/api/update/open", { what: u.found.asset ? "asset" : "page" }) }, u.found.asset ? "Download " + u.found.version : "Open its page") : null));
   }
+  /* The marking of work in progress: chosen here, shown at once on a sample page, a sample section and a line of the
+     scan (the samples wear the very class the app uses), and kept a moment after the last change. */
+  let animSave = null;
+  function setAnim(patch) {
+    S.app.anim = Object.assign({}, S.app.anim, patch); applyAnim(S.app.anim); draw();
+    clearTimeout(animSave); animSave = setTimeout(async () => { try { const r = await api("POST", "/api/settings", { anim: S.app.anim }); S.app.anim = r.anim; } catch (e) { toast(e.message); } }, 400);
+  }
+  function animCard() {
+    const a = S.app.anim || {}, COLORS = [["#7C3AED", "Violet"], ["#1F5FD1", "Blue"], ["#0F766E", "Teal"], ["#15803D", "Green"], ["#B45309", "Amber"], ["#C81E1E", "Red"], ["#BE185D", "Pink"], ["#334155", "Slate"]];
+    const still = a.style === "still", sp = +a.speed || 1;
+    return h("div", { class: "card ancard" },
+      h("div", { class: "caps" }, "Work in progress animation"),
+      h("div", { class: "hint keep" }, "The ring drawn round a page, a section or the scan while the model is working on it."),
+      h("div", { class: "anbody" },
+        h("div", { class: "anform" },
+          h("div", { class: "anlab", id: "anst" }, "Style"),
+          h("div", { class: "anstyles", role: "radiogroup", "aria-labelledby": "anst" }, (S.app.anim_styles || Object.keys(ANIM_NAMES)).map(k =>
+            h("button", { class: "anstyle" + (a.style === k ? " on" : ""), role: "radio", "aria-checked": String(a.style === k), "data-k": k, title: ANIM_NAMES[k][1], onclick: () => setAnim({ style: k }) },
+              h("span", { class: "anchip orbit", "data-anim": k }), h("span", {}, ANIM_NAMES[k][0])))),
+          h("div", { class: "anlab", id: "anco" }, "Colour"),
+          h("div", { class: "ancolors", role: "radiogroup", "aria-labelledby": "anco" },
+            COLORS.map(([c, nm]) => h("button", { class: "answ" + ((a.color || "").toUpperCase() === c ? " on" : ""), role: "radio", "aria-checked": String((a.color || "").toUpperCase() === c), "aria-label": nm, title: nm, "data-k": c, style: `--c:${c}`, onclick: () => setAnim({ color: c }) })),
+            h("label", { class: "anpick", title: "Any other colour" }, h("input", { type: "color", value: a.color || "#7C3AED", "aria-label": "Any other colour", oninput: e => setAnim({ color: e.target.value.toUpperCase() }) }), "Other…")),
+          h("label", { class: "anlab", for: "ansp" }, "Speed"),
+          h("div", { class: "anrange" }, h("span", { class: "hint keep" }, "Slow"),
+            h("input", { id: "ansp", type: "range", min: -2, max: 2, step: 0.25, disabled: still, value: Math.log2(sp), "aria-valuetext": sp.toFixed(2) + " times", oninput: e => setAnim({ speed: +Math.pow(2, +e.target.value).toFixed(2) }) }),
+            h("span", { class: "hint keep" }, "Fast"), h("b", { class: "anval" }, still ? "–" : "×" + (sp >= 1 ? sp.toFixed(sp % 1 ? 1 : 0) : sp.toFixed(2)))),
+          h("div", { class: "anlab", id: "anwt" }, "Weight"),
+          h("div", { class: "seg anwt", role: "radiogroup", "aria-labelledby": "anwt" }, [["thin", "Thin"], ["medium", "Medium"], ["bold", "Bold"]].map(([k, nm]) =>
+            h("button", { class: a.weight === k || (!a.weight && k === "medium") ? "on" : "", role: "radio", "aria-checked": String(a.weight === k), onclick: () => setAnim({ weight: k }) }, nm))),
+          h("div", {}), h("div", {}, h("button", { class: "btn link small", onclick: () => setAnim({ style: "beads", color: "#7C3AED", speed: 1, weight: "medium" }) }, "Back to the original"))),
+        h("div", { class: "anstage", "aria-label": "Preview", role: "img" },
+          h("div", { class: "anlab" }, "Preview"),
+          h("div", { class: "ansec orbit" }, h("b", {}, "Chapter 2"), h("div", { class: "anpages" }, [1, 2, 3].map(k => h("span", { class: "anpg", "data-k": k }, h("i", {}), h("i", {}), h("i", { class: "s" }))))),
+          h("div", { class: "anrow" }, h("span", { class: "anpg big orbit" }, h("i", {}), h("i", {}), h("i", {}), h("i", { class: "s" })), h("span", { class: "anpg big dark orbit" }, h("i", {}), h("i", {}), h("i", { class: "s" }))),
+          h("div", { class: "hint keep" }, "A section, a page, and a page photographed dark."))));
+  }
   async function saveName(v) { try { S.app = await api("POST", "/api/settings", { user_name: v }); } catch (e) { toast(e.message); } }
 
   function facts(caps) {
@@ -673,6 +840,7 @@ async function viewSettings() {
         updatesCard(),
         modelCard(),
         tempCard(),
+        animCard(),
         h("details", { class: "adv", open: open }, h("summary", {}, "Advanced"),
           h("div", { class: "in" },
             h("label", { class: "check" }, h("input", { type: "checkbox", checked: !!adv.auto_transcribe, onchange: e => saveAdv({ auto_transcribe: e.target.checked }) }),
@@ -790,12 +958,13 @@ async function viewLibrary() {
         h("label", { class: "sr", for: "search" }, "Search documents"),
         h("input", { id: "search", type: "search", value: S.search, placeholder: "Search documents", style: "flex:0 1 260px;min-height:34px",
                      oninput: e => { S.search = e.target.value; draw(); } }),
+        h("span", { class: "tgrow" }),                      // the queue, the model and Import stand at the right
         queueN ? h("button", { class: "btn" + (Q.open ? " on" : ""), "aria-expanded": String(Q.open), title: "What is in line for the model: change the order, or call something off", onclick: () => queueToggle(draw) }, `Queue · ${queueN}`) : null,
-        engineChip(engine),
+        holdBtn(engine, draw), engineChip(engine),
         h("button", { class: "btn primary", onclick: () => picker.click() }, "Import"), picker),
       queueBox(""),
       h("div", { class: "body wrap" },
-        h("div", { class: "main" }, h("div", { class: "inner" },
+        h("div", { class: "main" }, h("div", { class: "inner full" },
           h("h2", { class: "big" }, "Documents"),
           updateCard(),
           modelCard(),
@@ -812,7 +981,7 @@ async function viewLibrary() {
                 h("span", { class: "pic" }, h("img", { src: coverUrl(d), alt: "", loading: "lazy", draggable: "false" }),
                   d.active > 0 ? h("span", { class: "bar", role: "img", "aria-label": `${d.ready} of ${d.pages} pages transcribed` }, h("span", { style: `width:${Math.round(100 * d.ready / Math.max(1, d.pages))}%` })) : null),
                 h("b", {}, d.name),
-                h("span", { class: "meta" }, d.active > 0 && d.eta != null ? fmtDur(d.eta) + " left" : plural(d.pages, "page") + (d.sections ? ` \u00b7 ${plural(d.sections, "section")}` : "")),
+                h("span", { class: "meta" }, d.active > 0 && d.eta != null ? fmtDur(steady("lib:" + d.id, d.eta)) + " left" : plural(d.pages, "page") + (d.sections ? ` \u00b7 ${plural(d.sections, "section")}` : "")),
                 s.pill),
               confirmId === d.id
                 ? h("span", { class: "del on" }, h("button", { class: "btn small danger", onclick: () => remove(d.id) }, "Delete"), h("button", { class: "btn small", onclick: () => { confirmId = null; draw(); } }, "Cancel"))
@@ -846,6 +1015,40 @@ function pageLegend(pages) {
   const count = {};
   pages.forEach(p => { const k = pageLabel(p).kind; count[k] = (count[k] || 0) + 1; });
   return h("div", { class: "legend" }, KINDS.filter(([k]) => count[k]).map(([k, word]) => h("span", { class: "lg s-" + k, "data-k": k }, h("i", {}), `${count[k]} ${word}`)));
+}
+/* A page's state under its picture: in words where they fit, and where they do not, as a symbol (with the count, for
+   lines to review) instead of words cut short. Whether they fit is measured after drawing (fitCaps) and remembered by
+   page, so the next drawing is right at once. */
+const STATE_ICO = { flag: "M4 14V2.5M4 3h8l-2 3 2 3H4", checked: "M3 8.5l3.2 3.2L13 4.5", ready: "M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3M5.5 8h5M5.5 10.5h5",
+  reading: "M2.5 13.5l1-3.6L11 2.4l2.6 2.6-7.5 7.5zM9.6 3.8l2.6 2.6", checking: "M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zM10.3 10.3l3.2 3.2",
+  err: "M8 2.5 14 13H2zM8 6.5v3M8 11.2v.3", new: "M8 3a5 5 0 1 0 0 10A5 5 0 0 0 8 3z", waiting: "M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM8 5v3.2l2 1.3" };
+const capTight = new Map();
+function stateCap(n, l) {
+  const was = capTight.get(n), short = l.kind === "flag" ? String(parseInt(l.text, 10) || "") : "";
+  return h("span", { class: "pst" + (was && was.text === l.text && was.tight ? " tight" : ""), "data-n": n, "data-text": l.text, title: l.text },
+    svg(STATE_ICO[l.kind] || STATE_ICO.waiting, 14), short ? h("em", { class: "short" }, short) : null, h("em", { class: "full" }, l.text));
+}
+let capCtx = null, capFont = "", capWide = new Map();
+function fitCaps() {
+  /* Everything is read first and written after: a class changed between two measurements would have the browser lay
+     the whole list out again for every page (which is what made dragging the list's width slow in a long document). */
+  const all = document.querySelectorAll(".prow .pn .pst"); if (!all.length) return;
+  const first = all[0].querySelector("em.full") || all[0], grid = !!all[0].closest(".plist.grid");
+  const font = getComputedStyle(first).font, cs = getComputedStyle(all[0]), pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+  capCtx = capCtx || document.createElement("canvas").getContext("2d");
+  if (font !== capFont) { capFont = font; capWide = new Map(); }
+  capCtx.font = font;
+  const todo = [];
+  for (const sp of all) {
+    const w = sp.clientWidth; if (!w) continue;
+    const text = sp.getAttribute("data-text") || "";
+    let need = capWide.get(text); if (need == null) { need = capCtx.measureText(text).width + 2; capWide.set(text, need); }
+    const room = grid ? w - pad : sp.closest(".prow").getBoundingClientRect().right - sp.parentElement.getBoundingClientRect().left - 10;
+    const tight = need > room;
+    capTight.set(+sp.getAttribute("data-n"), { text, tight });
+    if (sp.classList.contains("tight") !== tight) todo.push([sp, tight]);
+  }
+  for (const [sp, tight] of todo) sp.classList.toggle("tight", tight);
 }
 function pageLabel(p) {
   const flags = p.lines.filter(l => l.status === "flag").length;
@@ -975,9 +1178,24 @@ async function viewReview(id, pageArg, tabArg) {
     stMeasure = stMeasure || document.createElement("canvas").getContext("2d");
     stMeasure.font = ta ? getComputedStyle(ta).font : '13px ui-monospace, "SF Mono", Menlo, Consolas, monospace';
     const longest = Math.max(0, ...String(text || "").split("\n").map(l => stMeasure.measureText(l.replace(/\t/g, "  ")).width));
-    return Math.round(Math.max(320, Math.min(longest + 9 + 34 + 2 + 20 + 22, Math.max(320, window.innerWidth - 560))));
+    return Math.round(Math.max(440, Math.min(longest + 9 + 34 + 2 + 20 + 22, Math.max(440, window.innerWidth - 560))));      // (440: the Sections row with its two buttons on one line)
   }
-  const railW = () => stOpen ? stWidth() : (pinned ? 250 : 34);
+  /* The index opens as wide as its longest line asks, so that every section and summary is read whole on one line
+     (up to what the window can give: only then is a title cut short). */
+  let tocMemo = { key: "", w: 320 };
+  function tocWidth() {
+    const parts = railParts(), key = window.innerWidth + "|" + parts.map(p => p.level + p.label + p.from + "-" + p.to).join("\n");
+    if (tocMemo.key === key) return tocMemo.w;
+    stMeasure = stMeasure || document.createElement("canvas").getContext("2d");
+    const fam = getComputedStyle(document.body).fontFamily;
+    let longest = 0;
+    parts.forEach(p => { stMeasure.font = `${p.level === 1 && p.named ? 700 : 500} 13px ${fam}`; const lab = stMeasure.measureText(p.label).width;
+      stMeasure.font = `400 13px ${fam}`; const rg = stMeasure.measureText(p.from === p.to ? String(p.from) : `${p.from}–${p.to}`).width;
+      longest = Math.max(longest, [0, 8, 20, 32][p.level] + lab * 1.03 + 6 + rg + 6 + 6 + 8 + 2); });
+    tocMemo = { key, w: Math.round(Math.max(320, Math.min(longest + 12 + 16 + 4, Math.max(320, window.innerWidth - 420)))) };      // (320: the head with Pin and Edit in words)
+    return tocMemo.w;
+  }
+  const railW = () => stOpen ? stWidth() : (railOpen() ? tocWidth() : 34);
   const maxTw = () => Math.max(300, window.innerWidth - railW() - (hideScan ? 300 : pw + 9 + 300) - 9);
   const colsFor = w => w < 246 ? 1 : Math.floor((w - 18 + 8) / 118);      // cards only once two of full width fit: narrower ones would not hold their labels
   const maxPw = () => Math.max(MINPW, window.innerWidth - railW() - (hideText ? 0 : Math.min(tw, 640) + 9) - 300);
@@ -994,10 +1212,21 @@ async function viewReview(id, pageArg, tabArg) {
     const hd = sizing && sizing.hold, list = root.querySelector(".plist"), row = hd && list && list.querySelector(`.prow[data-page="${hd.page}"]`);
     if (row) list.scrollTop += (row.getBoundingClientRect().top - list.getBoundingClientRect().top) - hd.top;
   }
+  /* Dragging a divider: the pane is given its new width at once, straight on the element (the browser lays it out again,
+     which is quick), and the screen is drawn again only when the pointer rests for a moment and when it lets go. Drawing
+     everything again at every move of the pointer took a twentieth of a second or more with a long list of entities
+     or pages, which is what made the divider trail behind the hand. */
+  let sizeRaf = 0, sizeLater = 0;
+  const sizeShow = () => { sizeRaf = 0; if (!sizing) return;
+    if (sizing.which === "text") { const el = root.querySelector(".pane.text"); if (el) el.style.flex = `0 0 ${tw}px`; }
+    else { const el = root.querySelector(".pcol"); if (el) el.style.flexBasis = pw + "px"; }
+    holdPage();
+    clearTimeout(sizeLater); sizeLater = setTimeout(() => { if (sizing && alive()) { draw(); holdPage(); } }, 90); };
   const sizeMove = e => { if (!sizing) return;
-    if (sizing.which === "text") { const w = Math.round(Math.max(300, Math.min(maxTw(), sizing.w - (e.clientX - sizing.x)))); if (w !== tw) { tw = w; fitW = 0; draw(); holdPage(); } return; }
-    const w = Math.round(Math.max(MINPW, Math.min(maxPw(), sizing.w + e.clientX - sizing.x))); if (w !== pw) { pw = w; draw(); holdPage(); } };
-  const sizeUp = () => { if (!sizing) return; const was = sizing; sizing = null; document.body.classList.remove("sizing"); try { localStorage.setItem("traslado.pw", String(pw)); localStorage.setItem("traslado.tw", String(tw)); } catch (e) { /* fine */ } saveView(); draw(); sizing = was; holdPage(); sizing = null; };
+    if (sizing.which === "text") { const w = Math.round(Math.max(300, Math.min(maxTw(), sizing.w - (e.clientX - sizing.x)))); if (w === tw) return; tw = w; fitW = 0; }
+    else { const w = Math.round(Math.max(MINPW, Math.min(maxPw(), sizing.w + e.clientX - sizing.x))); if (w === pw) return; pw = w; }
+    if (!sizeRaf) sizeRaf = requestAnimationFrame(sizeShow); };
+  const sizeUp = () => { if (!sizing) return; clearTimeout(sizeLater); if (sizeRaf) { cancelAnimationFrame(sizeRaf); sizeRaf = 0; } const was = sizing; sizing = null; document.body.classList.remove("sizing"); try { localStorage.setItem("traslado.pw", String(pw)); localStorage.setItem("traslado.tw", String(tw)); } catch (e) { /* fine */ } saveView(); draw(); sizing = was; holdPage(); sizing = null; };
   const saveView = () => { try { localStorage.setItem("traslado.view." + id, JSON.stringify({ n })); } catch (e) { /* fine */ } };
   let wallN = 0;
   function wallCols() {
@@ -1020,7 +1249,9 @@ async function viewReview(id, pageArg, tabArg) {
     ["Excluding an area", [["Click", "Place a corner"], ["Enter or double-click", "Close the shape"], ["Backspace", "Take the last corner back"], ["Alt", "Place or drag a corner without snapping"]]]];
   let pageMarks = true;                                       // the pages coloured by their state
   try { pageMarks = localStorage.getItem("traslado.pagemarks") !== "0"; } catch (e) { /* no storage here */ }
-  let marks = true, helpOn = !!S.helpOn, docOpen = !!S.cfgDocOpen;      // line-status highlighting; the settings' help texts; the document card
+  let stInfo = !!S.stInfo;      // the index editor's notes on how an entry is written: folded until asked for
+  let structOn = true; try { structOn = localStorage.getItem("traslado.struct") !== "0"; } catch (x) { /* fine */ }      // the index's titles shown in the transcription
+  let marks = true, docOpen = !!S.cfgDocOpen;      // line-status highlighting; the settings' help texts; the document card
   try { marks = localStorage.getItem("traslado.marks") !== "0"; } catch (e) { /* no storage here */ }
   let blockText = S.blockText !== false;                     // page text is the usual view; line by line on request                             // the transcription as running text instead of a list of lines
   let drag = null, region = null, noteDraft = null, dragged = 0;     // a box being drawn on the scan; the marked area and what was read in it
@@ -1030,10 +1261,21 @@ async function viewReview(id, pageArg, tabArg) {
   async function load() { take(await api("GET", `/api/docs/${id}`)); n = Math.min(n, doc.pages.length || 1); }
   const page = () => doc.pages[n - 1];
   const flagsOn = p => p.lines.filter(l => l.status === "flag");
-  const sections = () => doc.outline.sections || [];
+  // (while the model works on the index, what it has found so far is shown as it grows, in place of the sections there were)
+  /* The pages whose text the model is reading just now, for work other than transcription (the index, summaries,
+     entities, categories, tagging, a question): the page list marks them, a whole section by its box. */
+  function readingNow() {
+    const out = new Set(), o = doc.outline || {};
+    if (o.state === "working" && o.reading) for (let q = o.reading.from; q <= o.reading.to; q++) out.add(q);
+    Object.values(doc.jobs || {}).forEach(j => { if (j.state === "working" && Array.isArray(j.reading)) j.reading.forEach(q => out.add(q)); });
+    return out;
+  }
+  const outlineLive = () => (doc.outline.state === "working" || doc.outline.state === "queued") && Array.isArray(doc.outline.live);
+  const sections = () => (outlineLive() ? doc.outline.live : doc.outline.sections) || [];
   function firstSel() { const p = page(); const f = flagsOn(p)[0]; sel = f ? f.id : (p.lines[0] ? p.lines[0].id : null); }
   function goPage(q, t) {
     /* another page of the same document: change what is shown in place, so the page list and the panes stay put */
+    pageNoteOpen = false; focusArm = false; nb.page.saving = false; nb.page.name = ""; nb.page.title = ""; nb.page.from = ""; nb.page.arm = ""; nb.page.q = ""; nb.page.libOpen = false;
     if (t) { tab = t; S.reviewTab = t === "ask" ? "text" : t; }
     // a page opened by hand while the model is on another one: stop following it (the setting is not changed)
     if (!byModel && follow && sum.active > 0 && q !== n && !(engine && engine.doc === id && engine.page === q)) follow = false;
@@ -1253,7 +1495,7 @@ async function viewReview(id, pageArg, tabArg) {
     if (which !== "scan") { const e = root.querySelector(".lr.sel, .w.sel"); if (e) e.scrollIntoView({ block: "nearest" }); }
     if (which !== "text") { const e = root.querySelector(".band.sel"); if (e) e.scrollIntoView({ block: "nearest" }); }
   }
-  async function reread() { try { await saveNote(); take(await api("POST", `/api/docs/${id}/pages/${n}/reread`)); sel = null; region = null; draw(); } catch (e) { toast(e.message); } }
+  async function reread() { try { await saveDocNote(); await saveNote(); take(await api("POST", `/api/docs/${id}/pages/${n}/reread`)); sel = null; region = null; draw(); } catch (e) { toast(e.message); } }
 
   // ---- masks: areas of the scan painted over before the page is read (the facing page of a book, a stamp, a later note)
   async function setMasks(list, say) {
@@ -1343,10 +1585,7 @@ async function viewReview(id, pageArg, tabArg) {
       h("div", { class: "hint" }, total ? `${plural(total, "figure")} found: engravings, maps, drawings and the like, each framed on the scan with its caption.`
         : "Engravings, maps, drawings and photographs on the pages are found as each page is transcribed, and framed on the scan with their captions."),
       h("div", { class: "hint" }, "A caption printed with a picture is used as it is. Otherwise the model writes one from the picture and the text of its page and the pages before it."),
-      h("div", { class: "row", style: "gap:8px" },
-        h("button", { class: "btn small", disabled: going || !ready, title: "Look for pictures on every transcribed page (pages transcribed before figures were looked for have none yet)",
-                      onclick: () => startJob({ kind: "figures" }) }, going ? (j.total ? `Finding: ${j.done} of ${j.total} pages…` : "In line…") : (total ? "Find them again" : "Find the figures")),
-        j && j.state === "error" ? h("span", { class: "hint", style: "color:var(--red-ink)" }, j.error) : null));
+      jobLine("figures", "Finding the figures"));
   }
   function surveyField() {
     /* The model looks at a few sample pages and says what kind of document this is. Before each page is first
@@ -1362,10 +1601,7 @@ async function viewReview(id, pageArg, tabArg) {
         [`${W[sv.writing] || sv.writing}`, sv.two_pages ? `${sv.two_pages} with two pages in one picture` : null, sv.facing_strip ? `${sv.facing_strip} with a strip of the facing page` : null,
          sv.columns > 1 ? `up to ${sv.columns} columns` : null, sv.margin_notes ? `${sv.margin_notes} with notes in the margins` : null, sv.footnotes ? `${sv.footnotes} with footnotes` : null,
          sv.turned ? `${sv.turned} not upright as photographed` : null, sv.pictures ? `${plural(sv.pictures, "picture")}` : null].filter(Boolean).join("; ") + ".") : null,
-      h("div", { class: "row", style: "gap:8px" },
-        h("button", { class: "btn small", disabled: going || !doc.pages.length, title: "The model looks at up to six pages, one small picture at a time, and describes them: kind of writing, which way up, two pages in one picture, columns, notes. It is used where Traslado's own check was unsure.",
-                      onclick: () => startJob({ kind: "survey", count: 6 }) }, going ? (j.total ? `Looking: ${j.done} of ${j.total} pages…` : "In line…") : (sv ? "Look over it again" : "Have the model look over the document")),
-        j && j.state === "error" ? h("span", { class: "hint", style: "color:var(--red-ink)" }, j.error) : null));
+      jobLine("survey", "Looking over the document"));
   }
   async function turnPage(deg) {
     try { take(await api("POST", `/api/docs/${id}/pages/${n}/turn`, { deg })); } catch (e) { toast(e.message); return; }
@@ -1404,12 +1640,21 @@ async function viewReview(id, pageArg, tabArg) {
 
   // ---- reading a marked part of the page again, and notes for the model
   const noteNow = () => noteDraft != null ? noteDraft : (page().note || "");
+  // the notes to the model for the whole document (options.notes), and whether the box for this page's own notes is shown
+  let noteScope = S.noteScope === "page" ? "page" : "doc";      // which note the box in Transcription controls is writing
+  let docNoteDraft = null, pageNoteOpen = false, focusArm = false, bare = !!S.scanBare;
+  const docNoteNow = () => docNoteDraft != null ? docNoteDraft : (doc.options.notes || "");
+  async function saveDocNote() {
+    if (docNoteDraft == null || docNoteDraft.trim() === (doc.options.notes || "")) { docNoteDraft = null; return; }
+    const v = docNoteDraft.trim(); docNoteDraft = null;
+    await patch({ options: { notes: v } });
+  }
   async function saveNote() {
     if (noteDraft == null || noteDraft.trim() === (page().note || "")) { noteDraft = null; return; }
     const v = noteDraft; noteDraft = null;
     take(await api("PATCH", `/api/docs/${id}/pages/${n}`, { note: v }));
   }
-  async function keepNotes(list) { try { S.app = await api("POST", "/api/settings", { saved_notes: list }); } catch (e) { toast(e.message); } draw(); }
+  async function keepNotes(list) { try { S.app = await api("POST", "/api/settings", { saved_notes: list.map(x => typeof x === "string" ? { name: "", text: x } : x) }); } catch (e) { toast(e.message); } draw(); }
   function addToNote(text) {
     const cur = noteNow().trim();
     if (cur.includes(text)) return;
@@ -1447,6 +1692,19 @@ async function viewReview(id, pageArg, tabArg) {
     el.hidden = false;
     el.style.cssText = `left:${Math.min(b.x0, b.x1) / 10}%;top:${Math.min(b.y0, b.y1) / 10}%;width:${Math.abs(b.x1 - b.x0) / 10}%;height:${Math.abs(b.y1 - b.y0) / 10}%`;
   }
+  /* The lines of writing a box on the scan runs over: a line counts when the box covers its middle, or two fifths of its
+     height, and reaches into it from the side. */
+  function boxHits(box) {
+    return page().lines.filter(l => { if (l.top == null) return false; const x0 = l.left != null ? l.left : 15, x1 = l.right != null ? l.right : 985, mid = (l.top + l.bottom) / 2;
+      const over = Math.min(box.y1, l.bottom) - Math.max(box.y0, l.top);
+      return box.x1 > x0 && box.x0 < x1 && ((mid >= box.y0 && mid <= box.y1) || over >= 0.4 * Math.max(1, l.bottom - l.top)); }).map(l => l.id);
+  }
+  // while the box is dragged: the lines it has taken in so far are framed on the scan and marked in the text, as they come and go
+  function liveHits() {
+    const on = drag && drag.on && !focusArm ? new Set(boxHits({ x0: Math.min(drag.x0, drag.x1), y0: Math.min(drag.y0, drag.y1), x1: Math.max(drag.x0, drag.x1), y1: Math.max(drag.y0, drag.y1) }).map(String)) : new Set();
+    root.querySelectorAll(".sheet .band").forEach(b => b.classList.toggle("inbox", on.has(String(b.__k != null ? b.__k : b.getAttribute("data-k")))));
+    root.querySelectorAll(".flow .w[data-line], .lines .lr[data-k]").forEach(w => w.classList.toggle("inbox", on.has(w.getAttribute("data-line") || w.getAttribute("data-k"))));
+  }
   const onDown = e => { if (e.button !== 0) return;
     if (poly) { e.preventDefault(); polyClick(e); return; }
     if (maskSel != null) { maskSel = null; editPts = null; draw(); }
@@ -1459,7 +1717,7 @@ async function viewReview(id, pageArg, tabArg) {
     const began = !drag.on;
     drag.on = true; [drag.x1, drag.y1] = sheetPoint(e);
     e.preventDefault(); if (began) draw();                   // the selected line's box steps aside while an area is drawn
-    showDrag();
+    showDrag(); liveHits();
   };
   const onUp = () => {
     if (nodeDrag) { const moved = nodeDrag.moved; nodeDrag = null; guide = null; dragged = Date.now(); if (moved) saveEdit(); else draw(); return; }
@@ -1469,32 +1727,199 @@ async function viewReview(id, pageArg, tabArg) {
     dragged = Date.now();                                    // the click that ends a drag must not select a line
     const box = { x0: Math.round(Math.min(d.x0, d.x1)), y0: Math.round(Math.min(d.y0, d.y1)), x1: Math.round(Math.max(d.x0, d.x1)), y1: Math.round(Math.max(d.y0, d.y1)) };
     if (box.x1 - box.x0 < 15 || box.y1 - box.y0 < 8) { draw(); return; }
+    if (!focusArm) {
+      /* The usual drag: the lines of writing the box runs over are selected, and shown selected in the transcription (the
+         other way round from selecting text there, which frames its lines on the scan). */
+      const hit = boxHits(box);
+      if (hit.length) { if (hideText) { hideText = false; S.hideText = false; fitW = 0; } if (tab !== "text") { tab = "text"; S.reviewTab = "text"; }
+        editing = null; lineSel = new Set(); textSel = hit.length > 1 ? hit : []; sel = hit[0]; draw(); reveal("text");
+        /* In the page text, the lines are selected as a selection made there by hand would be (the browser's own selection
+           over them), when they follow one another; lines that do not (a box over one of two columns) keep the marking. */
+        const fe = flowEl(), all = page().lines.map(l => l.id), i0 = all.indexOf(hit[0]), run = hit.every((v, k) => all[i0 + k] === v);
+        if (fe && run) { const a = fe.querySelector(`[data-line="${hit[0]}"]`), z = fe.querySelector(`[data-line="${hit[hit.length - 1]}"]`);
+          if (a && z) { fe.focus({ preventScroll: true }); const r = document.createRange(); r.setStart(a, 0); r.setEnd(z, z.childNodes.length);
+            const sn = window.getSelection(); sn.removeAllRanges(); sn.addRange(r); } } }
+      else draw();
+      return;
+    }
+    // "Focus on area" was pressed first: this box is a part of the page to transcribe again
+    focusArm = false;
     region = { box, busy: false, lines: null, removed: [], error: "" };
     tab = "config"; S.reviewTab = "config";
     draw();
   };
+  /* A box of notes to the model, used for the whole document and for one page. The same widget does both: what is
+     typed, the prompts switched on from the library (each shown in full in a colour of its own, so that everything
+     the model is given can be read), keeping what is typed in the library under a short name, and the library
+     itself: switch a prompt on or off, load one to edit it, or delete it. */
+  const NB_COLORS = ["#7C3AED", "#0E7490", "#B45309", "#BE185D", "#15803D", "#1D4ED8", "#9A3412", "#4D7C0F"], PRESET_COLORS = { esp: "#0F766E", abbr: "#A21CAF" };
+  const nb = { doc: { q: "", saving: false, name: "", title: "", from: "", arm: "", busy: false, wide: new Set() }, page: { q: "", saving: false, name: "", title: "", from: "", arm: "", busy: false, wide: new Set() } };
+  const abbrNow = () => typeof doc.options.abbr === "boolean" ? doc.options.abbr : (!!doc.options.period && doc.options.abbrev !== "keep");
+  const library = () => (S.app.saved_notes || []).map(x => typeof x === "string" ? { name: x.split(/\s+/).slice(0, 4).map(w => w[0]).join("").toUpperCase(), text: x } : x);
+  function notesBox(c) {
+    const st = nb[c.key], say = e => toast(e.message), lib = library(), parts = c.parts(), typed = c.text().trim();
+    // (the two notes Traslado comes with: for the document they are its own two switches; for a page they are notes like any other)
+    const taken = x => !!(c.taken && c.taken(x));
+    const built = [{ key: "esp", name: "ESP", title: "Early modern Spanish hand", text: (S.app.presets || {}).esp || "" }, { key: "abbr", name: "ABBR", title: "Abbreviations", text: (S.app.presets || {}).abbr || "" }].filter(x => x.text);
+    const colorOf = t => { const pre = built.find(x => x.text === t); return pre ? PRESET_COLORS[pre.key] : NB_COLORS[Math.max(0, lib.findIndex(x => x.text === t)) % NB_COLORS.length]; };
+    const same = lib.find(x => x.name.toLowerCase() === (st.name || "").trim().toLowerCase());
+    const kept = lib.find(x => x.text === typed);
+    // (a note loaded from the library is being worked on: Save writes it back, Save as keeps it and makes another)
+    if (st.from && !lib.some(x => x.name === st.from)) st.from = "";
+    const src = st.from ? lib.find(x => x.name === st.from) : null;
+    const label = x => x.title ? `${x.name} · ${x.title}` : x.name;
+    const save = async () => {
+      const title = (st.title || "").trim();
+      const name = (st.name || "").trim() || (title || typed).split(/\s+/).slice(0, 4).map(w => w[0]).join("").toUpperCase();
+      if (same && same.text !== typed && st.arm !== "over:" + name) { st.arm = "over:" + name; draw(); return; }      // a note of that abbreviation is there: asked once more
+      st.arm = ""; st.name = ""; st.title = ""; st.saving = false; st.from = name;
+      await keepNotes([Object.assign({ name, text: typed }, title ? { title } : {})].concat(lib.filter(x => x.name.toLowerCase() !== name.toLowerCase())));
+    };
+    // the note that was loaded, written back with what is typed now (its abbreviation and name stay)
+    const saveBack = async () => { if (!src) return; await keepNotes(lib.map(x => x === src ? Object.assign({}, x, { text: typed }) : x)); };
+    const suggest = async () => { st.busy = true; draw(); try { const r = await api("POST", "/api/notes/name", { text: typed }); st.name = r.abbr || st.name; st.title = r.name || st.title; st.arm = ""; } catch (e) { toast(e.message); } st.busy = false; draw(); };
+    const toggle = async x => { const on = parts.some(q => q.text === x.text);
+      // switched on while it is open in the box: the box lets go of it (emptied, unless it holds changes not yet saved, which stay as a custom note)
+      if (!on && st.from === x.name) { st.from = ""; st.saving = false; st.arm = ""; if (typed === x.text) { c.setDraft(""); try { await c.save(); } catch (e) { say(e); } } }
+      try { await c.setParts(on ? parts.filter(q => q.text !== x.text) : parts.concat([Object.assign({ name: x.name, text: x.text }, x.title ? { title: x.title } : {})])); } catch (e) { say(e); } draw(); };
+    const load = async x => { if (typed && typed !== x.text && st.arm !== "load:" + x.name) { st.arm = "load:" + x.name; draw(); return; }      // something is typed: asked once more before it is replaced
+      st.arm = ""; st.from = x.name; st.saving = false; st.name = ""; st.title = "";
+      try { if (parts.some(q => q.text === x.text)) await c.setParts(parts.filter(q => q.text !== x.text));      // (in the box to be changed: no longer also added as it was)
+        c.setDraft(x.text); await c.save(); } catch (e) { say(e); }
+      draw(); };
+    const q = (st.q || "").trim().toLowerCase(), hit = (nm, tx, ti) => !q || (nm + " " + (ti || "") + " " + tx).toLowerCase().includes(q);
+    const presets = c.presets ? [["esp", "ESP", "Early modern Spanish hand: period spelling kept exactly, never modernised", !!doc.options.period, v => patch({ options: { period: v, abbr: abbrNow() } })],
+                                 ["abbr", "ABBR", "Abbreviations expanded, the added letters in [brackets]", abbrNow(), v => patch({ options: { abbr: v } })]].filter(([_k, nm, what]) => hit(nm, what)) : [];
+    const shown = lib.filter(x => hit(x.name, x.text, x.title));
+    // ---- the library: always there, in a panel of its own, a short list that scrolls, with a box to search it
+    const libOpen = !c.sub || !!st.libOpen;
+    const libPanel = h("div", { class: "nbpanel nbl" + (c.sub ? (libOpen ? "" : " shut") : " top") + (c.scope === "page" ? " forpage" : ""), "data-k": "nbl" + c.key },
+      // (for a page the library is folded to its name and the bookshelf until that is clicked)
+      c.sub ? h("button", { class: "nblibhd nbfold", "aria-expanded": String(libOpen), title: libOpen ? "Fold the library" : "Open the library to pick notes for this page", onclick: () => { st.libOpen = !libOpen; draw(); } },
+                svg(ICO_SHELF, 16), h("b", {}, "Note Library"), h("span", { class: "hint keep" }, String(lib.length + built.length)), h("span", { class: "grow" }), h("span", { class: "chev" }, libOpen ? "▾" : "▸"))
+            : h("div", { class: "nblibhd" }, svg(ICO_SHELF, 16), h("b", {}, "Note Library"), 
+                h("input", { class: "nbq", type: "search", value: st.q || "", placeholder: "Search the library", "aria-label": "Search the note library", oninput: e => { st.q = e.target.value; draw(); }, onkeydown: e => e.stopPropagation() })),
+      c.sub && libOpen ? h("input", { class: "nbq", type: "search", value: st.q || "", placeholder: "Search the library", "aria-label": "Search the note library", oninput: e => { st.q = e.target.value; draw(); }, onkeydown: e => e.stopPropagation() }) : null,
+      !libOpen ? null : h("div", { class: "nblib" + (c.sub ? " mini" : "") },
+        presets.map(([k, nm, what, on, set]) => h("div", { class: "nbrowl preset", "data-k": "pre" + k, style: `--c:${PRESET_COLORS[k]}` },
+          h("label", { class: "check" }, h("input", { type: "checkbox", checked: on, onchange: e => set(e.target.checked).then(draw, say) }), h("b", { class: "nbtag" }, nm)),
+          h("span", { class: "nbwhat", title: what }, what), h("span", { class: "hint keep" }, "built in"))),
+        c.presets ? null : built.filter(x => hit(x.name, x.text, x.title)).map(x => { const dup = taken(x);
+          return h("div", { class: "nbrowl preset" + (dup ? " dup" : ""), "data-k": "pre" + x.key, style: `--c:${PRESET_COLORS[x.key]}`, title: dup ? "Already in the document wide notes" : null },
+            h("label", { class: "check" }, h("input", { type: "checkbox", disabled: dup, checked: dup || parts.some(p => p.text === x.text), onchange: () => toggle(x) }), h("b", { class: "nbtag" }, x.name)),
+            h("span", { class: "nbwhat", title: x.text }, h("b", {}, x.title), " · ", x.text), h("span", { class: "hint keep" }, dup ? "in the document's" : "built in")); }),
+        shown.map(x => h("div", { class: "nbrowl" + (src === x ? " cur" : "") + (taken(x) ? " dup" : ""), "data-k": "lib" + x.name, style: `--c:${NB_COLORS[lib.indexOf(x) % NB_COLORS.length]}`, title: taken(x) ? "Already in the document wide notes" : null },
+          h("label", { class: "check" }, h("input", { type: "checkbox", disabled: taken(x), checked: taken(x) || parts.some(p => p.text === x.text), onchange: () => toggle(x) }), h("b", { class: "nbtag" }, x.name)),
+          h("span", { class: "nbwhat", title: x.text }, x.title ? [h("b", {}, x.title), " · "] : null, x.text),
+          h("button", { class: "btn link small" + (st.arm === "load:" + x.name ? " danger" : ""), title: "Put this note in the box below to change it", onclick: () => load(x) }, st.arm === "load:" + x.name ? "Replace what is typed?" : "Edit"),
+          h("button", { class: "btn link small danger", "aria-label": `Delete ${x.name} from the library`, onclick: () => keepNotes(lib.filter(z => z !== x)) }, "Delete"))),
+        !presets.length && !shown.length && (c.presets || !built.some(x => hit(x.name, x.text, x.title))) ? h("div", { class: "hint keep", style: "padding:4px 2px" }, q ? "Nothing in the library matches." : "Nothing has been kept yet. Write a custom note below and save it to the library to use it again.") : null));
+    /* From the top: the library in a panel of its own; a pipe from it to the custom note; the custom note; a second
+       pipe; and at the end the notes as the model is given them, set like a page. One wire for each library note that
+       is switched on runs from the library's list straight through the custom note's panel (which keeps a margin for
+       them) to the page, and the custom note sends a thick wire of its own down beside them. */
+    const wires = (c.presets ? [doc.options.period ? PRESET_COLORS.esp : null, abbrNow() ? PRESET_COLORS.abbr : null].filter(Boolean) : []).concat(parts.map(x => colorOf(x.text)));
+    /* All in whole pixels, from the left edge of the column: the conduit starts at 22 and holds, inside 1px walls and
+       8px of room, the wires (3px, 4px apart) and then a place for the custom note's own wire (6px). */
+    const nw = wires.length, forpage = c.scope === "page" ? " forpage" : "";
+    const LANE = 22, laneW = 1 + 8 + (nw ? nw * 7 - 4 + 6 : 0) + 6 + 8 + 1, ownX = LANE + laneW - 1 - 8 - 6, pl = LANE + laneW + 10 - 2;
+    const frame = h("div", { class: "field nbox nbcust" + forpage, "data-k": "nb" + c.key, style: `padding-left:${pl}px` },
+      h("div", { class: "row nbrow", style: "gap:6px" },
+        h("label", { for: c.id, class: "nbttl" }, "Custom Note"),
+
+        src && !st.saving ? h("span", { class: "nbfrom", style: `--c:${NB_COLORS[lib.indexOf(src) % NB_COLORS.length]}`, title: `Loaded from the library: ${label(src)}` }, "editing ", h("b", {}, label(src))) : null,
+        h("span", { class: "grow" }),
+        st.saving ? null
+        : src ? [h("button", { class: "btn small primary", disabled: !typed || src.text === typed, title: `Write what is typed back to ${src.name} in the library`, onclick: () => saveBack().catch(say) }, src.text === typed ? "Saved" : "Save"),
+                 h("button", { class: "btn small", disabled: !typed, title: "Keep this as another note in the library, under an abbreviation and name of its own", onclick: () => { st.saving = true; st.arm = ""; st.name = ""; st.title = ""; draw(); setTimeout(() => { const e = document.getElementById(c.id + "abbr"); if (e) e.focus(); }, 30); } }, "Save as…"),
+                 h("button", { class: "btn link small", title: "Stop working on the loaded note and empty the box", onclick: () => { st.from = ""; c.setDraft(""); c.save().then(draw, say); } }, "Close")]
+        : [typed ? h("button", { class: "btn link small", onclick: () => { c.setDraft(""); st.arm = ""; c.save().then(draw, say); } }, "Clear") : null,
+           h("button", { class: "btn small", disabled: !typed || !!kept, title: kept ? `Kept in the library as ${kept.name}` : "Keep this note in the library, to use on other pages and documents", onclick: () => { st.saving = true; st.arm = ""; draw(); setTimeout(() => { const e = document.getElementById(c.id + "abbr"); if (e) e.focus(); }, 30); } },
+             kept ? `In the library · ${kept.name}` : "Save to library")]),
+      st.saving ? h("div", { class: "row nbsave", style: "gap:6px" },
+        h("input", { class: "nbname", id: c.id + "abbr", type: "text", maxlength: 24, value: st.name || "", placeholder: "Abbr.", "aria-label": "An abbreviation for this note: a few letters", title: "An abbreviation to find this note by: one to four letters (more if you like)",
+                     oninput: e => { st.name = e.target.value; st.arm = ""; }, onchange: () => draw(), onkeydown: e => { e.stopPropagation(); if (e.key === "Enter") { e.preventDefault(); st.name = e.target.value; save().catch(say); } else if (e.key === "Escape") { st.saving = false; st.arm = ""; draw(); } } }),
+        h("input", { class: "nbtitle", id: c.id + "title", type: "text", maxlength: 60, value: st.title || "", placeholder: "Name of this note", "aria-label": "A name for this note", title: "A name in plain words, shown beside the abbreviation",
+                     oninput: e => { st.title = e.target.value; }, onkeydown: e => { e.stopPropagation(); if (e.key === "Enter") { e.preventDefault(); st.title = e.target.value; save().catch(say); } else if (e.key === "Escape") { st.saving = false; st.arm = ""; draw(); } } }),
+        h("button", { class: "btn small", disabled: st.busy || !typed, title: "Have the model suggest an abbreviation and a name", onclick: suggest }, st.busy ? "…" : h("i", { style: "font-style:normal;color:var(--accent)" }, "✦"), " Suggest"),
+        h("button", { class: "btn small " + (st.arm.startsWith("over:") ? "danger" : "primary"), onclick: () => save().catch(say) }, st.arm.startsWith("over:") ? `Replace “${same ? same.name : st.name}”?` : "Save"),
+        h("button", { class: "btn link small", onclick: () => { st.saving = false; st.arm = ""; draw(); } }, "Cancel")) : null,
+      // (the input, and from the middle of its left side its own wire: out to the conduit, round a corner and down to the page)
+      h("div", { class: "nbta", "data-k": "ta" }, h("span", { class: "nbownw" + (typed ? "" : " none"), "data-k": "own", "aria-hidden": "true", style: `left:${ownX - pl - 2}px;width:${pl + 2 - ownX}px` }),
+      h("textarea", { id: c.id, rows: c.sub ? 2 : 3, "data-fit": "1", maxlength: 800, value: c.text(), placeholder: c.placeholder,
+                      // (drawn again at every keystroke, so the buttons that save the note come alive as soon as there is something to save)
+                      oninput: e => { c.setDraft(e.target.value); st.arm = ""; draw(); }, onchange: () => c.save().then(draw, say) })),
+      c.extra || null);
+    // ---- the notes as they are sent: the document's, then this page's, each piece in the colour it has in the library
+    const P = S.app.presets || {}, LEAD = S.app.leads || {}, OWN = "#1F5FD1", OWNP = "#0F766E";
+    const seg = (k, tag, text, col, own) => h("div", { class: "nbseg" + (own ? " own" : ""), "data-k": k, style: `--c:${col}` }, h("span", { class: "nbsegtag" }, tag), h("div", { class: "nbsegtx" }, text));
+    const dTyped = docNoteNow().trim(), pTyped = noteNow().trim(), dParts = doc.options.parts || [], pParts = page().parts || [];
+    const rules = [doc.options.period && P.esp ? seg("esp", "ESP · Early modern Spanish hand", P.esp, PRESET_COLORS.esp) : null, abbrNow() && P.abbr ? seg("abbr", "ABBR · Abbreviations", P.abbr, PRESET_COLORS.abbr) : null].filter(Boolean);
+    const said = (typed, list, col, pre) => (typed ? [seg(pre + "own", "Custom note", typed, col, true)] : []).concat(list.map((x, i) => seg(pre + i, x.name ? label(x) : "Note", x.text, colorOf(x.text))));
+    const dSaid = said(dTyped, dParts, OWN, "d"), pSaid = said(pTyped, pParts, OWNP, "p"), empty = !rules.length && !dSaid.length && !pSaid.length;
+    const sheet = h("div", { class: "nbdoc" + forpage, "data-k": "nbdoc" },
+      h("div", { class: "nbsheet", style: window.__sheetH ? `height:${window.__sheetH}px` : null, tabindex: 0, role: "group", "aria-label": `The notes as the model is given them with page ${n}` },
+        h("div", { class: "nbshd" }, h("span", { class: "nbstitle" }, "Notes sent to the transcription model")),
+        empty ? h("p", { class: "nbnone" }, "No notes. The model is given Traslado's own instructions only.") : null,
+        rules.length || dSaid.length ? [h("h4", {}, "For the whole document"), rules, dSaid.length ? [h("p", { class: "nblead" }, LEAD.doc || ""), dSaid] : null] : null,
+        pSaid.length ? [h("h4", {}, `For page ${n} only`), h("p", { class: "nblead" }, LEAD.page || ""), pSaid] : null));
+    // which note is being written, in a row of its own over everything that follows it
+    const scopeRow = h("div", { class: "nbscoperow", "data-k": "nbscope" },
+h("div", { class: "seg nbscope", role: "group", "aria-label": "Which note is being written" },
+          [["doc", "Document Wide Note", (doc.options.notes || "").trim() || (doc.options.parts || []).length || doc.options.period || abbrNow()], ["page", "Page Specific Note", (page().note || "").trim() || (page().parts || []).length]].map(([k, lab, has]) =>
+            h("button", { class: (c.scope === k ? "on " : "") + "s" + k, "aria-pressed": String(c.scope === k), title: k === "doc" ? "Notes given to the model with every page of this document" : `Notes given to the model with page ${n} only, after the document wide notes`,
+                          onclick: () => { if (noteScope === k) return; noteScope = k; S.noteScope = k; draw(); setTimeout(() => { const e = document.getElementById(k === "page" ? "pnote" : "dnote"); if (e) e.focus(); }, 30); } },
+              lab, has ? h("i", { class: "has", title: "Has notes" }) : null))));
+    return [c.scope ? scopeRow : null, libPanel,
+      h("div", { class: "nbmid" + forpage, "data-k": "nbmid" },
+        h("div", { class: "nbgap", "data-k": "g1" }),
+        frame,
+        h("div", { class: "nbgap g2", "data-k": "g2" }),
+        // the conduit, from the library's panel through the custom note's to the page's; the wires in it; the custom note's own
+        h("span", { class: "nblane", "data-k": "lane", "aria-hidden": "true", style: `left:${LANE}px;width:${laneW}px` }),
+        nw ? h("span", { class: "nbthru", "data-k": "nbthru", "aria-hidden": "true", style: `left:${LANE + 9}px` }, wires.map((col, i) => h("i", { "data-k": "w" + i, style: `background:${col}` }))) : null,
+        null),
+      sheet];
+  }
+  const ICO_SHELF = "M2 13.5h12M3.5 13.5V4.5h2.2v9M5.7 13.5V6h2.2v7.5M9 13.3 7.9 5.6l2.1-.4 1.2 7.8M2 3h12";      // books on a shelf
+  const ICO_PAGE = "M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3M5.5 8h5M5.5 10.5h5M5.5 13h3";
+  const ICO_FOCUS = "M5.5 5.5h5v5h-5zM8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.2 3.2l1.3 1.3M12.8 3.2l-1.3 1.3M3.2 12.8l1.3-1.3M12.8 12.8l-1.3-1.3";      // a square with short strokes all round it
+  const ICO_EXCL = "M3 3h10v10H3zM3 3l10 10M13 3L3 13";        // a square crossed out
+  const armFocus = () => { if (hideScan) { hideScan = false; S.hideScan = false; fitW = 0; } if (poly) endPoly(false); focusArm = !focusArm && !region; if (region) region = null; draw(); };
   function againTab() {
-    const p = page(), saved = S.app.saved_notes || [], note = noteNow().trim();
-    const waiting = p.state !== "ready";
+    const p = page(), own = noteNow().trim(), o = doc.options;
+    const waiting = p.state !== "ready", showOwn = pageNoteOpen || !!own || (p.parts || []).length > 0;
+    const say = e => toast(e.message);
     return h("div", { class: "lines again" },
-      h("div", { class: "field" }, h("div", { class: "caps" }, "Masks"),
-        (p.masks || []).length ? h("div", { class: "masklist" }, p.masks.map((m, k) => h("div", { class: "row", "data-k": k, style: "gap:8px" },
-            h("span", { class: "mdot" + (m.by === "auto" ? " auto" : "") }), h("span", { class: "grow" }, maskName(m)),
-            h("button", { class: "btn link small", onclick: () => selectMask(k === maskSel ? -1 : k) }, k === maskSel ? "Done" : "Edit"),
-            h("button", { class: "btn link small danger", onclick: () => { maskSel = null; editPts = null; setMasks(p.masks.filter((_x, j) => j !== k)); } }, "Remove"))))
-          : h("div", { class: "hint keep" }, "Nothing on this page is masked."),
-        h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
-          h("button", { class: "btn small", onclick: findFold }, "Find the fold on this page"),
-          poly ? [h("button", { class: "btn small primary", disabled: poly.pts.length < 3, onclick: () => endPoly(true) }, "Finish the mask"), h("button", { class: "btn small", onclick: () => endPoly(false) }, "Cancel")]
-               : h("button", { class: "btn small", onclick: startPoly }, "Exclude an area")),
-        foldSay[n] ? h("div", { class: "foldsay", role: "status" }, foldSay[n]) : null,
-        h("div", { class: "hint" }, poly ? "Click on the scan to place each corner. Click the first corner again, double-click, or press Enter to close the shape; Backspace takes the last corner back, Esc cancels. Corners snap to the picture's edges and into line with other corners; hold Alt to place one freely."
-          : "Click a mask on the scan to select it, then drag its corners. Drag one of the small marks between two corners to make a new corner; double-click a corner to remove it. "),
-        h("div", { class: "hint" }, "A masked area is painted over before the model sees the page, so nothing in it is transcribed. A box dragged on the scan can also be made a mask (“Mask this area”). ",
-          doc.options.fold === "off" ? "Looking for a book's fold is switched off for this document (Transcription settings)." : "When the page is a book photographed open, the facing page beyond the fold is masked for you.")),
-      h("div", { class: "field" }, h("div", { class: "caps" }, "A part of the page"),
-        !region ? [h("div", { class: "hint keep" }, waiting ? "Available when the page has been transcribed." : "Drag a box on the scan to transcribe just that part again."), h("div", { class: "hint" }, "The model is shown only that part, enlarged, so it can look closely. What it writes is shown next to the lines it would replace, for you to choose.")]
-          : [h("div", { class: "row" }, h("span", { class: "grow" }, region.busy ? "Transcribing the marked area…" : (region.lines && region.lines.length ? "The model read this in the marked area:" : "An area is marked on the scan.")),
+      // ---- what the model is told: for the whole document, and (added with +) for this page only
+      // ---- what the model is told, and under it, joined to it by the tree, what it is then asked to do with this page
+      h("div", { class: "aibox tcbox" },
+      /* One box for both kinds of note: a switch on its title row says which is being written, for the whole document or
+         for this page only. The frame changes colour with it, and the library above shows what is switched on for that one. */
+      noteScope === "page"
+        ? notesBox({ key: "page", id: "pnote", label: "Notes to AI", note: `page ${n} only`, scope: "page",
+                     placeholder: "For example: the lower half is a list of names; the last three lines are in another hand",
+                     text: noteNow, setDraft: v => { noteDraft = v; }, save: saveNote, parts: () => page().parts || [],
+                     setParts: async list => { take(await api("PATCH", `/api/docs/${id}/pages/${n}`, { parts: list })); },
+                     // (what the document's notes already hold is not offered again for the page: the model would be told it twice)
+                     taken: x => (x.key === "esp" && !!doc.options.period) || (x.key === "abbr" && abbrNow()) || (doc.options.parts || []).some(q => q.text === x.text) })
+        : notesBox({ key: "doc", id: "dnote", label: "Notes to AI", presets: true, scope: "doc",
+                     placeholder: "For example: the hand writes long s; the marginal notes are by another writer; expand q with a bar as que",
+                     text: docNoteNow, setDraft: v => { docNoteDraft = v; }, save: saveDocNote, parts: () => doc.options.parts || [], setParts: list => patch({ options: { parts: list } }) }),
+        h("div", { class: "aiflow" + (noteScope === "page" ? " forpage" : "") },
+          h("div", { class: "airow big", "data-k": "page" }, h("div", { class: "grow" }, h("b", {}, `Page ${n}`), h("div", { class: "hint keep" }, about("reread", 1).replace(" · ", ""))),
+            h("button", { class: "aibtn " + (p.state === "ready" || p.state === "error" ? "redo" : "make"), title: p.lines && p.lines.length ? "Transcribes and checks the page from the start, with these notes. What is there now is replaced; decisions made on its lines are kept in the history." : "Transcribes and checks the page, with these notes",
+                          onclick: () => { focusArm = false; reread(); } }, svg(ICO_PAGE, 15), p.state === "ready" || p.state === "error" ? "Transcribe page" : "Start over"),
+            h("button", { class: "aibtn add" + (focusArm || region ? " on" : ""), "aria-pressed": String(focusArm || !!region), disabled: waiting, title: waiting ? "Available when the page has been transcribed" : "Transcribe one part of the page again: press this, then drag a box round it on the scan. The model is shown only that part, enlarged.", onclick: armFocus }, svg(ICO_FOCUS, 15), "Focus on area"),
+            poly ? [h("button", { class: "aibtn make", disabled: poly.pts.length < 3, onclick: () => endPoly(true) }, "Finish the area"), h("button", { class: "aibtn add", onclick: () => endPoly(false) }, "Cancel")]
+                 : h("button", { class: "aibtn add", title: "Leave an area out of the transcription: draw it corner by corner, and it is painted over before the model sees the page", onclick: () => { focusArm = false; startPoly(); } }, svg(ICO_EXCL, 15), "Exclude area")))),
+      h("div", { class: "ctlpanel" },
+      // ---- what can be done with the page: a part of it again, an area left out, or all of it again
+      poly || focusArm || region || (p.masks || []).length || foldSay[n] ? h("div", { class: "field" }, h("div", { class: "caps" }, poly || (p.masks || []).length ? "Excluded areas" : "Focus on area"),
+        poly ? h("div", { class: "hint keep" }, "Click on the scan to place each corner. Click the first corner again, double-click, or press Enter to close the shape; Backspace takes the last corner back, Esc cancels.")
+          : focusArm && !region ? h("div", { class: "hint keep" }, "Drag a box on the scan round the part to look at again.")
+          : null,
+        region ? [h("div", { class: "row" }, h("span", { class: "grow" }, region.busy ? "Transcribing the marked area…" : (region.lines && region.lines.length ? "The model read this in the marked area:" : "An area is marked on the scan.")),
               region.busy ? h("span", { class: "spinner" }) : null),
              region.error ? h("div", { class: "note", style: "margin:0" }, region.error) : null,
              region.lines && region.lines.length ? h("div", { class: "prop" }, region.lines.map(l => h("div", { class: l.role === "heading" ? "hd" : "" }, l.text))) : null,
@@ -1511,30 +1936,30 @@ async function viewReview(id, pageArg, tabArg) {
                region.lines && region.lines.length
                  ? h("button", { class: "btn", disabled: region.busy, onclick: readRegion }, "Transcribe it again")
                  : h("button", { class: "btn primary", disabled: region.busy, onclick: readRegion }, "Transcribe this area"),
-               h("button", { class: "btn", disabled: region.busy, title: "Paint this area over, so nothing in it is transcribed", onclick: () => setMasks((p.masks || []).concat([Object.assign({}, region.box, { by: "user" })])) }, "Mask this area"),
+               h("button", { class: "btn", disabled: region.busy, title: "Paint this area over, so nothing in it is transcribed", onclick: () => setMasks((p.masks || []).concat([Object.assign({}, region.box, { by: "user" })])) }, "Exclude this area"),
                h("button", { class: "btn", disabled: region.busy || waiting, title: "This area is a picture: it is framed, given a caption (the one printed with it, else one from the model) and exported with the text",
                              onclick: async () => { const b = region.box; if (await figAct({ action: "add", box: b })) { region = null; toast("Marked as a figure."); draw(); } } }, "It is a figure"),
-               h("button", { class: "btn link small", onclick: () => { region = null; draw(); } }, "Clear the box"))]),
-      h("div", { class: "field" }, h("div", { class: "caps" }, "Line positions only"),
-        h("div", { class: "row" }, h("span", { class: "grow hint" }, "Finds where each line sits on the scan again, with the text as it is now. The text detector only: nothing is transcribed again and the model is not asked."),
-          h("button", { class: "btn", disabled: p.state !== "ready" || !p.lines.length, onclick: async () => {
-            try { const r = await api("POST", `/api/docs/${id}/rebox`, { pages: [n] }); take(r); toast(`${r.reboxed[n] || 0} of ${page().lines.length} lines located with confidence.`); } catch (e) { toast(e.message); } draw(); } }, "Locate the lines again"))),
-      h("div", { class: "field" },
-        h("label", { for: "pnote" }, "Instructions for transcription model"),
-        h("textarea", { id: "pnote", rows: 3, maxlength: 800, value: noteNow(), placeholder: "For example: the hand writes long s; the marginal notes are by another writer; expand q with a bar as que",
-                        oninput: e => { noteDraft = e.target.value; }, onchange: () => saveNote().then(draw, e => toast(e.message)) }),
-        h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
-          h("button", { class: "btn small", disabled: !note || saved.includes(note), onclick: () => keepNotes([note].concat(saved)) }, saved.includes(note) ? "In the instruction library" : "Save to instruction library"),
-          note ? h("button", { class: "btn link small", onclick: () => { noteDraft = ""; saveNote().then(draw, e => toast(e.message)); } }, "Clear") : null)),
-      saved.length ? h("div", { class: "field" }, h("div", { class: "caps" }, "Instruction library · click to add"),
-        h("div", { class: "notes" }, saved.map(t => h("span", { class: "nchip", "data-k": t },
-          h("button", { class: "add", title: "Add to this page's note", onclick: () => addToNote(t) }, t),
-          h("button", { class: "del", "aria-label": "Remove this from the instruction library", title: "Remove from the list", onclick: () => keepNotes(saved.filter(x => x !== t)) }, "×"))))) : null,
-      h("div", { class: "field" },
-        h("div", { class: "row" }, h("button", { class: "btn primary", onclick: reread }, p.state === "ready" || p.state === "error" ? "Transcribe the whole page again" : "Start the transcription over"),
-          h("span", { class: "hint keep" }, about("reread", 1).replace(" · ", ""))),
-        h("div", { class: "hint" }, "Transcribes and checks the page from the start, with these instructions. Decisions made on its lines are kept in the history, not on the new transcription.")),
-      p.state !== "ready" && p.state !== "error" ? h("div", { class: "hint" }, "This page is being transcribed. Changing the note starts it over with the new note.") : null);
+               h("button", { class: "btn link small", onclick: () => { region = null; focusArm = false; draw(); } }, "Clear the box"))] : null,
+        (p.masks || []).length ? [region || focusArm ? h("div", { class: "caps", style: "margin-top:6px" }, "Excluded areas") : null,
+          h("div", { class: "masklist", title: "An excluded area is painted over before the model sees the page. Click one on the scan to select it, then drag its corners." }, p.masks.map((m, k) => h("div", { class: "row", "data-k": k, style: "gap:8px" },
+            h("span", { class: "mdot" + (m.by === "auto" ? " auto" : "") }), h("span", { class: "grow" }, maskName(m)),
+            h("button", { class: "btn link small", onclick: () => selectMask(k === maskSel ? -1 : k) }, k === maskSel ? "Done" : "Edit"),
+            h("button", { class: "btn link small danger", onclick: () => { maskSel = null; editPts = null; setMasks(p.masks.filter((_x, j) => j !== k)); } }, "Remove")))),
+          null] : null,
+        foldSay[n] ? h("div", { class: "foldsay", role: "status" }, foldSay[n]) : null) : null,
+      h("div", { class: "field" }, h("div", { class: "caps" }, "Domain specific masking"),
+        h("div", { class: "label" }, "Books"),
+        h("label", { class: "check", title: "When a page is a book photographed open, the strip of the facing page beyond the fold is painted over before transcription, so its words are not picked up. The masks are shown on the scan and listed above." }, h("input", { type: "checkbox", id: "fold", checked: (doc.options.fold || "auto") !== "off", onchange: async e => { await opt("fold", e.target.checked ? "auto" : "off"); draw(); } }),
+          h("span", {}, h("b", {}, "Mask occluded pages"))),
+        doc.pages.some(q => (q.masks || []).some(m => m.by === "auto")) ? h("div", { class: "row" }, h("button", { class: "btn small", onclick: () => docMasks("clear") }, "Remove the automatic masks")) : null,
+        foldDocSay ? h("div", { class: "foldsay", role: "status" }, foldDocSay) : null),
+      h("div", { class: "field" }, h("div", { class: "caps" }, "Text layout extraction"),
+        h("label", { class: "check", title: "Two pages or columns in one picture are each cut out and transcribed on their own, left to right, so no line is read across the gap. Off: the picture is transcribed in one go." }, h("input", { type: "checkbox", id: "colsopt", checked: (o.columns || "auto") !== "off", onchange: async e => { await opt("columns", e.target.checked ? "auto" : "off"); draw(); } }),
+          h("span", {}, h("b", {}, "Split columns into separate images")))),
+      h("div", { class: "field" }, h("div", { class: "caps" }, "Review settings"),
+        h("label", { class: "check", title: "After transcribing a page, the model reads it again against the scan and suggests corrections for you to accept or reject. That doubles the time a page takes; a small model can do it badly." }, h("input", { type: "checkbox", id: "checkopt", checked: (o.check || "on") !== "off", onchange: async e => { await opt("check", e.target.checked ? "on" : "off"); draw(); } }),
+          h("span", {}, h("b", {}, "Model auto review after transcription"))))),
+      p.state !== "ready" && p.state !== "error" ? h("div", { class: "hint keep" }, "This page is being transcribed. Changing the notes starts it over with the new notes.") : null);
   }
   async function setChecked(v) {
     const was = !!page().checked, at0 = n;
@@ -1659,10 +2084,10 @@ async function viewReview(id, pageArg, tabArg) {
     if (alive() && emDl && emDl.state === "done" && finding) findNow(finding.q);
   }
   function findLine() {
-    if (!finding) return null;
-    if (finding.state === "asking") return h("div", { class: "row jobline" }, h("span", { class: "spinner" }), h("span", { class: "grow" }, "Searching…"));
-    if (finding.state === "indexing") return h("div", { class: "row jobline" }, h("span", { class: "spinner" }),
-      h("span", { class: "grow" }, "Preparing this document for searching", finding.total ? ` · page ${Math.min(finding.total, finding.done + 1)} of ${finding.total}` : "", ". It is done once; later searches answer at once."));
+    if (!finding) { aiTrack("index", false); return null; }
+    const ix = aiTrack("index", finding.state === "indexing" || finding.state === "asking", finding.total, finding.done);
+    if (finding.state === "asking") return aiBar("Searching", ix.left, ix.t0, null);
+    if (finding.state === "indexing") return aiBar(["Preparing this document for searching", finding.total ? ` · page ${Math.min(finding.total, finding.done + 1)} of ${finding.total}` : "", ". It is done once; later searches answer at once."], ix.left, ix.t0, null);
     if (finding.error === "download") { const d = emDl || {}, pct = d.total ? Math.min(100, 100 * d.got / d.total) : 0;
       return h("div", { class: "note", style: "margin:0" },
         d.state === "working" ? [h("b", {}, `Downloading ${d.label}`), h("div", { class: "bar" }, h("span", { style: `width:${pct.toFixed(1)}%` })), h("div", { class: "hint" }, `${(d.got / 1e9).toFixed(2)} of ${(d.total / 1e9).toFixed(2)} GB`)]
@@ -1694,7 +2119,7 @@ async function viewReview(id, pageArg, tabArg) {
   const has = (re, text) => { re.lastIndex = 0; return re.test(text); };
   function shows(p) {
     if (fStatus.size && !fStatus.has(pageLabel(p).kind)) return false;
-    if (fTags.size && ![...fTags].every(t => (p.tags || []).includes(t))) return false;
+    if (fTags.size && ![...fTags].some(t => (p.tags || []).includes(t))) return false;      // tagged with any of the entities that are on
     if (fMeaning && hits() && !hits().some(x => x.page === p.n)) return false;
     const tt = textTerms();
     if (tt.hash.length) { const names = hashNames(); if (!tt.hash.every(g => hashMatch(p, g, names))) return false; }
@@ -1736,16 +2161,38 @@ async function viewReview(id, pageArg, tabArg) {
   }
   async function stopJob(kind) { try { take(await api("DELETE", `/api/docs/${id}/jobs/${kind}`)); } catch (e) { toast(e.message); } if (kind === "search" && found && found.source === "ask") fMeaning = false; draw(); }
   async function saveVocab(body) { try { take(await api("PUT", `/api/docs/${id}/vocab`, body)); } catch (e) { toast(e.message); } draw(); }
+  /* One look for every piece of work the model does for the document (categories, entities, tagging, the index's
+     sections, figures, the look over the document, an answer): a bar that fills with the time left counted down
+     inside it, a line saying what is being done, and Stop. */
+  const aiT0 = {}, aiPer = {};
+  function aiBar(text, left, t0, onStop, fin) {
+    const gone = (Date.now() - t0) / 1000;
+    // (finished: a full bar that says so, not a countdown that has run out)
+    if (fin) return h("div", { class: "aiprog fin" }, h("span", { class: "grow" }, h("div", { class: "abar", role: "progressbar", "aria-label": "Finished" }, h("span", { class: "fill full", style: "width:100%" }), h("b", {}, "Done"))));
+    return h("div", { class: "aiprog" },
+      h("span", { class: "grow" },
+        h("div", { class: "abar", role: "progressbar", "aria-label": "Time left", "data-t0": t0, "data-at": Date.now(), "data-left": left == null ? "" : left.toFixed(1) },
+          h("span", { class: "fill" + (left == null ? " idle" : ""), style: `width:${left == null ? 30 : Math.max(4, Math.min(97, 100 * gone / Math.max(1, gone + left))).toFixed(1)}%` }), h("b", {}, barText(left))),
+        h("div", { class: "hint keep" }, text)),
+      onStop ? h("button", { class: "btn small", onclick: onStop }, "Stop") : null);
+  }
+  function aiTrack(key, busy, steps, done) {
+    /* -> {t0, left} for a piece of work seen running: the time left from the steps done so far, else from what a
+       step took the last time this kind of work ran in this session */
+    if (!busy) { const t = aiT0[key]; if (t) { if (t.steps) aiPer[key] = (Date.now() - t.t) / 1000 / t.steps; delete aiT0[key]; } return null; }
+    const t = aiT0[key] = aiT0[key] || { t: Date.now() };
+    if (steps) t.steps = steps;
+    const gone = (Date.now() - t.t) / 1000;
+    return { t0: t.t, left: steady("ai:" + key + ":" + t.t, steps && done ? gone / done * (steps - done) : (steps && aiPer[key] ? Math.max(0, aiPer[key] * steps - gone) : null), done || 0) };
+  }
   function jobLine(kind, label) {
-    const j = job(kind);
-    if (!j || (j.state !== "queued" && j.state !== "working" && j.state !== "error")) return null;
-    if (j.state === "error") return h("div", { class: "note", style: "margin:0" }, j.error);
-    return h("div", { class: "row jobline" }, h("span", { class: "spinner" }),
-      h("span", { class: "grow" }, label, j.total ? ` · step ${Math.min(j.total, j.done + 1)} of ${j.total}` : " · waiting for the model"),
-      h("button", { class: "btn small", onclick: () => stopJob(kind) }, "Stop"));
+    const j = job(kind), busy = !!j && (j.state === "queued" || j.state === "working"), tr = aiTrack("job:" + kind, busy, j && j.total, j && j.done);
+    if (j && j.state === "error") return h("div", { class: "note", style: "margin:0" }, j.error);
+    if (!busy) return null;
+    return aiBar([label, j.total ? ` · step ${Math.min(j.total, j.done + 1)} of ${j.total}` : " · waiting for the model"], tr.left, tr.t0, () => stopJob(kind));
   }
   // ---- Ask the model: conversations. A question, the model's answer with what it rests on, and follow-ups
-  let askChat, askSeen = null, askRefs = new Set(), askSums = new Set(), askRefOpen = new Set(), askHits = new Set(), askFold = new Set(), askInfo = new Set(), askList = false, askT0 = null, askPer = 0;
+  let askChat = null, askSeen = null, askRefs = new Set(), askSums = new Set(), askRefOpen = new Set(), askHits = new Set(), askFold = new Set(), askInfo = new Set(), askT0 = null, askPer = 0, askView = "list", askEnter = false, askMenu = false, askRename = null, askUnseen = new Set();
   const flatText = t => String(t || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
   function askGo(pn, quote) {
     /* open the page a quote or a reference is on, the line a quote begins on selected; the conversation stays where it is scrolled */
@@ -1759,7 +2206,7 @@ async function viewReview(id, pageArg, tabArg) {
   const barText = left => left == null ? "working…" : left < 1.5 ? "almost done…" : (left < 60 ? `about ${Math.max(1, Math.round(left))} s left` : `about ${Math.floor(left / 60)}:${String(Math.round(left % 60)).padStart(2, "0")} left`);
   // the bars count down between redraws
   if (!window.__abarTick) window.__abarTick = setInterval(() => document.querySelectorAll(".abar").forEach(b => {
-    if (b.dataset.left === "") return;
+    if (b.dataset.left === "") return;                      // no estimate: the bar's own animation shows it is working
     const now = Date.now(), left = Math.max(0, +b.dataset.left - (now - +b.dataset.at) / 1000), gone = (now - +b.dataset.t0) / 1000;
     b.querySelector(".fill").style.width = Math.max(4, Math.min(97, 100 * gone / Math.max(1, gone + left))).toFixed(1) + "%"; b.querySelector("b").textContent = barText(left); }), 500);
   function askEnd(turn) {
@@ -1772,13 +2219,21 @@ async function viewReview(id, pageArg, tabArg) {
     // conversations: a question and the follow-ups asked after it, oldest turn first; the newest conversation first
     const by = {}; past.forEach(x => { (by[x.chat || x.id] = by[x.chat || x.id] || []).push(x); });
     const chats = Object.entries(by).map(([cid, turns]) => ({ id: cid, turns: turns.slice().sort((a, b) => a.t - b.t) })).map(c => Object.assign(c, { t: c.turns[c.turns.length - 1].t })).sort((a, b) => b.t - a.t);
-    if (askSeen) past.forEach(x => { if (!askSeen.has(x.id)) { askChat = x.chat || x.id; askFold.delete(x.id); askEnd(x.id); } });      // a turn that has just finished is shown, its references open
+    chats.forEach(c => { const first = c.turns.find(x => x.id === c.id) || c.turns[0]; c.title = first.title || c.turns[0].query; });
+    // an answer that has just come: shown at once in the conversation that is open on it (a new one becomes that
+    // conversation); anywhere else its card in the list gets a dot until the conversation is opened
+    if (askSeen) past.forEach(x => { if (askSeen.has(x.id)) return; const cid = x.chat || x.id;
+      if (askView === "chat" && (askChat === cid || (askChat == null && !x.chat))) { askChat = cid; askFold.delete(x.id); askEnd(x.id); } else askUnseen.add(cid); });
     askSeen = new Set(past.map(x => x.id));
-    if (askChat === undefined || (askChat && !by[askChat])) askChat = chats.length && !(busy && !j.chat) ? chats[0].id : null;
-    const cur = chats.find(c => c.id === askChat) || null, shown = found && found.source === "ask" ? found : null;
-    const forget = async c => { try { take(await api("DELETE", `/api/docs/${id}/searches/${c.id}`)); if (found && c.turns.some(x => x.id === found.id)) { found = null; fMeaning = false; } if (askChat === c.id) askChat = undefined; } catch (e) { toast(e.message); } draw(); };
+    if (askChat && !by[askChat]) { askChat = null; if (!(busy && !j.chat)) askView = "list"; }
+    const cur = askView === "chat" ? (chats.find(c => c.id === askChat) || null) : null, shown = found && found.source === "ask" ? found : null;
+    const openChat = c => { askChat = c.id; askView = "chat"; askEnter = true; askMenu = false; askRename = null; askUnseen.delete(c.id); askRefs = new Set(); askSums = new Set(); draw(); askEnd(); };
+    const toList = () => { askView = "list"; askChat = null; askEnter = true; askMenu = false; askRename = null; draw(); };
+    const forget = async c => { try { take(await api("DELETE", `/api/docs/${id}/searches/${c.id}`)); if (found && c.turns.some(x => x.id === found.id)) { found = null; fMeaning = false; } if (askChat === c.id) { askChat = null; askView = "list"; } askMenu = false; } catch (e) { toast(e.message); } draw(); };
+    const rename = async (c, title) => { askRename = null; askMenu = false; title = title.trim(); if (title && title !== c.title) { try { take(await api("PATCH", `/api/docs/${id}/searches/${c.id}`, { title })); } catch (e) { toast(e.message); } } draw(); };
     const quoteBox = (pn, q, key, cited) => h("button", { class: "aquote" + (cited ? " cited" : ""), "data-k": key, title: `Open page ${pn} at this passage`, onclick: () => askGo(pn, q) }, h("span", { class: "qm", "aria-hidden": "true" }, "“"), h("span", {}, q));
     const send = () => { if (busy) return; const q = askQ.trim(); if (!q) { toast("Type your question."); return; } askQ = ""; const box = document.getElementById("askq"); if (box) box.value = "";
+      if (askView !== "chat") { askView = "chat"; askChat = null; askEnter = true; }      // asked from the list: a new conversation, opened on its question
       startJob(Object.assign({ kind: "search", query: q }, cur ? { chat: cur.id } : {})); askEnd(); };
     const turnView = x => {
       const s = x.summary || null, hitOf = {}; x.hits.forEach(hh => { hitOf[hh.page] = hh; });
@@ -1787,7 +2242,9 @@ async function viewReview(id, pageArg, tabArg) {
       const points = s && s.points && s.points.length ? h("div", { class: "apoints" }, s.points.map((pt, pi) => {
         // one chip a page; what opens under the point is that page's summary when the page is cited, else the quotes cited from it
         const pages = []; pt.refs.forEach(r => { let g = pages.find(q => q.page === r.page); if (!g) pages.push(g = { page: r.page, whole: false, quotes: [] }); if (r.quote) g.quotes.push(r.quote); else g.whole = true; });
-        return h("div", { class: "apoint", "data-k": "pt" + pi },
+        // (a full reply comes in groups: the group's title stands over its first point, with how many it holds)
+        const head = pt.group && (pi === 0 || s.points[pi - 1].group !== pt.group) ? h("div", { class: "apgroup", "data-k": "gr" + pi }, h("b", {}, pt.group), h("span", {}, String(s.points.filter(q => q.group === pt.group).length))) : null;
+        return [head, h("div", { class: "apoint" + (pt.group ? " in" : ""), "data-k": "pt" + pi },
           h("div", { class: "aptext" }, pt.text, pages.map(g => { const key = `${x.id}:${pi}:${g.page}`, on = askRefs.has(key);
             return h("button", { class: "aref" + (on ? " on" : ""), "data-k": key, "aria-expanded": String(on), title: `What this rests on, from page ${g.page}`, onclick: () => { if (on) askRefs.delete(key); else askRefs.add(key); draw(); } }, `p. ${g.page}`); })),
           pages.filter(g => askRefs.has(`${x.id}:${pi}:${g.page}`)).map(g => { const hh = hitOf[g.page] || { quotes: [], why: "" }, key = `${x.id}:${pi}:${g.page}`, qs = hh.quotes || [], more = askSums.has(key);
@@ -1796,14 +2253,13 @@ async function viewReview(id, pageArg, tabArg) {
                 ? [h("button", { class: "asum", "aria-expanded": String(more), disabled: !qs.length, title: qs.length ? (more ? "Hide its quotes" : "Show the quotes this rests on") : "", onclick: () => { if (more) askSums.delete(key); else askSums.add(key); draw(); } },
                      qs.length ? h("span", { class: "chev" }, more ? "▾" : "▸") : null, h("span", {}, hh.why || `Page ${g.page}`)),
                    more ? qs.map((q, k) => quoteBox(g.page, q, key + "q" + k, g.quotes.includes(k + 1))) : null]
-                : g.quotes.map(k => qs[k - 1] ? quoteBox(g.page, qs[k - 1], key + "q" + k, false) : null)); })); })) : null;
+                : g.quotes.map(k => qs[k - 1] ? quoteBox(g.page, qs[k - 1], key + "q" + k, false) : null)); }))]; })) : null;
       const refs = x.hits.length ? h("div", { class: "arefs" + (refsOpen ? " open" : "") },
         h("div", { class: "arefhead" },
           h("button", { class: "arefttl", "aria-expanded": String(refsOpen), title: refsOpen ? "Collapse the references" : "Show the pages this rests on", onclick: () => { if (refsOpen) askRefOpen.delete(x.id); else askRefOpen.add(x.id); draw(); } },
             h("span", { class: "chev" }, refsOpen ? "▾" : "▸"), h("b", {}, `References · ${x.hits.length}`)),
           refsOpen ? h("div", { class: "arefacts" },
-            x.hits.length > 1 ? h("button", { class: "btn link small", onclick: () => { const mine = x.hits.map(hh => x.id + ":" + hh.page), any = mine.some(k => askHits.has(k)); mine.forEach(k => any ? askHits.delete(k) : askHits.add(k)); draw(); } }, x.hits.some(hh => askHits.has(x.id + ":" + hh.page)) ? "Hide quotes" : "Show quotes") : null,
-            h("button", { class: "btn link small", title: "Show only these pages in the page list", onclick: () => { if (shown && shown.id === x.id) { found = null; fMeaning = false; } else { found = { q: x.query, hits: x.hits, source: "ask", id: x.id }; fMeaning = true; } draw(); } }, shown && shown.id === x.id ? "All pages" : "Filter pages")) : null),
+            x.hits.length > 1 ? h("button", { class: "btn link small", onclick: () => { const mine = x.hits.map(hh => x.id + ":" + hh.page), any = mine.some(k => askHits.has(k)); mine.forEach(k => any ? askHits.delete(k) : askHits.add(k)); draw(); } }, x.hits.some(hh => askHits.has(x.id + ":" + hh.page)) ? "Hide quotes" : "Show quotes") : null) : null),
         refsOpen ? h("div", { class: "apages" }, x.hits.map(hh => { const hk = x.id + ":" + hh.page, open = askHits.has(hk), qs = hh.quotes || [];
           return h("div", { class: "apage" + (open ? " open" : ""), "data-k": hh.page, "aria-current": String(hh.page === n) },
             h("div", { class: "aprow" },
@@ -1834,36 +2290,70 @@ async function viewReview(id, pageArg, tabArg) {
     const stepsDone = j && j.total ? (j.writing ? j.total : j.done || 0) : 0;
     const left = !busy ? null : stepsDone ? gone / stepsDone * (j.total + 1 - stepsDone)
       : j.total ? (whole ? Math.max(0, whole - gone) : null) : (each ? Math.max(0, each - gone) : null);
-    const pending = busy && ((j.chat || null) === (cur ? cur.id : null)) ? h("div", { class: "turn", "data-k": "pending" },
+    const pending = busy && askView === "chat" && ((j.chat || null) === (cur ? cur.id : null)) ? h("div", { class: "turn", "data-k": "pending" },
       h("div", { class: "msg me" }, h("div", { class: "bub" }, j.query || "")),
       h("div", { class: "msg ai" }, h("div", { class: "bub wait" },
-        h("span", { class: "grow" },
-          h("div", { class: "abar", role: "progressbar", "aria-label": "Time left for this answer", "data-t0": askT0.t, "data-at": Date.now(), "data-left": left == null ? "" : left.toFixed(1) },
-            h("span", { class: "fill", style: `width:${left == null ? 8 : Math.max(4, Math.min(97, 100 * gone / Math.max(1, gone + left))).toFixed(1)}%` }), h("b", {}, barText(left))),
-          h("div", { class: "hint keep" }, j.writing ? "Writing the answer" : j.total ? `Reading the text · step ${Math.min(j.total, j.done + 1)} of ${j.total}` : (j.chat ? "Looking at the conversation so far" : "Waiting for the model"), j.asked ? ` · searching for “${j.asked}”` : "")),
-        h("button", { class: "btn small", onclick: () => stopJob("search") }, "Stop")))) : null;
-    return h("div", { class: "lines doctab askpanel chatmode" },
-      h("div", { class: "chatbar" },
-        cur ? h("button", { class: "btn small", disabled: busy, onclick: () => { askChat = null; draw(); const q = document.getElementById("askq"); if (q) q.focus(); } }, "+ New conversation") : h("b", { class: "caps" }, chats.length ? "New conversation" : ""),
-        h("span", { class: "grow" }),
-        chats.length ? h("button", { class: "btn small" + (askList ? " dark" : ""), "aria-expanded": String(askList), onclick: () => { askList = !askList; draw(); } }, `Conversations · ${chats.length}`) : null),
-      askList ? h("div", { class: "scard chatlist" }, chats.map(c => h("div", { class: "pastitem" + (c.id === askChat ? " open" : ""), "data-k": c.id },
-        h("div", { class: "row", style: "gap:8px" },
-          h("button", { class: "pasttog", "aria-pressed": String(c.id === askChat), title: "Open this conversation", onclick: () => { askChat = c.id; askList = false; askRefs = new Set(); askSums = new Set(); draw(); } }, h("span", { class: "q" }, c.turns[0].query)),
-          h("span", { class: "hint keep", style: "white-space:nowrap" }, `${c.turns.length > 1 ? plural(c.turns.length, "question") + " · " : ""}${when(c.t)}`),
-          h("button", { class: "vdel", "aria-label": "Forget this conversation", title: "Forget this conversation", onclick: () => forget(c) }, "×"))))) : null,
-      h("div", { class: "chat" }, cur ? cur.turns.map(turnView) : null, pending,
+        aiBar([j.writing ? "Writing the answer" : j.total ? `Reading the text · step ${Math.min(j.total, j.done + 1)} of ${j.total}` : (j.chat ? "Looking at the conversation so far" : "Waiting for the model"), j.asked ? ` · searching for “${j.asked}”` : ""],
+              left, askT0.t, () => stopJob("search")),
+        // the pages found so far, with what the model noted and quoted from each, as the steps end
+        (j.live || []).length ? h("div", { class: "arefs open sofar" },
+          h("div", { class: "arefhead" }, h("span", { class: "arefttl", style: "cursor:default" }, h("b", {}, `Found so far · ${plural(j.live.length, "page")}`))),
+          h("div", { class: "apages" }, j.live.map(hh => h("div", { class: "apage open", "data-k": hh.page, "aria-current": String(hh.page === n) },
+            h("div", { class: "aprow" }, h("span", { class: "aptog", style: "cursor:default" }, h("b", {}, `Page ${hh.page}`), h("span", { class: "why" }, hh.why || "")),
+              h("button", { class: "btn link small", onclick: () => askGo(hh.page) }, "Open")),
+            (hh.quotes || []).length ? h("div", { class: "apquotes" }, hh.quotes.map((q, k) => quoteBox(hh.page, q, "live" + hh.page + "q" + k, false))) : null)))) : null))) : null;
+    const composer = h("div", { class: "composer" },
+      h("textarea", { id: "askq", rows: 2, maxlength: 400, value: askQ, "aria-label": cur ? "A follow-up question" : "Your question", placeholder: askView === "chat" ? "Ask a follow-up…" : "Ask about this document…",
+                      oninput: e => { askQ = e.target.value; },
+                      onkeydown: e => { e.stopPropagation(); if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } else if (e.key === "Escape" && askView === "chat" && !e.target.value) toList(); } }),
+      h("button", { class: "btn primary send", disabled: busy || !sum.ready, title: "Send (Ctrl+Enter)", onclick: send }, busy ? "…" : "Ask"));
+    const enter = askEnter ? " enter" : ""; askEnter = false;
+    if (askView !== "chat") {
+      /* home: the conversations there are, newest first; the chat bar under them starts a new one */
+      const last = c => { const t = c.turns[c.turns.length - 1], sm = t.summary || {}; return sm.answer || (t.hits.length ? `${plural(t.hits.length, "page")} found.` : "No page matches."); };
+      return h("div", { class: "lines doctab askpanel chatmode" },
+        h("div", { class: "chat clist" + enter },
+          chats.length ? h("div", { class: "clhead" }, h("b", {}, "Conversations")) : null,
+          busy && !j.chat ? h("button", { class: "ccard", "data-k": "new", onclick: () => { askView = "chat"; askChat = null; askEnter = true; draw(); askEnd(); } },
+            h("span", { class: "ctop" }, h("b", {}, j.query || ""), h("span", { class: "cmeta" }, "now")), h("span", { class: "cprev" }, h("span", { class: "spinner" }), " Answering…")) : null,
+          chats.map(c => { const going = busy && j.chat === c.id;
+            return h("button", { class: "ccard" + (askUnseen.has(c.id) ? " unseen" : ""), "data-k": c.id, title: "Open this conversation", onclick: () => openChat(c) },
+              h("span", { class: "ctop" }, askUnseen.has(c.id) ? h("i", { class: "cdot", role: "img", "aria-label": "A new answer" }) : null, h("b", {}, c.title), h("span", { class: "cmeta" }, when(c.t))),
+              h("span", { class: "cprev" }, going ? [h("span", { class: "spinner" }), " Answering…"] : [last(c), c.turns.length > 1 ? ` · ${plural(c.turns.length, "question")}` : ""])); }),
+          !chats.length && !busy ? h("div", { class: "chatempty" }, "Ask a question about this document, or ask the model to find something in it.")
+            : h("div", { class: "clhint" }, "Type below to start a new conversation. Click a card to pick one up where you left it."),
+          j && j.state === "error" ? h("div", { class: "note", style: "margin:0" }, j.error) : null),
+        composer);
+    }
+    /* a conversation: a panel of its own, with the way back and its name over it */
+    const title = cur ? cur.title : (busy ? j.query || "New conversation" : "New conversation");
+    const pagesOf = cur ? [...new Map(cur.turns.flatMap(t => t.hits).map(hh => [hh.page, hh])).values()].sort((a, b) => a.page - b.page) : [];
+    const filtered = cur && shown && shown.id === cur.id;
+    return h("div", { class: "lines doctab askpanel chatmode", onkeydown: e => { if (e.key === "Escape" && askRename == null && !e.defaultPrevented) { e.stopPropagation(); if (askMenu) { askMenu = false; draw(); } else toList(); } } },
+      h("div", { class: "chathead" },
+        h("button", { class: "cback", "aria-label": "All conversations", title: "All conversations (Esc)", onclick: toList }, svg("M10 3 5 8l5 5", 16), "All"),
+        askRename != null && cur
+          ? h("input", { id: "chatname", class: "ctitle", type: "text", value: askRename, maxlength: 80, "aria-label": "Name of this conversation",
+              oninput: e => { askRename = e.target.value; }, onkeydown: e => { e.stopPropagation(); if (e.key === "Enter") e.target.blur(); else if (e.key === "Escape") { askRename = null; draw(); } },
+              onblur: e => { if (askRename != null) rename(cur, e.target.value); } })
+          : h("b", { class: "ctitle", title }, title),
+        cur ? h("span", { class: "cmenuwrap" },
+          h("button", { class: "cmore" + (askMenu ? " on" : ""), "aria-label": "Rename or forget this conversation", "aria-expanded": String(askMenu), onclick: () => { askMenu = !askMenu; draw(); } }, "···"),
+          askMenu ? h("div", { class: "cmenu", role: "menu" },
+            h("button", { role: "menuitem", onclick: () => { askMenu = false; askRename = cur.title; draw(); const x = document.getElementById("chatname"); if (x) { x.focus(); x.select(); } } }, "Rename"),
+            pagesOf.length ? h("button", { role: "menuitem", onclick: () => { askMenu = false; if (filtered) { found = null; fMeaning = false; } else { found = { q: cur.title, hits: pagesOf, source: "ask", id: cur.id }; fMeaning = true; } draw(); } },
+              filtered ? "Show all pages in the page list" : "Show its pages in the page list") : null,
+            h("div", { class: "csep" }),
+            h("button", { role: "menuitem", class: "danger", onclick: () => forget(cur) }, "Forget this conversation")) : null) : null),
+      h("div", { class: "chat" + enter, onclick: () => { if (askMenu) { askMenu = false; draw(); } } }, cur ? cur.turns.map(turnView) : null, pending,
         !cur && !pending ? h("div", { class: "chatempty" }, "Ask a question about this document, or ask the model to find something in it.") : null,
         j && j.state === "error" ? h("div", { class: "note", style: "margin:0" }, j.error) : null),
-      h("div", { class: "composer" },
-        h("textarea", { id: "askq", rows: 2, maxlength: 400, value: askQ, "aria-label": cur ? "A follow-up question" : "Your question", placeholder: cur ? "Ask a follow-up…" : "Ask about this document…",
-                        oninput: e => { askQ = e.target.value; }, onkeydown: e => { e.stopPropagation(); if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } } }),
-        h("button", { class: "btn primary send", disabled: busy || !sum.ready, title: "Send (Ctrl+Enter)", onclick: send }, busy ? "…" : "Ask")));
+      composer);
   }
 
   // ---- Keywords and entities: see (the plots), browse (the list), change (by hand, or with the model), tag
   const KWPAL = ["#5B8DEF", "#E8A33D", "#4CB782", "#D9647A", "#9B7BE0", "#3FB6C6", "#C98A5E", "#8FA838", "#E06FB8", "#7A8AA0", "#B5654A", "#5E6AD2"];
-  let kwMode = "view", kwSort = "order", kwGroup = false, kwCat = null, kwSel = null, newTypeName = "", newAbout = "", kwArm = "";
+  let kwMode = "view", kwSort = "order", kwGroup = false, kwCat = null, kwOn = new Set(), kwWide = new Set(), kwPaint = null, newTypeName = "", newAbout = "", kwArm = "";
   // a category's colour darkened enough to be read as text on white
   const kwInk = t => { const c = kwColor(t), n = parseInt(c.slice(1), 16), f = v => Math.round(v * 0.68).toString(16).padStart(2, "0"); return "#" + f(n >> 16) + f((n >> 8) & 255) + f(n & 255); };
   function dragRows(ev, listSel, key, done) {
@@ -1885,41 +2375,85 @@ async function viewReview(id, pageArg, tabArg) {
     onkeydown: e => { if (e.key === "ArrowUp" && k > 0) { e.preventDefault(); done(k, k - 1); } else if (e.key === "ArrowDown" && k < n - 1) { e.preventDefault(); done(k, k + 1); } } }, h("span", { "aria-hidden": "true" }, "⋮⋮"));
   const kwColor = t => KWPAL[Math.max(0, doc.vocab.types.indexOf(t)) % KWPAL.length];
   const kwVal = it => it.tagged || it.count || 0;
+  /* An entity switched on or off: in the chart, and as a filter of the page list (pages tagged with any entity that is on),
+     the same switch. An entity no page is tagged with yet is only shown in the chart: it would filter every page away. */
+  function kwSet(itId, v) {
+    if (v) { kwOn.add(itId); if (doc.pages.some(p => (p.tags || []).includes(itId))) fTags.add(itId); } else { kwOn.delete(itId); fTags.delete(itId); }
+  }
   function kwPlots(items) {
     /* two plots: how much there is of each type, and every entry by how many pages it is on */
     const types = doc.vocab.types.filter(t => items.some(x => x.type === t)), anyTag = items.some(x => x.tagged);
     const per = types.map(t => { const its = items.filter(x => x.type === t); return { t, n: its.length, v: its.reduce((a, x) => a + kwVal(x), 0) }; });
     const top = Math.max(1, ...per.map(x => x.v || x.n));
     const cats = h("div", { class: "kwcats", role: "group", "aria-label": "Categories: click one to show only its entities in the chart below" }, per.map(c => { const w = Math.max(3, 100 * (c.v || c.n) / top), on = kwCat === c.t;
+      // a name longer than its bar stands beside the bar, in dark text; inside it only where it fits
+      const box = root.querySelector(".kwcats"), track = Math.max(120, (box ? box.clientWidth : 420) - 102), out = w / 100 * track < c.t.length * 7.6 + 18;
       return h("button", { class: "kwcat" + (on ? " on" : "") + (kwCat && !on ? " dim" : ""), "data-k": c.t, "aria-pressed": String(on), title: on ? "Show every category again" : `Show only ${c.t} in the chart below`,
         onclick: () => { kwCat = on ? null : c.t; draw(); } },
-        h("span", { class: "trk" }, h("span", { class: "cb", style: `width:${w}%;background:${kwColor(c.t)}` }), h("span", { class: "nm" }, c.t)), h("span", { class: "ct", title: `${c.n} ${c.n === 1 ? "entity" : "entities"}, on ${c.v} ${c.v === 1 ? "page" : "pages"} in all` }, h("small", {}, `${c.n} ${c.n === 1 ? "entity" : "entities"}`), h("b", {}, c.v))); }));
+        h("span", { class: "trk" }, h("span", { class: "cb", style: `width:${w}%;background:${kwColor(c.t)}` }), h("span", { class: "nm" + (out ? " out" : ""), style: out ? `margin-left:${w}%` : "" }, c.t)), h("span", { class: "ct", title: `${c.n} ${c.n === 1 ? "entity" : "entities"}, on ${c.v} ${c.v === 1 ? "page" : "pages"} in all` }, h("small", {}, `${c.n} ${c.n === 1 ? "entity" : "entities"}`), h("b", {}, c.v))); }));
     // every entry as a bar, tallest first, in the colour of its type
     const list = items.filter(x => !kwCat || x.type === kwCat).slice().sort((a, b) => kwVal(b) - kwVal(a) || a.term.localeCompare(b.term)), cut = list.slice(0, 160);
     // labels: the top entry of each category, and the chosen one. They stand above the bars as a staircase, from the tallest
     // bar's label at the top left down to the right, one row each, so none can cover a bar or another label.
-    const want = [];
-    types.forEach(t => { const i = cut.findIndex(x => x.type === t); if (i >= 0) want.push(i); });
-    const si = cut.findIndex(x => x.id === kwSel); if (si >= 0 && !want.includes(si)) want.push(si);
-    want.sort((a, b) => a - b);
-    const ROW = 15, W = 560, L = 40, R = 8, TOP = 12 + ROW * Math.max(1, want.length), BOT = 8, ph = 130, H = TOP + ph + BOT, pw = W - L - R, max = Math.max(1, ...cut.map(kwVal));
+    // labels: every entity that is switched on, and the top entity of each category. Each name stands just over its own
+    // bar when it can (the bars to its right are no taller, so there is room over them); where names or their lines would
+    // run into each other, the one further left goes a row higher. The drawing keeps one height whatever is switched on.
+    const EXTRA = Math.min(6, cut.length);
+    const tops = []; types.forEach(t => { const i = cut.findIndex(x => x.type === t); if (i >= 0) tops.push(i); });
+    // (one unit of the drawing is one pixel: its width is the pane's, measured, so narrowing the pane never shrinks the lettering)
+    const host = root.querySelector(".kwchart") || root.querySelector(".lines.kw"), W = Math.max(280, Math.min(1400, Math.round((host ? host.clientWidth : 540) - (root.querySelector(".kwchart") ? 22 : 46))));
+    requestAnimationFrame(() => { const el = root.querySelector(".kwchart"); if (el && Math.abs(el.clientWidth - 22 - W) > 3 && el.clientWidth - 22 >= 280) draw(); });      // the pane's width has changed since this was drawn
+    const ROW = 17, L = 46, R = 8, BOT = 8, ROWS = Math.max(1, types.length + EXTRA), H = 12 + ROW * ROWS + 130 + BOT, pw = W - L - R, max = Math.max(1, ...cut.map(kwVal));
+    /* The drawing keeps one height. Inside it the bars rise as far as the names leave room: rows are kept over the tallest
+       bar only as the names that are wanted need them (found below by trying one row, then two, ...), so with few names
+       the bars fill nearly all of it. */
+    let TOP = 12 + ROW, ph = H - TOP - BOT;
     const bw = Math.min(40, pw / Math.max(1, cut.length)), gap = bw > 6 ? Math.min(3, bw * 0.18) : (bw > 2.5 ? 0.6 : 0);
     const X = i => L + i * bw, Yt = v => TOP + ph - Math.max(v ? 2 : 0.5, ph * v / max);
-    const labels = want.map((i, k) => { const it = cut[i], text = it.term.length > 30 ? it.term.slice(0, 29) + "…" : it.term, tw = text.length * 6.6 + 4, cx = X(i) + (bw - gap) / 2, ty = Yt(kwVal(it));
-      const x0 = Math.max(L, Math.min(cx + 9, W - tw - 2)), y = 14 + k * ROW;
-      return { i, it, text, cx, ty, x0, tw, y, lx: Math.max(x0 - 3, Math.min(cx, x0 + tw)) }; });
+    const place = want => { const done = [], left = [];
+      want.slice().sort((a, b) => b - a).forEach(i => { const it = cut[i], text = it.term.length > 30 ? it.term.slice(0, 29) + "…" : it.term, tw = text.length * 7.7 + 4, cx = X(i) + (bw - gap) / 2, ty = Yt(kwVal(it));
+        // the name stands to the right of its bar's line; where there is no room left there, to the left of it
+        const toLeft = cx + 9 + tw > W - 2 && cx - 9 - tw >= L, x0 = toLeft ? cx - 9 - tw : Math.max(L, Math.min(cx + 9, W - tw - 2)), x1 = x0 + tw;
+        // no lower than just over its own bar, and over every bar its lettering runs across
+        let y = ty - 6;
+        for (let k = Math.max(0, Math.floor((x0 - L) / bw)); k < cut.length && X(k) < x1; k++) y = Math.min(y, Yt(kwVal(cut[k])) - 6);
+        for (let guard = 0; guard < 400; guard++) {
+          const hit = done.find(o => (o.x0 < x1 + 4 && o.x1 > x0 - 4 && Math.abs(o.y - y) < ROW)                                   // two names in the same place
+            || (o.cx > x0 - 3 && o.cx < x1 + 3 && o.y - ROW < y && y < o.ty + 4)                                                // this name across the other's line
+            || (cx > o.x0 - 3 && cx < o.x1 + 3 && o.y > y - 4 && o.y < ty + ROW - 4));                                           // this line through the other's name
+          if (!hit) break;
+          y = Math.min(y - 1, hit.y - ROW);
+        }
+        if (y < 13) { left.push(i); return; }
+        done.push({ i, it, text, cx, ty, x0, x1, tw, y, toLeft }); });
+      return { done, left }; };
+    const on = cut.map((x, i) => kwOn.has(x.id) ? i : -1).filter(i => i >= 0);
+    // every name if all fit; else the ones switched on come before the tops of the categories
+    let placed = null;
+    for (let r = 1; r <= ROWS; r++) {
+      TOP = 12 + ROW * r; ph = H - TOP - BOT;
+      placed = place([...new Set(tops.concat(on))]);
+      if (!placed.left.length || (r >= 2 && !placed.left.some(i => on.includes(i)))) break;      // (the tops of the categories are named where they fit; rows are added only for what is switched on)
+      if (r === ROWS && placed.left.some(i => on.includes(i))) { const p2 = place(on); if (p2.left.length < placed.left.filter(i => on.includes(i)).length) placed = p2; }
+    }
+    const labels = placed.done.sort((a, b) => a.i - b.i);
     const chart = svgEl("svg", { class: "kwhist", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `${cut.length} entities by the number of pages each is ${anyTag ? "tagged on" : "found on"}` },
       svgEl("line", { class: "base", x1: L, x2: W - R, y1: TOP + ph + 0.5, y2: TOP + ph + 0.5 }),
       // the y axis: what the height of a bar counts, with the top of the scale and its middle
       svgEl("line", { class: "base", x1: L - 0.5, x2: L - 0.5, y1: TOP, y2: TOP + ph + 0.5 }),
       [...new Set([max, Math.round(max / 2), 0])].map(v => [svgEl("line", { class: "base", x1: L - 4, x2: L - 0.5, y1: (TOP + ph - ph * v / max + 0.5).toFixed(1), y2: (TOP + ph - ph * v / max + 0.5).toFixed(1) }),
         svgEl("text", { class: "tick", x: L - 6, y: (TOP + ph - ph * v / max + 4).toFixed(1), "text-anchor": "end" }, String(v))]),
-      svgEl("text", { class: "axis", transform: `translate(10 ${(TOP + ph / 2).toFixed(1)}) rotate(-90)`, "text-anchor": "middle" }, anyTag ? "Pages tagged" : "Pages found on"),
-      cut.map((it, i) => svgEl("rect", { class: "b" + (it.id === kwSel ? " sel" : ""), "data-k": it.id, x: X(i).toFixed(2), y: Yt(kwVal(it)).toFixed(2), width: Math.max(0.6, bw - gap).toFixed(2), height: (TOP + ph - Yt(kwVal(it))).toFixed(2), fill: kwColor(it.type), rx: bw > 8 ? 1.5 : 0,
-        onclick: () => { kwSel = kwSel === it.id ? null : it.id; draw(); } }, svgEl("title", {}, `${it.term} (${it.type}): ${kwVal(it)} ${kwVal(it) === 1 ? "page" : "pages"}`))),
-      labels.map(lb => [svgEl("path", { class: "lead", d: `M${lb.cx.toFixed(1)} ${(lb.ty - 2).toFixed(1)} V${(lb.y - 3.5).toFixed(1)} H${(lb.x0 - 2).toFixed(1)}` }),
+      svgEl("text", { class: "axis", transform: `translate(12 ${(TOP + ph / 2).toFixed(1)}) rotate(-90)`, "text-anchor": "middle" }, "Counts (pages)"),
+      cut.map((it, i) => svgEl("rect", { class: "b" + (kwOn.has(it.id) ? " sel" : "") + (kwOn.size && !kwOn.has(it.id) ? " dim" : ""), "data-k": it.id, x: X(i).toFixed(2), y: Yt(kwVal(it)).toFixed(2), width: Math.max(0.6, bw - gap).toFixed(2), height: (TOP + ph - Yt(kwVal(it))).toFixed(2), fill: kwColor(it.type), rx: bw > 8 ? 1.5 : 0,
+        onclick: () => { kwSet(it.id, !kwOn.has(it.id)); draw(); } }, svgEl("title", {}, `${it.term} (${it.type}): ${kwVal(it)} ${kwVal(it) === 1 ? "page" : "pages"}`))),
+      labels.map(lb => {
+        // the line from a bar to its name: up, then across to the near end of the name, whichever side the name is on; straight up to under it when it stands over the bar
+        const right = lb.x0 >= lb.cx;
+        const d = right ? `V${(lb.y - 3.5).toFixed(1)} H${(lb.x0 - 2).toFixed(1)}` : (lb.toLeft ? `V${(lb.y - 3.5).toFixed(1)} H${(lb.cx - 7).toFixed(1)}` : `V${(lb.y + 3.5).toFixed(1)}`);
+        return [svgEl("path", { class: "lead", d: `M${lb.cx.toFixed(1)} ${(lb.ty - 2).toFixed(1)} ${d}` }),
         svgEl("circle", { class: "leaddot", cx: lb.cx.toFixed(1), cy: (lb.ty - 2).toFixed(1), r: 1.6, fill: kwColor(lb.it.type) }),
-        svgEl("text", { class: "lab" + (lb.it.id === kwSel ? " sel" : ""), x: (lb.x0 + 1).toFixed(1), y: lb.y.toFixed(1) }, lb.text)]));
+        // (a name to the left ends exactly at its line: set from its end, whatever its real width)
+        svgEl("text", Object.assign({ class: "lab" + (kwOn.has(lb.it.id) ? " sel" : ""), y: lb.y.toFixed(1) }, lb.toLeft ? { x: (lb.cx - 9).toFixed(1), "text-anchor": "end" } : { x: (lb.x0 + 1).toFixed(1) }), lb.text)]; }));
     return h("div", { class: "kwplots" }, cats,
       h("div", { class: "kwchart" }, kwCat ? h("div", { class: "kwdh" }, h("span", { class: "grow" }), h("button", { class: "kwall", onclick: () => { kwCat = null; draw(); } }, "show all categories")) : null,
         chart, list.length > cut.length ? h("div", { class: "kwdh" }, `The ${cut.length} with the most pages are drawn.`) : null));
@@ -1928,7 +2462,7 @@ async function viewReview(id, pageArg, tabArg) {
     const v = doc.vocab, tp = sum.tagging || {}, items = v.items, types = v.types, sel = [...selPages].sort((a, b) => a - b);
     const tagBusy = running("tag"), vocabBusy = running("vocab"), typesBusy = running("types"), aiBusy = vocabBusy || typesBusy;
     if (kwCat && !types.includes(kwCat)) kwCat = null;
-    if (kwSel && !items.some(x => x.id === kwSel)) kwSel = null;
+    [...kwOn].forEach(k => { if (!items.some(x => x.id === k)) kwOn.delete(k); });
     const notes = vPrompt != null ? vPrompt : v.prompt;
     // nothing made yet: no entities, and the categories still the ones every document starts with
     const untouched = !items.length && types.join("|") === "person|place|institution|work|date|keyword", empty = !items.length && kwMode === "view";
@@ -1943,7 +2477,7 @@ async function viewReview(id, pageArg, tabArg) {
         h("i", {}, has ? "↻" : "✦"), armed(key) ? "Click again: replaces all" : (has ? redoLabel : addLabel.replace(/^Add /, "Create "))));
     const ai = kwMode === "ai" ? h("div", { class: "aibox" },
       h("div", { class: "field" }, h("label", { for: "vprompt" }, "Notes to AI"),
-        h("textarea", { id: "vprompt", rows: 3, maxlength: 1200, value: notes, placeholder: "What the index is for and what to look out for. For example: the nuns and confessors named, the convents and towns, the devotions and illnesses described",
+        h("textarea", { id: "vprompt", rows: 3, "data-fit": "1", maxlength: 1200, value: notes, placeholder: "What the index is for and what to look out for. For example: the nuns and confessors named, the convents and towns, the devotions and illnesses described",
                         oninput: e => { vPrompt = e.target.value; }, onchange: e => saveVocab({ prompt: e.target.value }) })),
       h("div", { class: "aiflow" },
         routine("types", "1 · Categories", "Add categories", "Rewrite categories", !untouched,
@@ -1959,25 +2493,36 @@ async function viewReview(id, pageArg, tabArg) {
     const typeSlot = at => h("input", { class: "tyins" + (at === types.length ? " last" : ""), "data-k": "ins" + at, type: "text", maxlength: 24, placeholder: at === types.length ? "Type a new category…" : "Type a new category to put here…", "aria-label": at === types.length ? "A new category, at the end" : `A new category, before ${types[at]}`,
       onkeydown: e => { e.stopPropagation(); if (e.key === "Enter") e.target.blur(); else if (e.key === "Escape") { e.target.value = ""; e.target.blur(); } },
       onchange: e => { const v = e.target.value; e.target.value = ""; addType(at, v); } });
-    const typeEdit = kwMode === "manual" ? h("div", { class: "kwtypes edit" }, h("div", { class: "caps" }, "Categories"),
-      h("div", { class: "tylist" }, types.map((t, k) => [typeSlot(k), h("div", { class: "tyrow", "data-k": t, "data-drag": "1" },
+    const typeEdit = kwMode === "manual" ? h("div", { class: "kwtypes edit" },
+      h("div", { class: "tylist" }, types.map((t, k) => [h("div", { class: "tyrow", "data-k": t, "data-drag": "1" },
         dragTab(".tylist", t, `the category ${t}`, kwColor(t), k, types.length, (from, to) => saveVocab({ types: moved(types, from, to) })),
         h("input", { type: "text", value: t, maxlength: 24, "aria-label": `Category ${k + 1}`, style: `color:${kwInk(t)}`,
           onchange: e => { const nv = e.target.value.trim().toLowerCase(); if (!nv || nv === t) { e.target.value = t; return; } if (types.includes(nv)) { toast("There is already a category with that name."); e.target.value = t; return; }
             saveVocab({ types: types.map(x => x === t ? nv : x), items: items.map(x => x.type === t ? Object.assign({}, x, { type: nv }) : x) }); } }),
         h("button", { class: "delbtn", disabled: types.length < 2, "aria-label": `Delete the category ${t}`, title: items.some(x => x.type === t) ? "Delete this category: its entities go under the last category" : "Delete this category",
           onclick: () => saveVocab({ types: types.filter(x => x !== t) }) }, "Delete"))]), typeSlot(types.length)))
-      : (items.length || (kwMode === "ai" && !untouched) ? h("div", { class: "kwtypes" }, h("span", { class: "caps" }, "Categories"), types.map(t => h("b", { class: "tyname", "data-k": t, style: `color:${kwInk(t)}` }, t))) : null);
+      : null;
+    const vj = job("vocab"), tj = job("types"), vlive = running("vocab") && vj && vj.live ? vj.live : [], tlive = running("types") && tj && tj.live ? tj.live : [];
+    const typeNames = kwMode !== "manual" && (items.length || !untouched || tlive.length) ? [types.filter(t => !running("types") || (tj && tj.keep) || tlive.includes(t) || !tlive.length).map(t => h("b", { class: "tyname", "data-k": t, style: `color:${kwInk(t)}` }, t)),
+      tlive.filter(t => !types.includes(t)).map(t => h("b", { class: "tyname coming", "data-k": "live" + t }, t))] : null;
     // ---- the entities
     const order = {}; items.forEach((x, k) => { order[x.id] = k; });
     const sorted = kwMode === "manual" ? items : items.slice().sort(kwSort === "count" ? (a, b) => kwVal(b) - kwVal(a) || order[a.id] - order[b.id] : kwSort === "alpha" ? (a, b) => a.term.localeCompare(b.term, undefined, { sensitivity: "base" }) : (a, b) => order[a.id] - order[b.id]);
     const move = (it, d) => { const a = items.slice(), k = a.indexOf(it); if (k + d < 0 || k + d >= a.length) return; [a[k + d], a[k]] = [a[k], a[k + d]]; saveItems(a); };
-    const viewRow = it => { const on = kwSel === it.id;
-      return h("div", { class: "erow" + (on ? " on" : ""), "data-k": it.id },
-        h("button", { class: "emain", "aria-pressed": String(on), title: "Show this entity in the chart", onclick: () => { kwSel = on ? null : it.id; if (!on && kwCat && it.type !== kwCat) kwCat = null; draw(); } },
-          h("span", { class: "tm" }, it.term), h("span", { class: "ab" }, it.about || ""), kwGroup ? null : h("span", { class: "ty", style: `color:${kwInk(it.type)}` }, it.type), h("span", { class: "n" }, kwVal(it))),
-        on ? h("div", { class: "emore" }, h("div", { class: "abfull" + (it.about ? "" : " none") }, it.about || "No definition yet. “Edit list” lets you write one; the model writes one for each entity it finds."),
-          it.tagged ? h("button", { class: "btn link small", "aria-pressed": String(fTags.has(it.id)), title: `Show only the ${plural(it.tagged, "page")} tagged with this entity in the page list`, onclick: () => { if (fTags.has(it.id)) fTags.delete(it.id); else fTags.add(it.id); draw(); } }, fTags.has(it.id) ? "Show all pages" : "Show tagged pages") : null) : null); };
+    /* One entity a row, in columns that line up down the list: its name, a wide switch, its definition, its category, its
+       pages. The switch turns the entity on in the chart; it is pressed, or the pointer is dragged down over several with
+       the button held, which turns them all the way the first one went. A click on the definition opens it in full. */
+    const setOn = (itId, v) => { if (v === kwOn.has(itId)) return; kwSet(itId, v); draw(); };
+    const viewRow = it => { const on = kwOn.has(it.id), wide = kwWide.has(it.id), c = kwColor(it.type);
+      return h("div", { class: "erow cols" + (on ? " on" : "") + (wide ? " wide" : ""), "data-k": it.id, style: `--c:${c};--ci:${kwInk(it.type)}` },
+        h("span", { class: "tm", title: it.term }, it.term),
+        h("button", { class: "etog", "aria-pressed": String(on), "aria-label": `${it.term}: ${on ? "shown in the chart; switch off" : "show in the chart"}`, title: on ? "Shown in the chart. Click to switch off; drag over several to switch them together." : "Show this entity in the chart. Drag over several to switch them together.",
+                      onpointerdown: e => { e.preventDefault(); kwPaint = !on; if (kwPaint && kwCat && it.type !== kwCat) kwCat = null; setOn(it.id, kwPaint); const up = () => { kwPaint = null; window.removeEventListener("pointerup", up); }; window.addEventListener("pointerup", up); },
+                      onpointerenter: () => { if (kwPaint != null) setOn(it.id, kwPaint); },
+                      onkeydown: e => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); setOn(it.id, !on); } } }),
+        h("button", { class: "ab" + (it.about ? "" : " none"), "aria-expanded": String(wide), title: wide ? "Show one line" : "Show all of it", onclick: () => { if (wide) kwWide.delete(it.id); else kwWide.add(it.id); draw(); } },
+          h("span", {}, it.about || "No definition yet")),
+        kwGroup ? h("span", {}) : h("span", { class: "ty" }, it.type), h("span", { class: "n" }, kwVal(it))); };
     const typeSelect = (cur, label, set) => h("select", { class: "tysel", "aria-label": label, style: `color:${kwInk(cur)};border-left-color:${kwColor(cur)}`, onchange: e => set(e.target.value) },
       types.map(t => h("option", { value: t, selected: t === cur, style: `color:${kwInk(t)}` }, t)));
     const editRow = (it, k) => h("div", { class: "erow edit", "data-k": it.id, "data-drag": "1" },
@@ -1988,6 +2533,10 @@ async function viewReview(id, pageArg, tabArg) {
       h("input", { class: "ab", type: "text", value: it.about || "", maxlength: 160, placeholder: "Definition (shown here and in the exported index)", "aria-label": `Definition of ${it.term}`,
                    onchange: e => saveItems(items.map(x => x.id === it.id ? Object.assign({}, x, { about: e.target.value }) : x)) }));
     const addNew = () => { if (!newTerm.trim()) return; const t = newTerm, a = newAbout; newTerm = ""; newAbout = ""; saveItems(items.concat([{ term: t, type: newType && types.includes(newType) ? newType : types[types.length - 1], about: a }])); };
+    // what the model has found so far in a run that is still going: entities, and categories, appear as they come
+    const coming = vlive.length ? h("div", { class: "elist sofar", "aria-live": "polite" }, h("div", { class: "ehead" }, h("b", {}, "Found so far"), h("span", {}, vlive.length)),
+      vlive.slice().reverse().map((it, k) => h("div", { class: "erow", "data-k": "live" + (vlive.length - k) }, h("div", { class: "emain", style: "cursor:default" },
+        h("span", { class: "tm" }, it.term), h("span", { class: "ab" }, it.about || ""), h("span", { class: "ty", style: `color:${kwInk(it.type)}` }, it.type))))) : null;
     let body;
     if (!items.length) body = null;
     else if (kwMode === "manual") body = h("div", { class: "elist edit" }, items.map(editRow));
@@ -1995,35 +2544,37 @@ async function viewReview(id, pageArg, tabArg) {
     else body = h("div", { class: "elist" }, sorted.map(viewRow));
     const summary = items.length ? `${plural(items.length, "entity", "entities")} in ${plural(types.filter(t => items.some(x => x.type === t)).length, "category", "categories")} · ${doc.pages.filter(p => (p.tags || []).length).length} of ${sum.ready} pages tagged` : "";
     return h("div", { class: "lines doctab kw" },
+      // tagging first, in a panel of its own over the plots: it is what fills them
+      !items.length ? null : h("div", { class: "tagpanel" },
+        tp.fits === false ? h("div", { class: "hint keep", style: "color:var(--red-ink)" }, "The list is too long for this model's context. Shorten it or raise the context size in Settings.") : null,
+        h("div", { class: "row tagrow" },
+          h("button", { class: "aibtn make", disabled: !items.length || tagBusy || !sum.ready, onclick: () => tagPages(null) }, h("i", {}, "✦"), "Tag all pages"),
+          h("button", { class: "aibtn add", disabled: !items.length || tagBusy || !sel.length, title: sel.length ? "" : "Select pages on the cards first", onclick: () => tagPages(sel) },
+            h("i", {}, "+"), sel.length ? `Tag the ${plural(sel.length, "selected page")}` : "Tag selected pages")),
+        jobLine("tag", "Tagging")),
       items.length ? kwPlots(items) : null,
       empty ? h("div", { class: "kwstart" },
         h("button", { class: "btn", title: "Write the categories and the entities yourself", onclick: () => { kwMode = "manual"; draw(); const x = document.getElementById("vnew"); if (x) x.focus(); } }, "Manually create list"),
         h("button", { class: "btn primary", disabled: !sum.ready, title: sum.ready ? "Have the model choose the categories and find the entities" : "Available when a page has been transcribed", onclick: () => { kwMode = "ai"; draw(); } }, "✦ AI assisted create"))
-      : h("div", { class: "kwbar" }, h("div", { class: "grow" }, h("b", {}, "Entities"), summary ? h("span", { class: "hint keep" }, " · " + summary) : null),
-        h("button", { class: "btn small" + (kwMode === "manual" ? " dark" : ""), "aria-pressed": String(kwMode === "manual"), title: "Change the entities and their categories by hand", onclick: () => { kwMode = kwMode === "manual" ? "view" : "manual"; kwArm = ""; draw(); } }, kwMode === "manual" ? "Done editing" : "Edit list"),
+      // the categories first, with the buttons that change the list (by hand, or with the model); the entities fall under them
+      : h("div", { class: "kwbar" }, h("div", { class: "grow catline" }, h("b", {}, "Categories"), typeNames),
+        h("button", { class: "btn small" + (kwMode === "manual" ? " dark" : ""), "aria-pressed": String(kwMode === "manual"), title: "Change the categories and the entities by hand", onclick: () => { kwMode = kwMode === "manual" ? "view" : "manual"; kwArm = ""; draw(); } }, kwMode === "manual" ? "Done" : "Edit"),
         h("button", { class: "btn small ai" + (kwMode === "ai" ? " dark" : ""), "aria-pressed": String(kwMode === "ai"), title: "Have the model choose the categories and find the entities", onclick: () => { kwMode = kwMode === "ai" ? "view" : "ai"; kwArm = ""; draw(); } }, kwMode === "ai" ? "Close AI" : "✦ AI assisted")),
       ai, kwMode !== "ai" ? [jobLine("types", "Choosing the categories"), jobLine("vocab", "Finding the entities")] : null,
       typeEdit,
+      empty ? null : h("div", { class: "kwbar" }, h("div", { class: "grow" }, h("b", {}, "Entities"), summary ? h("span", { class: "hint keep" }, " · " + summary) : null)),
       items.length && kwMode !== "manual" ? h("div", { class: "kwtools" }, seg("Sort the entities", kwSort, [["order", "Entry order"], ["count", "Most pages"], ["alpha", "A–Z"]], k => { kwSort = k; }),
         seg("Group the entities", kwGroup, [[false, "All"], [true, "By category"]], k => { kwGroup = k; }),
-        fTags.size ? h("button", { class: "btn link small", onclick: () => { fTags = new Set(); draw(); } }, "Show every page") : null) : null,
+        // (always there, so that switching the first entity on does not move the list under the pointer)
+        h("button", { class: "btn link small", disabled: !kwOn.size && !fTags.size, title: "Switch every entity off: in the chart, and as a filter of the page list", onclick: () => { kwOn = new Set(); fTags = new Set(); draw(); } }, `Switch off · ${kwOn.size}`)) : null,
       kwMode === "manual" && items.length ? h("div", { class: "hint keep" }, "In the order of the list. Drag an entity by the tab on its left; its definition is the second line.") : null,
-      body,
+      coming,
+      running("vocab") && vj && !vj.keep && vlive.length ? null : body,
       kwMode === "manual" ? h("div", { class: "erow edit add" }, h("span", {}),
         h("input", { id: "vnew", class: "tm", type: "text", value: newTerm, maxlength: 60, placeholder: "Add an entity", oninput: e => { newTerm = e.target.value; }, onkeydown: e => { if (e.key === "Enter") addNew(); } }),
         typeSelect(newType && types.includes(newType) ? newType : types[types.length - 1], "Category of the new entity", v => { newType = v; draw(); }),
         h("button", { class: "btn small", onclick: addNew }, "Add"),
-        h("input", { class: "ab", type: "text", value: newAbout, maxlength: 160, placeholder: "Its definition (optional)", oninput: e => { newAbout = e.target.value; }, onkeydown: e => { if (e.key === "Enter") addNew(); } })) : null,
-      !items.length ? null : h("div", { class: "field tagbox" }, h("div", { class: "caps" }, "Tag the pages"),
-        h("label", { class: "check" }, h("input", { type: "checkbox", checked: batchTag, onchange: e => { batchTag = e.target.checked; draw(); } }),
-          h("span", {}, "Several pages in one call", h("div", { class: "hint" }, !items.length ? "Faster. How many fit is worked out from the model's context, the list and the pages."
-            : (tp.fits === false ? "The list is too long for this model's context. Shorten it or raise the context size in Settings."
-              : `About ${plural(tp.per_call || 1, "page")} fit in one call with this list and a context of ${tp.ctx} tokens: ${plural(batchTag ? (tp.calls || 0) : (tp.pages || 0), "call")} for ${plural(tp.pages || 0, "read page")}.`)))),
-        h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
-          h("button", { class: "btn primary", disabled: !items.length || tagBusy || !sum.ready, onclick: () => tagPages(null) }, "Tag all transcribed pages"),
-          h("button", { class: "btn", disabled: !items.length || tagBusy || !sel.length, title: sel.length ? "" : "Select pages on the cards first", onclick: () => tagPages(sel) },
-            sel.length ? `Tag the ${plural(sel.length, "selected page")}` : "Tag selected pages")),
-        jobLine("tag", "Tagging")));
+        h("input", { class: "ab", type: "text", value: newAbout, maxlength: 160, placeholder: "Its definition (optional)", oninput: e => { newAbout = e.target.value; }, onkeydown: e => { if (e.key === "Enter") addNew(); } })) : null);
   }
   function filterBar(shown) {
     const count = {};
@@ -2033,10 +2584,10 @@ async function viewReview(id, pageArg, tabArg) {
       h("div", { class: "row", style: "gap:6px 8px;flex-wrap:wrap" },
         KINDS.filter(([k]) => count[k]).map(([k, word]) => h("button", { class: "fchip s-" + k, "data-k": k, "aria-pressed": String(fStatus.has(k)), title: `Show only pages that are ${word}`,
           onclick: () => { if (fStatus.has(k)) fStatus.delete(k); else fStatus.add(k); draw(); } }, h("i", {}), `${count[k]} ${word}`)),
-        [...fTags].map(t => { const it = doc.vocab.items.find(x => x.id === t); return it ? h("button", { class: "fchip tag", "data-k": "t" + t, "aria-pressed": "true", title: "Stop filtering by this entry", onclick: () => { fTags.delete(t); draw(); } }, it.term, " ×") : null; }),
-        filtering() ? h("span", { class: "hint", style: "font-size:12px" }, `${shown.length} of ${doc.pages.length} shown`) : null,
-        filtering() ? h("button", { class: "btn link small", onclick: () => { fStatus = new Set(); fTags = new Set(); fText = ""; fMeaning = false; draw(); } }, "Show all") : null,
-        filtering() && shown.length ? h("button", { class: "btn link small", onclick: () => { selPages = new Set(shown.map(p => p.n)); anchor = null; draw(); } }, "Select these") : null),
+        [...fTags].map(t => { const it = doc.vocab.items.find(x => x.id === t); return it ? h("button", { class: "fchip tag", "data-k": "t" + t, "aria-pressed": "true", title: "Stop filtering by this entity (it is switched off in the entity list too)", onclick: () => { fTags.delete(t); kwOn.delete(t); draw(); } }, it.term, " ×") : null; }),
+        filtering() ? h("span", { class: "hint", style: "font-size:13px" }, `${shown.length} of ${doc.pages.length} shown`) : null,
+        filtering() ? h("button", { class: "btn link small", onclick: () => { fStatus = new Set(); fTags = new Set(); kwOn = new Set(); fText = ""; fMeaning = false; draw(); } }, "Show all") : null,
+        filtering() && shown.length ? h("button", { class: "btn link small", onclick: () => { selPages = new Set(shown.map(p => p.n)); anchor = null; draw(); } }, "Select shown") : null),
       h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" },
         h("div", { class: "hwrap", style: "flex:1 1 180px" },
           h("input", { id: "ftext", type: "search", value: fText, placeholder: "Words in the text · #keyword or bookmark · trad* · /regex/", "aria-label": "Show pages whose text has these words", style: "width:100%;min-height:34px",
@@ -2055,12 +2606,12 @@ async function viewReview(id, pageArg, tabArg) {
             sug.items.length ? sug.items.map((x, k) => h("button", { class: "hs" + (k === sug.at ? " on" : ""), role: "option", "aria-selected": String(k === sug.at), "data-k": x.kind + x.slug + (x.page || ""),
                 onpointerdown: e => { e.preventDefault(); sugTake(k); } },
                 h("b", {}, "#" + x.slug), x.label !== x.slug ? h("span", { class: "lb" }, x.label) : null, h("span", { class: "nt" }, x.note)))
-              : h("div", { class: "hint", style: "padding:8px 10px;font-size:12.5px" }, sug.empty ? "No keywords or bookmarks yet. Bookmark a page with B, or build the keyword list." : "No keyword or bookmark begins like that."),
+              : h("div", { class: "hint", style: "padding:8px 10px;font-size:13px" }, sug.empty ? "No keywords or bookmarks yet. Bookmark a page with B, or build the keyword list." : "No keyword or bookmark begins like that."),
             sug.items.length ? h("div", { class: "hk" }, "Tab to complete · ↑ ↓ to choose") : null) : null),
         h("input", { id: "fquery", type: "search", value: query, placeholder: "Search by meaning: what are you looking for?", "aria-label": "Search by meaning", style: "flex:2 1 260px;min-height:34px",
                      oninput: e => { query = e.target.value; }, onkeydown: e => { e.stopPropagation(); if (e.key === "Enter") findNow(query); } }),
         h("button", { class: "btn small", disabled: !sum.ready || (finding && ["asking", "indexing"].includes(finding.state)), title: "Find the pages that speak of this, in any wording or language", onclick: () => findNow(query) }, "Search")),
-      textTerms().bad ? h("div", { class: "hint", style: "color:var(--red-ink);font-size:12px" }, `Not a pattern that can be used: ${textTerms().bad}`) : null,
+      textTerms().bad ? h("div", { class: "hint", style: "color:var(--red-ink);font-size:13px" }, `Not a pattern that can be used: ${textTerms().bad}`) : null,
       findLine(),
       hs ? h("div", { class: "simbox" },
         h("div", { class: "row found", style: "gap:8px;flex-wrap:wrap" },
@@ -2136,15 +2687,24 @@ async function viewReview(id, pageArg, tabArg) {
     anchor = d.from;
     draw();
   };
-  function tileClick(n, e) {
+  function tileClick(pn, e) {
     if (Date.now() - dragEnded < 350) return;               // the click that ends a drag
-    if (picking) { coverPage(n); return; }
-    if (e.metaKey || e.ctrlKey) { if (selPages.has(n)) selPages.delete(n); else selPages.add(n); anchor = n; draw(); return; }
-    if (e.shiftKey && anchor && selPages.size) { for (let k = Math.min(anchor, n); k <= Math.max(anchor, n); k++) selPages.add(k); draw(); return; }
-    if (e.shiftKey) { selPages.add(n); anchor = n; draw(); return; }      // nothing chosen yet: Shift chooses this page, as Ctrl does
-    if (selPages.size) { if (selPages.has(n)) selPages.delete(n); else selPages.add(n); anchor = n; draw(); return; }   // while selecting, a click adds or removes
-    hidePop(); if (hideScan && hideText) { hideScan = false; hideText = false; S.hideScan = false; S.hideText = false; fitW = 0; } goPage(n);      // with both folded there would be nothing to see
-    const hit = found && fMeaning && found.hits.find(x => x.page === n && x.line);
+    if (picking) { coverPage(pn); return; }
+    if (e.metaKey || e.ctrlKey) { if (selPages.has(pn)) selPages.delete(pn); else selPages.add(pn); anchor = pn; draw(); return; }
+    if (e.shiftKey) {
+      /* a run: from the page last clicked (or, with nothing chosen yet, the open page) to this one, either way
+         round, over the pages as they are listed now: pages a filter hides are not taken, and a list in another
+         order (a search by meaning) gives the run as it is seen */
+      const rows = [...root.querySelectorAll(".plist .prow")].map(r => +r.dataset.page), from = anchor != null && rows.includes(anchor) ? anchor : (rows.includes(n) ? n : null);
+      const i = from == null ? -1 : rows.indexOf(from), j = rows.indexOf(pn);
+      if (i < 0 || j < 0) { selPages.add(pn); anchor = pn; draw(); return; }
+      rows.slice(Math.min(i, j), Math.max(i, j) + 1).forEach(k => selPages.add(k));
+      if (anchor == null) anchor = from;
+      draw(); return;
+    }
+    if (selPages.size) { if (selPages.has(pn)) selPages.delete(pn); else selPages.add(pn); anchor = pn; draw(); return; }   // while selecting, a click adds or removes
+    hidePop(); if (hideScan && hideText) { hideScan = false; hideText = false; S.hideScan = false; S.hideText = false; fitW = 0; } anchor = pn; goPage(pn);      // with both folded there would be nothing to see
+    const hit = found && fMeaning && found.hits.find(x => x.page === pn && x.line);
     if (hit && page().lines.some(l => l.id === hit.line)) { sel = hit.line; draw(); reveal("both"); }
   }
   async function rereadChosen() {
@@ -2217,14 +2777,15 @@ async function viewReview(id, pageArg, tabArg) {
     g.stop = true; draw();
   }
   function selBar(chosen) {
-    const g = groupState();
+    // (transcribing or checking the selected pages again is shown by the queue, not here: these controls stay free for the next request)
+    const gs = groupState(), g = groupRun && (groupRun.kind === "reread" || groupRun.kind === "recheck") ? null : gs;
     if (g) return h("div", { class: "gbar" },
       h("b", {}, g.label),
-      h("div", { class: "gprog" }, h("div", { class: "row", style: "justify-content:space-between;font-size:12px" },
-          h("span", {}, g.error ? g.error : (g.done >= g.total ? "Done" : (g.now ? `Page ${g.done + 1} of ${g.total}` : `${g.done} of ${g.total} done`))),
-          h("span", {}, g.left ? fmtDur(g.left) + " left" : "")),
-        h("div", { class: "bar", role: "img", "aria-label": `${g.done} of ${g.total} pages done` }, h("span", { style: `width:${Math.max(3, Math.round(100 * (g.done + (g.now ? 0.5 : 0)) / g.total))}%` }))),
-      groupRun.kind !== "reread" && groupRun.kind !== "recheck" && g.done < g.total && !groupRun.stop ? h("button", { class: "btn small", onclick: () => { groupRun.stop = true; if (groupRun.kind === "tag") stopJob("tag"); else draw(); } }, "Stop") : null);
+      // the same bar as the model's other work: the time left inside it, what is being done under it, Stop
+      (() => { if (!groupRun.t0) groupRun.t0 = Date.now();
+        const stop = groupRun.kind !== "reread" && groupRun.kind !== "recheck" && g.done < g.total && !groupRun.stop ? () => { groupRun.stop = true; if (groupRun.kind === "tag") stopJob("tag"); else draw(); } : null;
+        const gone = (Date.now() - groupRun.t0) / 1000, left = g.error || g.done >= g.total ? 0 : (g.left ? g.left : (g.done ? gone / g.done * (g.total - g.done) : null));
+        return aiBar(g.error ? g.error : (g.done >= g.total ? "Done" : (g.now ? `Page ${g.done + 1}/${g.total}` : `${g.done}/${g.total} done`)), left, groupRun.t0, stop, !g.error && g.done >= g.total); })());
     if (picking) return h("div", { class: "gbar" }, h("b", { class: "grow" }, "Click a page to use it as the cover."), h("button", { class: "btn small", onclick: () => { picking = false; draw(); } }, "Cancel"));
     if (!chosen.length) return null;
     // (a narrow page list has no room for the expected times: they move into the buttons' tooltips)
@@ -2243,7 +2804,7 @@ async function viewReview(id, pageArg, tabArg) {
   }
   let stPrompt = null;
   let stArm = false;
-  async function buildOutline(keep) { stArm = false; try { take(await api("POST", `/api/docs/${id}/outline/build`, { prompt: stPrompt != null ? stPrompt : (doc.outline.prompt || ""), keep: !!keep })); } catch (e) { toast(e.message); } stText = null; stDirty = false; draw(); }
+  async function buildOutline(keep, scenes) { stArm = false; try { take(await api("POST", `/api/docs/${id}/outline/build`, { prompt: stPrompt != null ? stPrompt : (doc.outline.prompt || ""), keep: !!keep, scenes: !!scenes })); } catch (e) { toast(e.message); } stText = null; stDirty = false; draw(); }
   /* The structure as text. One section per line:   ## Title @ 12.3
      the number of # is the level (1 to 3), then the title, then @ page.line where it starts (line counted from the
      top of that page). The padlock at the right end of a line locks that section: a rewrite by the model keeps it. */
@@ -2258,71 +2819,110 @@ async function viewReview(id, pageArg, tabArg) {
       const pg = +m[3], q = doc.pages[pg - 1];
       if (!q) return { ok: false };
       const lineNo = Math.max(1, Math.min(Math.max(1, q.lines.length), +(m[4] || 1)));
-      return { ok: true, level: Math.max(1, m[1].length), title: m[2].slice(0, 160), page: pg, lineNo, key: `${pg}.${lineNo}` };
+      return { ok: true, level: Math.max(1, m[1].length), title: m[2].slice(0, 160), page: pg, lineNo, place: `${pg}.${lineNo}`, key: `${pg}.${lineNo}/${Math.max(1, m[1].length)}` };
     });
   }
-  function openStruct() { stOpen = true; if (!stDirty) { stText = structText(sections()); stLocks = new Set(sections().filter(x => x.locked).map(x => `${x.page}.${lineNoOf(x.page, x.line)}`)); } draw(); }
+  function openStruct() { stOpen = true; if (!stDirty) { stText = structText(sections()); stLocks = new Set(sections().filter(x => x.locked).map(x => `${x.page}.${lineNoOf(x.page, x.line)}/${x.level}`)); } draw(); }
   function structSections() {
-    const old = {}; sections().forEach(x => { old[`${x.page}.${lineNoOf(x.page, x.line)}`] = x; });
-    const out = [], seen = new Set();
+    const old = {}; sections().forEach(x => { old[`${x.page}.${lineNoOf(x.page, x.line)}/${x.level}`] = x; });
+    const out = [], seen = new Set(), used = new Set();
     parseStruct(stText).forEach(r => {
       if (!r.ok || seen.has(r.key)) return;
       seen.add(r.key);
-      const q = doc.pages[r.page - 1], was = old[r.key], lid = q.lines[r.lineNo - 1] ? q.lines[r.lineNo - 1].id : 1;
+      // (the section that stood here: at this level, or, when its level was changed, the only one at this place)
+      const there = sections().filter(x => `${x.page}.${lineNoOf(x.page, x.line)}` === r.place);
+      const q = doc.pages[r.page - 1], was = old[r.key] || (there.length === 1 && !used.has(there[0].id) ? there[0] : null), lid = q.lines[r.lineNo - 1] ? q.lines[r.lineNo - 1].id : 1;
+      if (was) used.add(was.id);
       const same = was && was.title === r.title && was.level === r.level;
-      out.push({ id: was ? was.id : undefined, title: r.title, level: r.level, page: r.page, line: lid, locked: stLocks.has(r.key), by: same ? was.by : "user" });
+      out.push({ id: was ? was.id : undefined, title: r.title, level: r.level, page: r.page, line: lid, locked: stLocks.has(r.key), by: same ? was.by : "user", kind: same ? was.kind : undefined });
     });
     return out;
+  }
+  /* What is typed in the index's editor is saved by itself: a moment after the typing stops, and only when every line can be
+     read (a line half typed is left alone, in red, with nothing said). The text in the box is not set out again while it is
+     being typed in; that happens when the box is left. */
+  let stTimer = 0, stBusy = false, stSaved = null, stCaret = null;
+  function autoStruct(wait) {
+    clearTimeout(stTimer);
+    stTimer = setTimeout(async () => {
+      if (!stOpen || !stDirty || stText === stSaved) return;
+      const text = stText, rows = parseStruct(text);
+      if (rows.some(r => !r.ok && !r.blank)) return;
+      stBusy = true; draw();
+      try { take(await api("PUT", `/api/docs/${id}/outline`, { sections: structSections() })); stSaved = text; } catch (e) { toast(e.message); }
+      stBusy = false;
+      if (stText !== text) autoStruct();                    // more was typed meanwhile
+      else if (document.activeElement !== document.getElementById("sttext")) stDirty = false;
+      draw();
+    }, wait == null ? 700 : wait);
   }
   async function applyStruct() {
     const rows = parseStruct(stText), bad = rows.filter(r => !r.ok && !r.blank).length;
     if (bad) { toast(`${plural(bad, "line")} could not be understood (marked in red). Each needs a title and “@ page.line”.`); return; }
     stDirty = false;
     try { take(await api("PUT", `/api/docs/${id}/outline`, { sections: structSections() })); } catch (e) { toast(e.message); stDirty = true; }
-    if (!stDirty) { stText = structText(sections()); stLocks = new Set(sections().filter(x => x.locked).map(x => `${x.page}.${lineNoOf(x.page, x.line)}`)); }
+    if (!stDirty) { stText = structText(sections()); stLocks = new Set(sections().filter(x => x.locked).map(x => `${x.page}.${lineNoOf(x.page, x.line)}/${x.level}`)); }
     draw();
   }
   function toggleLock(key) {
     if (stLocks.has(key)) stLocks.delete(key); else stLocks.add(key);
-    if (stDirty) { draw(); return; }                        // with other edits pending, the lock is saved with them
+    if (stDirty) { stSaved = null; autoStruct(0); draw(); return; }      // while the text is being typed in: saved with it, at once
     applyStruct();
   }
   function syncStruct() {
     const ta = document.getElementById("sttext"); if (!ta) return;
     root.querySelectorAll(".sted .mv").forEach(e => { e.style.transform = `translateY(${-ta.scrollTop}px)`; });
+    // the padlocks stand left of the box's scrollbar (and above the one along the bottom), whatever its width on this
+    // system; where scrollbars are drawn over the text only while scrolling, room is left for one all the same
+    const lk = root.querySelector(".sted .stlocks");
+    if (lk) { const bw = ta.offsetWidth - ta.clientWidth - 2, bh = ta.offsetHeight - ta.clientHeight - 2, tall = ta.scrollHeight > ta.clientHeight + 1;
+      lk.style.right = (tall ? Math.max(bw, 12) : 0) + "px"; lk.style.bottom = Math.max(0, bh) + "px"; }
   }
   function structWidget() {
     const o = doc.outline, running = o.state === "queued" || o.state === "working", list = sections();
-    if (!stDirty) { stText = structText(list); stLocks = new Set(list.filter(x => x.locked).map(x => `${x.page}.${lineNoOf(x.page, x.line)}`)); }
+    if (!stDirty) { stText = structText(list); stLocks = new Set(list.filter(x => x.locked).map(x => `${x.page}.${lineNoOf(x.page, x.line)}/${x.level}`)); }
     const rows = parseStruct(stText || "");
     const LOCK = "M4.5 7V5a3.5 3.5 0 0 1 7 0v2M3.5 7h9v6.5h-9z", OPEN = "M4.5 7V5a3.5 3.5 0 0 1 6.7-1.4M3.5 7h9v6.5h-9z";
     return h("div", { class: "stw open" },
       h("div", { class: "stbody" },
-        h("div", { class: "sted", style: `height:${Math.min(16, Math.max(4, rows.length + 1)) * 26 + 14}px` },
+        h("div", { class: "sted", style: `height:${Math.min(16, Math.max(4, rows.length + 1)) * 25 + 16}px` },
           h("div", { class: "stback" }, h("div", { class: "mv" }, rows.map((r, i) => h("div", { class: "sl" + (r.ok && stLocks.has(r.key) ? " lk" : "") + (!r.ok && !r.blank ? " bad" : ""), "data-k": i })))),
           h("textarea", { id: "sttext", spellcheck: "false", wrap: "off", "aria-label": "The structure, one section per line", value: stText || "",
                           placeholder: "# Title of a part @ 1.1\n## A chapter in it @ 3.1",
-                          oninput: e => { stText = e.target.value; stDirty = true; draw(); }, onscroll: syncStruct,
-                          onkeydown: e => { e.stopPropagation(); if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); applyStruct(); } } }),
+                          oninput: e => { stText = e.target.value; stDirty = true; stCaret = e.target.selectionStart; autoStruct(); draw(); }, onscroll: syncStruct,
+                          onkeyup: e => { stCaret = e.target.selectionStart; }, onclick: e => { stCaret = e.target.selectionStart; },
+                          // (leaving the box: what was typed and saved is set out again in the index's own form)
+                          onblur: e => { stCaret = e.target.selectionStart; if (stDirty && stText === stSaved) { stDirty = false; draw(); } },
+                          onkeydown: e => { e.stopPropagation(); if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); clearTimeout(stTimer); autoStruct(0); } } }),
           h("div", { class: "stlocks" }, h("div", { class: "mv" }, rows.map((r, i) => r.ok
             ? h("button", { class: "lkb" + (stLocks.has(r.key) ? " on" : ""), "data-k": i, "aria-pressed": String(stLocks.has(r.key)), "aria-label": stLocks.has(r.key) ? `Unlock “${r.title}”` : `Lock “${r.title}”`,
                             title: stLocks.has(r.key) ? "Locked: a rewrite by the model keeps this section exactly. Click to unlock." : "Lock this section, so a rewrite by the model keeps it", onclick: () => toggleLock(r.key) },
                 svg(stLocks.has(r.key) ? LOCK : OPEN, 13))
             : h("span", { class: "lkb none", "data-k": i }))))),
-        h("div", { class: "hint", style: "font-size:11px;line-height:1.4" }, "One section per line: # for a part, ## or ### for what is inside it, the title, then @ page.line where it starts. Delete a line to remove a section. The padlock keeps a section through a rewrite by the model."),
-        h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
-          h("button", { class: "btn small primary", disabled: !stDirty, title: "Ctrl+Enter", onclick: applyStruct }, "Apply"),
-          stDirty ? h("button", { class: "btn small", onclick: () => { stDirty = false; openStruct(); } }, "Discard") : null,
-          h("button", { class: "aibtn add", disabled: page().state !== "ready" || !page().lines.length, title: "Adds a line for a section starting at the line selected on this page",
-                        onclick: () => { const p = page(), k = Math.max(1, p.lines.findIndex(l => l.id === sel) + 1), l = p.lines[k - 1];
-                          const row = `# ${l && l.role === "heading" ? l.text : "New section"} @ ${n}.${k}`;
-                          const lines = (stText || "").split("\n").filter(x => x.trim()); const parsed = parseStruct(lines.join("\n"));
-                          if (parsed.some(r => r.ok && r.key === `${n}.${k}`)) { toast("A section already starts at this line."); return; }
-                          let at = parsed.findIndex(r => r.ok && (r.page > n || (r.page === n && r.lineNo > k))); if (at < 0) at = lines.length;
-                          lines.splice(at, 0, row); stText = lines.join("\n"); stLocks.add(`${n}.${k}`); stDirty = true; draw(); } }, h("i", {}, "+"), "Add at the selected line")),
+        h("button", { class: "stinfohd", "aria-expanded": String(stInfo), onclick: () => { stInfo = !stInfo; S.stInfo = stInfo; draw(); } }, h("span", {}, "Info ", h("i", { "aria-hidden": "true" }, stInfo ? "▴" : "▾"))),
+        stInfo ? h("div", { class: "stinfo" },
+          h("pre", { class: "stex", "aria-label": "How an entry is written" },
+            h("b", {}, "#"), " Top level\n",
+            "   ", h("b", {}, "##"), " Middle level\n",
+            "      ", h("b", {}, "###"), " Bottom level  ", h("span", { class: "at" }, "@ page number.line number")),
+          h("div", { class: "hint keep" }, h("span", { class: "at" }, "@ 12.3"), " is page 12, line 3: where the entry starts. Delete a line to remove its entry. The padlock keeps an entry through a rewrite by the model.")) : null,
+        h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" },
+          // (no Apply: what is typed is saved a moment after the typing stops, once every line can be read)
+          (() => { const bad = rows.filter(r => !r.ok && !r.blank).length;
+            return h("span", { class: "stsave" + (bad ? " bad" : ""), role: "status" }, bad ? `${plural(bad, "line")} in red cannot be read yet: not saved` : stBusy ? "Saving…" : ""); })(),
+          h("span", { class: "grow" }),
+          h("button", { class: "aibtn make atbtn", disabled: page().state !== "ready" || !page().lines.length || sel == null, title: sel == null ? "Select a line in the transcription first" : "Puts the place of the line selected in the transcription (@ page.line) into the text where the cursor is",
+                        onclick: () => { const p = page(), k = p.lines.findIndex(l => l.id === sel) + 1; if (k < 1) return;
+                          const ta = document.getElementById("sttext"), text = stText || "", at = Math.max(0, Math.min(text.length, stCaret != null ? stCaret : text.length));
+                          // on an empty line a whole entry is begun; elsewhere only the place is put in
+                          const ls = text.lastIndexOf("\n", at - 1) + 1, le = text.indexOf("\n", at), lineNow = text.slice(ls, le < 0 ? text.length : le);
+                          const l = p.lines[k - 1], put = lineNow.trim() ? (/\s$/.test(text.slice(0, at)) || at === ls ? "" : " ") + `@ ${n}.${k}` : `# ${l && l.role === "heading" ? l.text : "New section"} @ ${n}.${k}`;
+                          stText = text.slice(0, at) + put + text.slice(at); stCaret = at + put.length; stDirty = true; autoStruct(); draw();
+                          if (ta) { ta.focus(); ta.setSelectionRange(stCaret, stCaret); } } },
+            h("i", {}, "@"), "Insert selected line's position at cursor")),
         h("div", { class: "aibox", style: "padding-top:10px;border-top:1px solid var(--line2)" },
           h("div", { class: "field" }, h("label", { for: "stprompt" }, "Notes to AI"),
-            h("textarea", { id: "stprompt", rows: 2, maxlength: 600, value: stPrompt != null ? stPrompt : (o.prompt || ""), placeholder: "For example: one section per letter; treat the licences and dedication as one opening section",
+            h("textarea", { id: "stprompt", rows: 2, "data-fit": "1", maxlength: 600, value: stPrompt != null ? stPrompt : (o.prompt || ""), placeholder: "For example: one section per letter; treat the licences and dedication as one opening section",
                             oninput: e => { stPrompt = e.target.value; }, onkeydown: e => e.stopPropagation() })),
           h("div", { class: "aiflow" },
             h("div", { class: "airow", "data-k": "outline" }, h("div", { class: "grow" }, h("b", {}, "Sections")),
@@ -2330,8 +2930,16 @@ async function viewReview(id, pageArg, tabArg) {
               h("button", { class: "aibtn " + (list.length ? "redo" : "make") + (stArm ? " armed" : ""), disabled: !sum.ready || running || stDirty,
                             title: stDirty ? "Apply or discard your changes first" : (list.length ? "The model proposes the sections again; only the locked ones are kept" : "The model reads the transcription and proposes the sections"),
                             onclick: () => { if (list.length && !stArm) { stArm = true; draw(); return; } buildOutline(false); } },
-                h("i", {}, list.length ? "↻" : "✦"), stArm ? "Click again: replaces all but the locked" : (list.length ? "Rewrite sections" : "Create sections"))))),
-        running ? h("div", { class: "row jobline" }, h("span", { class: "spinner" }), h("span", {}, "The model is working out the sections… ", engine.step === "outline" ? engine.message : "")) : null,
+                h("i", {}, list.length ? "↻" : "✦"), stArm ? "Click again to replace" : (list.length ? "Rewrite sections" : "Create sections"))),
+            // (the summaries have a row of their own under the sections', so the pane's least width fits each row on one line)
+            h("div", { class: "airow", "data-k": "scenes" }, h("div", { class: "grow" }, h("b", {}, "Summaries")),
+              h("button", { class: "aibtn " + (list.length && !list.some(x => x.kind === "scene") ? "go" : "add"), disabled: !list.length || !sum.ready || running || stDirty, title: !list.length ? "Summaries go under sections: create the sections first" : stDirty ? "Apply or discard your changes first" : "The model reads each chapter (each section with none inside it) and adds, under its title, a short summary of each situation it is made of. One call a chapter; earlier summaries are replaced, locked ones stay.", onclick: () => buildOutline(false, true) }, h("i", {}, "+"), "Add summaries")))),
+        (() => { if (!running) { aiTrack("outline", false); return null; }
+          // (where it stands comes with the document: the part it is on, of how many, and when it began)
+          const parts = o.parts || 0, done = Math.max(0, (o.part || 0) - 1) + (o.subs ? Math.max(0, (o.sub || 0) - 1) / o.subs : 0), t0 = o.state === "working" && o.started ? o.started * 1000 : Date.now(), gone = (Date.now() - t0) / 1000;
+          const tr = aiTrack("outline", true, parts, done), left = o.state === "queued" ? null : (parts && done ? steady("outline:" + id + ":" + o.started, gone / done * (parts - done), done) : tr.left);
+          return aiBar([o.state === "queued" ? (engine && engine.held ? "The queue is paused" : o.paused ? "Put down while newer work is done; it goes on after that" : "In line for the model") : (o.scenes ? "Summarising the chapters" : "Working out the sections"),
+                        parts && o.state !== "queued" ? (o.subs ? ` · checking title ${Math.min(o.subs, Math.max(1, o.sub))} of ${o.subs} on its page` : ` · ${o.scenes ? "chapter" : "part"} ${Math.min(parts, Math.max(1, o.part))} of ${parts}`) : ""], left, t0, null); })(),
         o.state === "error" ? h("div", { class: "note", style: "margin:0" }, "It could not be worked out. ", o.error) : null));
   }
   // ---- left navigation: sections of the document, then its pages
@@ -2347,17 +2955,45 @@ async function viewReview(id, pageArg, tabArg) {
     for (let i = 0; i < k; i++) { const from = Math.floor(i * N / k) + 1, to = Math.floor((i + 1) * N / k); parts.push({ label: from === to ? `Page ${from}` : `Pages ${from}–${to}`, level: 1, from, to, named: false }); }
     return parts;
   }
-  function jumpTo(from) {
+  /* From a section's title in the transcription to its place: the section is chosen and the page list goes to its pages.
+     An index that is open is scrolled to the entry; one that is folded away stays folded. Nothing is opened for editing. */
+  function toIndex(sec) {
+    secSel = sec.id; draw(); jumpTo(sec.page, sec.id);
+    const rail = root.querySelector(".rail"), b = root.querySelector(`.rail .toc button[data-sec="${sec.id}"]`);
+    if (b && rail && (railOpen() || rail.classList.contains("show"))) { b.scrollIntoView({ block: "center" }); b.classList.add("ping"); setTimeout(() => b.classList.remove("ping"), 1200); }
+  }
+  function jumpTo(from, sid, quiet) {
+
+    /* The list is scrolled so that what was asked for begins at its top with every title over it in view: a part
+       of the document from its panel's own title, a chapter from its title under the part's (which stays up). */
     const list = root.querySelector(".plist"), row = list && list.querySelector(`[data-page="${from}"]`);
     if (!row) return;
-    const box = row.closest(".sgroup"), first = box && box.querySelector(".prow") === row;
-    const head = first ? (box.previousElementSibling && box.previousElementSibling.classList.contains("phd") ? box.previousElementSibling : box) : row;
-    list.scrollTo({ top: head.offsetTop - 8, behavior: "smooth" });
+    const box = row.closest(".sgroup"), srun = row.closest(".srun"), panel = row.closest(".stop");
+    const y = el => list.scrollTop + el.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    const hgt = el => el ? el.offsetHeight : 0, head = (el, c) => el && el.querySelector(":scope > " + c);
+    // what begins here, from the outside in: the panel, the chapter's run, the box, or only the page
+    let at = row, held = 0;
+    if (box && box.querySelector(".prow") === row) { at = box;
+      if (srun && srun.querySelector(".sgroup") === box && head(srun, ".phd")) at = srun;
+      if (panel && srun && panel.querySelector(".srun") === srun && (at === srun || !head(srun, ".phd")) && head(panel, ".phd")) at = panel; }
+    // the titles over it that are held at the top of the list while it is scrolled: room is left for them
+    if (at !== panel) held += hgt(head(panel, ".phd.l1"));
+    if (at === box || at === row) held += hgt(head(srun, ".phd.l2"));
+    if (at === row) held += hgt(head(box, ".sgt"));
+    const want = Math.max(0, y(at) - held - (at === panel ? 6 : 5));
+    // (following the model: at once and without taking the focus; a smooth scroll would be cut short by the next redraw)
+    if (quiet) { if (Math.abs(list.scrollTop - want) > 6) list.scrollTop = want; return; }
+    list.scrollTo({ top: want, behavior: "smooth" });
     row.focus({ preventScroll: true });
   }
   function markRail() {
     const list = root.querySelector(".plist"); if (!list) return;
-    const rows = [...list.querySelectorAll(".prow")], topRow = rows.find(r => r.offsetTop + r.offsetHeight > list.scrollTop + 4);
+    /* The first page in view, by where the rows really are on the screen. (Their offsetTop was used, which counts from
+       the section's own box since the sections became boxes: the wrong page was found, and its entry in the index stayed
+       lit in white beside the one chosen.) The rows run down the list in order, so the first in view is found by halving. */
+    const rows = list.querySelectorAll(".prow"), edge = list.getBoundingClientRect().top + 4;
+    let lo = 0, hi = rows.length - 1, topRow = null;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (rows[mid].getBoundingClientRect().bottom > edge) { topRow = rows[mid]; hi = mid - 1; } else lo = mid + 1; }
     const at = topRow ? +topRow.dataset.page : 1;
     // one entry at a time: the lowest listed section the top page of the list is in
     let best = null;
@@ -2378,6 +3014,22 @@ async function viewReview(id, pageArg, tabArg) {
     pop.style.left = (r.right + 10) + "px";
     pop.style.top = Math.max(8, Math.min(window.innerHeight - ph - 8, r.top + r.height / 2 - ph / 2)) + "px";
   }
+  let rdNow = new Set(), rdMark = new Map(), rdTries = 0, railShow = false, wasBusy = {}, rdSeen = "";
+  const aiBusy = () => ["queued", "working"].includes((doc.outline || {}).state) || Object.values(doc.jobs || {}).some(j => j.state === "queued" || j.state === "working");
+  // switched on while the model is at work: what it is doing is shown at once (the panel, the pages read), not only from its next start
+  function followAi(on) { setFollow(on, true); if (on) { wasBusy = {}; rdSeen = ""; followNow(); } else { railShow = false; draw(); } }
+  let railHeld = false;
+  function onRailMove(e) {
+    /* Past the index's right edge: an unpinned index folds away. This holds whether it was opened by the pointer or has just
+       been unpinned with the pointer still on it; the button last clicked in it loses the keyboard focus, which would keep
+       it open. */
+    const rail = root.querySelector(".rail"), box = rail && (rail.querySelector(".railin") || rail);
+    if (!rail || e.clientX <= box.getBoundingClientRect().right + 6) return;
+    railHeld = false; rail.classList.remove("show");
+    if (!rail.classList.contains("auto")) return;
+    const a = document.activeElement; if (a && rail.contains(a) && !["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName)) a.blur();
+  }
+  const railOpen = () => pinned || (railShow && ["queued", "working"].includes(doc.outline.state));      // (shown by itself while the index is written, in follow mode)
   let pinned = false;                                       // the Index stays open only when pinned (or while it is being edited)
   try { pinned = localStorage.getItem("traslado.pin") === "1"; } catch (e) { /* no storage here */ }
   let secSel = null;                                        // a section picked by clicking its box of pages (until another page is opened)
@@ -2403,7 +3055,11 @@ async function viewReview(id, pageArg, tabArg) {
     if (chosenSec) {          // the section picked in the pages: itself if it is listed, else the lowest listed section it lies in
       curPart = parts.findIndex(pt => pt.id === secSel);
       if (curPart < 0) parts.forEach((pt, k) => { if (chosenSec.page >= pt.from && chosenSec.page <= pt.to && (curPart < 0 || pt.level >= parts[curPart].level)) curPart = k; });
-    } else parts.forEach((pt, k) => { if (n >= pt.from && n <= pt.to && (curPart < 0 || pt.level >= parts[curPart].level)) curPart = k; });
+    } else {
+      // (several sections can share the open page: the one the selected line stands in, not simply the last of them)
+      const at = sel != null ? lineNoOf(n, sel) : null;
+      parts.forEach((pt, k) => { if (n >= pt.from && n <= pt.to && !(at != null && pt.named && pt.from === n && pt.line && lineNoOf(n, pt.line) > at) && (curPart < 0 || pt.level >= parts[curPart].level)) curPart = k; });
+    }
     const starts = {};
     sections().forEach(s => { (starts[s.page] = starts[s.page] || []).push(s); });
     // The pages in boxes, one per lowest branch of the structure: a section with no sections inside it. The
@@ -2437,34 +3093,48 @@ async function viewReview(id, pageArg, tabArg) {
     closeRow();
     const deepest = sections().reduce((m, x) => Math.max(m, x.level || 1), 0);      // how deep this document's structure goes: no more levels are offered than it has
     return [
-      h("div", { class: "rail" + (stOpen ? " wide" : (pinned ? "" : " auto")), style: stOpen ? `flex-basis:${stWidth()}px` : "",
+      h("div", { class: "rail" + (stOpen ? " wide" : (railOpen() ? "" : " auto" + (railHeld ? " show" : ""))), style: stOpen ? `flex-basis:${stWidth()}px` : `--rw:${tocWidth()}px`,
                  // unpinned, it folds away when the pointer leaves, also after something in it was clicked (which leaves the keyboard focus there)
-                 onmouseleave: e => { const a = document.activeElement; if (!pinned && !stOpen && a && e.currentTarget.contains(a) && !["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName)) a.blur(); } },
+                 // unpinned, it opens under the pointer and stays open until the pointer goes past its right edge (onRailMove): moving
+                 // up into the top bar, or down past the list, does not fold it
+                 onmouseenter: e => { if (!railHeld) { railHeld = true; e.currentTarget.classList.add("show"); } } },
        h("div", { class: "railmini", "aria-hidden": "true" }, svg("M2 3.5h5M3.5 5v3.5h2.5M6 8.5h5M7.5 10v3h2M9.5 13h4.5", 15), h("span", {}, "Index")),
        h("div", { class: "railin" },
-        h("div", { class: "railhead" }, h("div", { class: "caps" }, "Index"),
-          stOpen || deepest < 2 ? null : [h("span", { class: "brico", title: "How many levels of sections are listed" }, svg("M2 3.5h5M3.5 5v3.5h2.5M6 8.5h5M7.5 10v3h2M9.5 13h4.5", 15)), h("label", { class: "sr", for: "stdepth" }, "Levels listed"),
-            h("select", { id: "stdepth", title: "How many levels of sections are listed", style: "width:52px;min-height:26px;padding:0 4px;font-size:12px",
-                          onchange: e => { depth = +e.target.value; try { localStorage.setItem("traslado.depth", String(depth)); } catch (x) { /* fine */ } draw(); } },
-              Array.from({ length: deepest }, (_x, k) => k + 1).map(v => h("option", { value: v, selected: Math.min(depth, deepest) === v }, v)))],
-          h("span", { class: "grow" }),
-          ["queued", "working"].includes(doc.outline.state) ? h("span", { class: "spinner", style: "width:11px;height:11px", title: "The model is working out the sections" }) : null,
-          stOpen ? h("button", { class: "btn small dark", title: "Back to the list of sections", onclick: () => { setStOpen(false); draw(); } }, "Done")
-            : h("button", { class: "iconbtn pin" + (pinned ? " on" : ""), "aria-pressed": String(pinned), "aria-label": pinned ? "Unpin the index: let it fold away" : "Pin the index open",
-                            title: pinned ? "Pinned open. Click to let the index fold away when the pointer leaves it." : "Pin the index open", onclick: () => { pinned = !pinned; try { localStorage.setItem("traslado.pin", pinned ? "1" : "0"); } catch (x) { /* fine */ } draw(); } },
-                svg("M6 2.5h4l-.6 4 2.1 2.3H4.5l2.1-2.3zM8 8.8v4.7", 15))),
+        h("div", { class: "railhead" },
+          // the title row: Pin at the far left (the first thing under the pointer when the index opens from the left edge), the
+          // title in the middle; the row under it: how deep the list goes at the left, Edit at the right
+          h("div", { class: "rh1" },
+            stOpen ? h("span", {}) : h("button", { class: "btn small hbtn pin" + (railOpen() ? " on" : ""), "aria-pressed": String(railOpen()), "aria-label": railOpen() ? "Unpin the index: let it fold away" : "Pin the index open",
+                            title: railOpen() ? "Pinned open. Click to let the index fold away when the pointer leaves it." : "Pin the index open",
+                            onclick: () => { const on = !railOpen(); pinned = on; railShow = false; railHeld = !on; try { localStorage.setItem("traslado.pin", pinned ? "1" : "0"); } catch (x) { /* fine */ } draw(); } },      // (unpinned with the pointer on it: it stays until the pointer leaves to the right)
+                 svg("M6 2.5h4l-.6 4 2.1 2.3H4.5l2.1-2.3zM8 8.8v4.7", 14), h("span", { class: "lbl" }, "Pin")),
+            h("div", { class: "rtitle", role: "heading", "aria-level": "2" }, "Index"),
+            h("span", { class: "rend" },
+              ["queued", "working"].includes(doc.outline.state) ? h("span", { class: "spinner", style: "width:11px;height:11px", title: "The model is working out the sections" }) : null,
+              null)),
+          stOpen ? h("div", { class: "rh2" }, h("span", { class: "rdepth" }, "Editing"), h("span", { class: "grow" }),
+                     h("button", { class: "btn small hbtn dark", title: "Back to the list of sections", onclick: () => { setStOpen(false); draw(); } }, svg(ICON.ok, 14), h("span", { class: "lbl" }, "Done")))
+          : h("div", { class: "rh2" },
+            deepest < 2 ? null : [h("label", { class: "rdepth", for: "stdepth", title: "How many levels of sections are listed" }, "Depth", svg("M2 3.5h5M3.5 5v3.5h2.5M6 8.5h5M7.5 10v3h2M9.5 13h4.5", 15)),
+              h("select", { id: "stdepth", title: "How many levels of sections are listed", style: "width:52px;min-height:26px;padding:0 4px;font-size:13px",
+                            onchange: e => { depth = +e.target.value; try { localStorage.setItem("traslado.depth", String(depth)); } catch (x) { /* fine */ } draw(); } },
+                Array.from({ length: deepest }, (_x, k) => k + 1).map(v => h("option", { value: v, selected: Math.min(depth, deepest) === v }, v)))],
+            h("span", { class: "grow" }),
+            h("button", { class: "btn small hbtn edit", "aria-label": "Edit the index", title: "Edit the index: add, rename, move or lock sections, or have the model write them", onclick: () => { setStOpen(true); openStruct(); } },
+              svg("M3 13l.6-2.9L10.9 2.8l2.3 2.3-7.3 7.3zM9.6 4.1l2.3 2.3", 14), h("span", { class: "lbl" }, "Edit")))),
         stOpen ? structWidget() :
-        h("div", { class: "toc", role: "group", "aria-label": parts[0] && parts[0].named ? "Sections of the document" : "Parts of the document", title: "Double-click a section to edit the index as text",
+        h("div", { class: "toc" + (parts.some(pt => pt.level === 3) ? " deep" : ""), role: "group", "aria-label": parts[0] && parts[0].named ? "Sections of the document" : "Parts of the document", title: "Double-click a section to edit the index as text",
                    ondblclick: e => { if (e.target === e.currentTarget) { setStOpen(true); openStruct(); } } },
-          parts[0] && !parts[0].named ? h("button", { class: "btn link small", style: "align-self:flex-start;margin:2px 6px 6px", onclick: () => { setStOpen(true); openStruct(); } }, "No sections yet · set them up") : null,
-          parts.map((pt, k) => h("button", { class: "tl l" + pt.level + (pt.named ? "" : " plain"), "data-k": k, "data-from": pt.from, "data-to": pt.to, "data-level": pt.level, title: `${pt.label} (${pt.from === pt.to ? "page " + pt.from : "pages " + pt.from + "–" + pt.to})`,
+          outlineLive() ? h("div", { class: "hint", style: "margin:2px 8px 6px" }, sections().some(x => !x.locked) ? "As the model has written them so far; they may still change" : "Sections appear here as the model writes them") : null,
+          !outlineLive() && parts[0] && !parts[0].named ? h("button", { class: "btn link small", style: "align-self:flex-start;margin:2px 6px 6px", onclick: () => { setStOpen(true); openStruct(); } }, "No sections yet · set them up") : null,
+          parts.map((pt, k) => h("button", { class: "tl l" + pt.level + (pt.named ? "" : " plain") + (doc.outline.state === "working" && doc.outline.reading && doc.outline.reading.id && doc.outline.reading.id === pt.id ? " rd" : ""), "data-k": k, "data-from": pt.from, "data-to": pt.to, "data-level": pt.level, "data-sec": pt.id || "", title: `${pt.label} (${pt.from === pt.to ? "page " + pt.from : "pages " + pt.from + "–" + pt.to})`,
               "aria-current": String(k === curPart),
               ondblclick: () => { setStOpen(true); openStruct(); if (!pt.named) return; const key = `@ ${pt.from}.${pt.line ? lineNoOf(pt.from, pt.line) : 1}`;
                 setTimeout(() => { const ta = document.getElementById("sttext"); if (!ta) return; const rows = ta.value.split("\n"), at = Math.max(0, rows.findIndex(r => r.trimEnd().endsWith(key)));
                   const end = rows.slice(0, at + 1).join("\n").length;
                   ta.focus(); ta.setSelectionRange(end, end);                                   // the cursor at the end of the line, nothing selected
-                  ta.scrollTop = Math.max(0, 6 + at * 26 + 13 - ta.clientHeight / 2); ta.scrollLeft = 0; syncStruct(); }, 80); },
-              onclick: () => { if (pt.from !== n) goPage(pt.from); if (pt.line) { sel = pt.line; draw(); reveal("both"); } jumpTo(pt.from); } },
+                  ta.scrollTop = Math.max(0, 7 + at * 25 + 12 - ta.clientHeight / 2); ta.scrollLeft = 0; syncStruct(); }, 80); },
+              onclick: () => { if (pt.from !== n) goPage(pt.from); if (pt.named && pt.id) secSel = pt.id; if (pt.line) sel = pt.line; draw(); if (pt.line) reveal("both"); jumpTo(pt.from, pt.id); } },
             guides(k), h("span", { class: "lb" }, pt.label), h("span", { class: "rg" }, pt.from === pt.to ? pt.from : `${pt.from}–${pt.to}`),
             doc.pages.slice(pt.from - 1, pt.to).some(q => flagged.has(q.n)) ? h("span", { class: "dot amber", title: "Has lines to review" }) : null))))),
       h("div", { class: "pcol" + (wall ? " wall" : "") + (pageMarks ? "" : " plain"), style: wall ? "" : `flex-basis:${pw}px` },
@@ -2483,10 +3153,30 @@ async function viewReview(id, pageArg, tabArg) {
           h("button", { class: "btn small", disabled: !doc.pages.some(q => suggOn(q).length), title: (selPages.size ? "Turn down every suggestion on the selected pages" : "Turn down every suggestion in the document (asks first)") + ": what was first transcribed stands. For when the check has gone wrong.", onclick: () => acceptAsk(true) },
             selPages.size ? (short ? "Reject on selected" : "Reject suggestions on selected") : (short ? "Reject all" : "Reject all suggestions")))); })(),
       wall || cols >= 3 || filtering() ? h("div", { class: "pfilt" }, filterBar(pv.shown)) : null,
-      h("div", { class: "plist" + (wall || cols > 1 ? " grid" : ""), style: wall || cols > 1 ? `grid-template-columns:repeat(${across}, minmax(0, 1fr))` : "", onscroll: markRail, onmouseleave: hidePop, onpointerdown: listDown },
+      h("div", { class: "plist" + (wall || cols > 1 ? " grid" : ""), onscroll: markRail, onmouseleave: hidePop, onpointerdown: listDown },
         filtering() && !pv.shown.length ? h("div", { class: "empty", style: "padding:18px" }, "No page matches.") : null,
-        shownGroups.map((g, gi) => [g.heads.map(s => h("div", { class: "phd l" + s.level, "data-k": "h" + s.id, title: s.title }, s.title)),
-         h("div", { class: "sgroup l" + g.level + (g.title ? "" : " loose") + ((secSel ? g.id === secSel : g.pages.some(q => q.n === n)) ? " cur" : ""), "data-k": "g" + (g.id || gi), style: wall || cols > 1 ? `grid-column:span ${g.span}` : "",
+        // The document's largest sections each stand in a panel of their own, their title staying in view over
+        // their pages as the list is scrolled (and under it the title of the chapter the top of the list is in).
+        (() => { rdNow = readingNow(); const runs = []; shownGroups.forEach((g, gi) => { const top = g.heads.find(x => x.level === 1), sub = g.heads.find(x => x.level === 2);
+            if (top || !runs.length || g.level === 1) runs.push({ head: top || null, subs: [] });
+            const r = runs[runs.length - 1], last = r.subs[r.subs.length - 1];
+            // a chapter that has its own title line over its boxes is a run of its own, ending where the next chapter begins
+            if (sub || !last || (last.head && g.level <= 2)) r.subs.push({ head: sub || null, items: [] });
+            r.subs[r.subs.length - 1].items.push({ g, gi }); });
+          /* What the model is reading is marked at the largest whole thing: a part of the document when every page of it is
+             read, else a chapter, else a section's box, else the pages one by one. */
+          rdMark = new Map();
+          if (rdNow.size) { const all = items => items.every(({ g }) => g.pages.length && g.pages.every(q => rdNow.has(q.n)));
+            runs.forEach(run => { const every = run.subs.flatMap(sr => sr.items);
+              if (run.head && all(every)) { run.read = true; every.forEach(({ g }) => rdMark.set(g, "part")); return; }
+              run.subs.forEach(sr => { if (sr.head && all(sr.items)) { sr.read = true; sr.items.forEach(({ g }) => rdMark.set(g, "run")); }
+                else sr.items.forEach(({ g }) => { if (g.title && all([{ g }])) rdMark.set(g, "box"); }); }); }); }
+          return runs; })().map((run, ri) => h("div", { class: "stop" + (run.head ? " part" : "") + (run.read ? " orbit" : ""), "data-k": "run" + (run.head ? run.head.id : "r" + ri) },
+          run.head ? h("div", { class: "phd l1", "data-k": "h" + run.head.id, title: run.head.title }, run.head.title) : null,
+          run.subs.map((sr, si) => h("div", { class: "srun" + (sr.head ? " deep" : "") + (sr.read ? " orbit" : ""), "data-k": "sr" + (sr.head ? sr.head.id : ri + "." + si) },
+            sr.head ? h("div", { class: "phd l2", "data-k": "h" + sr.head.id, title: sr.head.title }, sr.head.title) : null,
+            h("div", { class: "sgrid", style: wall || cols > 1 ? `grid-template-columns:repeat(${across}, minmax(0, 1fr))` : "" }, sr.items.map(({ g, gi }) =>
+         h("div", { class: "sgroup l" + g.level + (g.title ? "" : " loose") + ((secSel ? g.id === secSel : g.pages.some(q => q.n === n)) ? " cur" : "") + (rdMark.get(g) === "box" ? " orbit" : ""), "data-k": "g" + (g.id || gi), style: wall || cols > 1 ? `grid-column:span ${g.span}` : "",
                           onclick: e => { if (e.target.closest(".prow") || Date.now() - dragEnded < 350) return;
                             if (e.shiftKey || e.ctrlKey || e.metaKey) {      // with Shift, Ctrl or Cmd: all of this section's pages are chosen, or let go if they all were
                               const ns = g.pages.filter(shows).map(q => q.n), all = ns.length && ns.every(k => selPages.has(k));
@@ -2496,7 +3186,7 @@ async function viewReview(id, pageArg, tabArg) {
           g.title ? h("div", { class: "sgt", title: g.title + " · click to select this section · Shift- or Ctrl-click to choose or let go all its pages" }, g.title) : null,
           h("div", { class: "sgp", style: wall || cols > 1 ? `grid-template-columns:repeat(${g.span}, minmax(0, 1fr))` : "" }, g.pages.filter(shows).map(q => { const l = q.n === soon ? { cls: "now", kind: "reading", text: "Starting" } : pageLabel(q), mk = gs ? gs.marks[q.n] : null, tg = (q.tags || []).map(t => pv.termOf[t]).filter(Boolean);
             return [
-              h("button", { class: "prow s-" + l.kind + (l.cls === "now" || mk === "now" || q.n === soon ? " now orbit" : "") + (pv.picked(q.n) ? " picked" : "") + (mk ? " g-" + mk : ""), "data-page": q.n, "aria-current": String(q.n === n),
+              h("button", { class: "prow s-" + l.kind + (l.cls === "now" || q.n === soon ? " now orbit" : mk === "now" ? (rdMark.has(g) ? " now" : " now orbit") : (rdNow.has(q.n) && !rdMark.has(g) ? " orbit" : "")) + (pv.picked(q.n) ? " picked" : "") + (mk && !rdMark.has(g) ? " g-" + mk : ""), "data-page": q.n, "aria-current": String(q.n === n),
                             "aria-label": `Page ${q.n}, ${l.text}`, title: (pv.why[q.n] ? pv.why[q.n] + " · " : "") + (tg.length ? tg.join(", ") : ""),
                             onclick: e => tileClick(q.n, e),
                             ondblclick: e => { if (e.shiftKey || e.ctrlKey || e.metaKey || picking) return; selPages = new Set(); anchor = null; if (n !== q.n) goPage(q.n); setFold("scan", !hideScan); },
@@ -2505,7 +3195,7 @@ async function viewReview(id, pageArg, tabArg) {
                 tg.length && (wall || cols > 1) && tagFiltering() ? h("span", { class: "tgs" }, tg.length) : null,
                 q.bookmark ? h("span", { class: "bkm", title: "Bookmarked: " + q.bookmark }) : null,
                 (q.masks || []).length ? h("span", { class: "mkd", title: `${plural(q.masks.length, "masked area")} on this page` }) : null,
-                h("span", { class: "pn" }, h("b", {}, q.n), h("span", {}, l.text)))]; })))])),
+                h("span", { class: "pn" }, h("b", {}, q.n), stateCap(q.n, l)))]; })))))))))),
        selBar(pv.chosen),
        hideScan ? foldBtn("atr" + (hideText ? " up" : ""), "Show the scan", () => setFold("scan", false), "‹") : null,
        hideScan && hideText ? foldBtn("atr down", "Show the transcription", () => setFold("text", false), "‹") : null),
@@ -2565,7 +3255,7 @@ async function viewReview(id, pageArg, tabArg) {
   /* Which line of the page text the pointer is on. A line's boxes are measured as the pointer moves (so a resized
      window or a scrolled page needs nothing recalculated), each grown to meet the rows above and below it: the
      highlight stays while the pointer is anywhere in a line's rows, also in the space between them. */
-  let hovLine = null, hovRaf = 0, hovAt = null;
+  let hovLine = null, hovRaf = 0, hovAt = null, lastNow = "";
   function flowHover(e) {
     hovAt = { x: e.clientX, y: e.clientY, flow: e.currentTarget };
     if (hovRaf) return;
@@ -2810,11 +3500,11 @@ async function viewReview(id, pageArg, tabArg) {
     const liveNow = engine && engine.doc === id && engine.live && engine.live.page === n && engine.live.lines.length && (p.state === "reading" || p.state === "checking") ? engine.live.lines : null;
     if (liveNow) return h("div", { class: "lines livepage" },
       h("div", { class: "row", style: "gap:8px" }, h("span", { class: "spinner" }), h("b", {}, p.state === "checking" ? "Checking this page against the scan…" : "Transcribing this page…"),
-        h("span", { class: "grow hint", style: "font-size:12px;text-align:right" }, "As the model writes it. You can review it when both passes are done.")),
+        h("span", { class: "grow hint", style: "font-size:13px;text-align:right" }, "As the model writes it. You can review it when both passes are done.")),
       h("div", { class: "flow livetext" + (p.state === "checking" ? " checking" : "") }, h("p", {}, liveNow.map((t, i) => [h("span", { class: "ll", "data-k": i }, t), " "]), p.state === "reading" ? h("span", { class: "caret" }) : null)));
     const fresh = doc.pages.filter(q => q.state === "new").map(q => q.n);
     if (p.state === "new") return h("div", { class: "note plain" }, h("b", {}, "This page has not been transcribed."),
-      h("div", {}, "Nothing is sent to the model until you ask. Set up the document first if you like (Transcription settings), then start."),
+      h("div", {}, "Nothing is sent to the model until you ask. Set up the document first if you like (Transcription controls), then start."),
       h("div", { class: "row" }, fresh.length > 1 ? h("button", { class: "btn primary", onclick: () => rereadPages(fresh) }, fresh.length === doc.pages.length ? `Transcribe all ${fresh.length} pages` : `Transcribe the ${fresh.length} pages not started`) : null,
         h("button", { class: "btn" + (fresh.length > 1 ? "" : " primary"), onclick: reread }, fresh.length > 1 ? `Only page ${n}` : "Transcribe this page")));
     if (!ready && !(p.state === "checking" && p.lines.length)) return p.state === "error"
@@ -2822,7 +3512,7 @@ async function viewReview(id, pageArg, tabArg) {
       : h("div", { class: "lines livepage blank", "aria-label": "The transcription appears here as it is written" });      // blank until the text comes
     if (!p.lines.length) return h("div", { class: "note" }, h("b", {}, "No text was found on this page."), h("button", { class: "btn", onclick: reread }, "Transcribe it again"));
     const starts = {};
-    sections().filter(s => s.page === n).forEach(s => { starts[s.line] = s; });
+    if (structOn) sections().filter(s => s.page === n).forEach(s => { starts[s.line] = s; });      // (the index's titles are drawn into the text unless switched off)
     [...lineSel].forEach(i => { if (!p.lines.some(l => l.id === i)) lineSel.delete(i); });
     const pickBar = lineSel.size ? h("div", { class: "tray" }, h("div", { class: "row", style: "gap:8px" },
       h("b", { class: "grow" }, `${plural(lineSel.size, "line")} selected`),
@@ -2839,7 +3529,9 @@ async function viewReview(id, pageArg, tabArg) {
       h("button", { "aria-pressed": String(!blockText), onclick: () => { blockText = false; S.blockText = false; draw(); reveal("text"); } }, "Line by line"),
       h("button", { "aria-pressed": String(blockText), onclick: () => { blockText = true; S.blockText = true; draw(); reveal("text"); } }, "Page text"));
     const viewSeg = h("div", { class: "tvrow" }, viewSeg0,
-      h("label", { class: "check mini", title: "Mark lines by their state: to review, corrected, kept, edited" }, h("input", { type: "checkbox", checked: marks, onchange: e => { marks = e.target.checked; try { localStorage.setItem("traslado.marks", marks ? "1" : "0"); } catch (x) { /* fine */ } draw(); } }), h("span", {}, "Review highlighting")),
+      // (offered only where there is something to mark: a line to review, or one corrected, kept or edited)
+      p.lines.some(l => l.status && l.status !== "ok") ? h("label", { class: "check mini", "data-k": "marks", title: "Mark lines by their state: to review, corrected, kept, edited" }, h("input", { type: "checkbox", checked: marks, onchange: e => { marks = e.target.checked; try { localStorage.setItem("traslado.marks", marks ? "1" : "0"); } catch (x) { /* fine */ } draw(); } }), h("span", {}, "Review highlighting")) : null,
+      sections().length ? h("label", { class: "check mini", "data-k": "struct", title: "Show the index's section and summary titles in the transcription, where each begins" }, h("input", { type: "checkbox", checked: structOn, onchange: e => { structOn = e.target.checked; try { localStorage.setItem("traslado.struct", structOn ? "1" : "0"); } catch (x) { /* fine */ } draw(); } }), h("span", {}, "Index titles")) : null,
       tagLine);
     if (blockText) {
       /* the page as running text: headings, paragraphs and list entries, with each written line still its own piece to click */
@@ -2875,7 +3567,7 @@ async function viewReview(id, pageArg, tabArg) {
                    onkeydown: flowKey, onblur: e => { if (flowSkip) { flowSkip = false; return; } flowSave(e.currentTarget); }, onmousedown: flowDown,
                    onmousemove: flowHover, onmouseleave: e => { hovAt = null; flowHoverSet(e.currentTarget, null); },
                    ondragstart: e => e.preventDefault() }, blocks.map((b, k) => b.type === "sec"
-          ? h("button", { class: "secchip l" + b.sec.level, contenteditable: "false", "data-k": "s" + b.sec.id, title: "Edit the structure", onclick: () => { sel = b.l.id; openStruct(); } },
+          ? h("button", { class: "secchip l" + b.sec.level, contenteditable: "false", "data-k": "s" + b.sec.id, title: "Select this section and show its pages", onclick: () => { sel = b.l.id; toIndex(b.sec); } },
               h("span", { class: "lv" }, "§".repeat(b.sec.level)), h("span", { class: "tt" }, b.sec.title), b.sec.locked ? h("span", { class: "lk" }, "locked") : null)
           : [k === 0 && figAfter.top ? h("p", { class: "figrow", contenteditable: "false", "data-k": "figtop" }, figAfter.top.map(figChip)) : null,
              h(b.type === "h" ? "h3" : "p", { class: b.type === "li" ? "li" : "", "data-k": "b" + b.lines[0].id }, b.lines.map((l, q) => piece(l, q === b.lines.length - 1))),
@@ -2902,7 +3594,7 @@ async function viewReview(id, pageArg, tabArg) {
     return h("div", { class: "lines blockmode" }, viewSeg,
       h("div", { class: "led" }, p.lines.filter(l => l.role !== "margin").concat(p.lines.filter(l => l.role === "margin")).map((l, k, all) => { const bd = BADGE[l.status], sec = starts[l.id];
         return [l.role === "margin" && (k === 0 || all[k - 1].role !== "margin") ? h("div", { class: "ledhead", "data-k": "mgh" }, "Marginal notes") : null,
-          sec ? h("button", { class: "secchip l" + sec.level, "data-k": "s" + sec.id, title: "Edit the structure", onclick: () => { sel = l.id; openStruct(); } },
+          sec ? h("button", { class: "secchip l" + sec.level, "data-k": "s" + sec.id, title: "Select this section and show its pages", onclick: () => { sel = l.id; toIndex(sec); } },
             h("span", { class: "lv" }, "§".repeat(sec.level)), h("span", { class: "tt" }, sec.title), sec.locked ? h("span", { class: "lk" }, "locked") : null) : null,
           h("div", { class: "lr" + (bd ? " st-" + l.status : "") + (l.id === sel ? " sel" : "") + (lineSel.has(l.id) ? " pick" : "") + (l.role === "heading" ? " hd" : "") + (l.role === "margin" ? " mg" : ""), "data-k": "r" + l.id, onclick: e => { if (e.target === e.currentTarget || e.target.classList.contains("no")) { if (e.ctrlKey || e.metaKey || e.shiftKey) { pickLine(l, e); return; } const t = e.currentTarget.querySelector(".tx"); if (t) t.focus(); } } },
             h("span", { class: "no" }, lineNo(l)), h("span", Object.assign({ class: "tx" + (l.indent ? " in" + l.indent : ""), "aria-label": `Line ${lineNo(l)}` }, typed(l)), l.text),
@@ -2955,57 +3647,10 @@ async function viewReview(id, pageArg, tabArg) {
       h("button", { class: "btn small", onclick: () => coverPicker.click() }, "Upload a picture…"),
       doc.cover && (doc.cover.custom || doc.cover.page > 1) ? h("button", { class: "btn small", onclick: () => coverPage(1) }, "Use the first page") : null,
       h("button", { class: "btn link small", onclick: () => { coverMenu = false; draw(); } }, "Close")) : null;
-    const configFields = () => [
-          h("label", { class: "check" }, h("input", { type: "checkbox", checked: followPref, onchange: e => setFollow(e.target.checked, true) }),
-            h("span", {}, h("b", {}, "Follow the model"), h("div", { class: "hint" }, "While the document is being transcribed, go to each page as the model starts on it and show its text as it is written. During a run, the Following control on the progress bar (or F) turns it on and off."))),
-          h("div", { class: "field" }, h("label", { for: "kind" }, "Kind of document"),
-            h("select", { id: "kind", onchange: e => opt("kind", e.target.value) },
-              [["letters", "Letters"], ["notebook", "Notebook or journal"], ["form", "Form with fields"], ["lists", "Lists and tables"], ["other", "Anything else"]]
-                .map(([v, t]) => h("option", { value: v, selected: o.kind === v }, t))),
-            h("div", { class: "hint" }, "Tells the model what to expect, so headings, paragraphs and list entries are told apart.")),
-          h("label", { class: "check" }, h("input", { type: "checkbox", checked: o.period, onchange: async e => { await opt("period", e.target.checked); draw(); } }),
-            h("span", {}, h("b", {}, "Early modern Spanish hand"), h("div", { class: "hint" }, "17th and 18th century manuscripts. Keeps the period spelling exactly (u/v, \u00e7, x for j, missing accents) and never modernises it."))),
-          o.period ? h("div", { class: "field" }, h("label", { for: "abbrev" }, "Abbreviations"),
-            h("select", { id: "abbrev", onchange: e => opt("abbrev", e.target.value) },
-              h("option", { value: "expand", selected: o.abbrev !== "keep" }, "Expand, added letters in [brackets]"),
-              h("option", { value: "keep", selected: o.abbrev === "keep" }, "Leave as written")),
-            h("div", { class: "hint" }, o.abbrev === "keep" ? "dho stays dho." : "dho becomes d[ic]ho, so you can always see what the writer wrote. The brackets can be dropped when you export.")) : null,
-          h("div", { class: "field" }, h("label", { for: "lang" }, "Language"),
-            h("input", { id: "lang", type: "text", value: o.language, placeholder: o.period ? "Spanish" : "Detected automatically", onchange: e => opt("language", e.target.value) })),
-          h("div", { class: "field" }, h("label", { for: "hints" }, "Names and words to expect"),
-            h("textarea", { id: "hints", rows: 3, placeholder: "People, places or terms that appear often", onchange: e => opt("hints", e.target.value) }, o.hints),
-            h("div", { class: "hint" }, "Helps with names, which are the hardest words to read.")),
-          h("div", { class: "field" }, h("label", { for: "checkopt" }, "Checking pass"),
-            h("select", { id: "checkopt", onchange: async e => { await opt("check", e.target.value); draw(); } },
-              h("option", { value: "on", selected: (o.check || "on") === "on" }, "Check each page against the scan after transcribing it (default)"),
-              h("option", { value: "off", selected: o.check === "off" }, "Transcribe only: no automatic check")),
-            h("div", { class: "hint" }, "After transcribing a page, the model reads it again against the scan and suggests corrections for you to accept or reject. That doubles the time a page takes. A small model can do this badly, suggesting changes to lines that were right: turn the check off for such a model. Pages can still be checked on request (Check again).")),
-          surveyField(),
-          figuresField(),
-          h("div", { class: "field" }, h("label", { for: "colsopt" }, "Two pages or columns in one picture"),
-            h("select", { id: "colsopt", onchange: async e => { await opt("columns", e.target.value); draw(); } },
-              h("option", { value: "auto", selected: (o.columns || "auto") === "auto" }, "Transcribe each column on its own, left to right"),
-              h("option", { value: "off", selected: o.columns === "off" }, "Transcribe the picture in one go")),
-            h("div", { class: "hint" }, "When the writing stands in two or more columns with a clear gap between them (both pages of an open book, or a page set in columns), each is cut out and transcribed separately, so no line is read across the gap. A narrow column of names beside the text is not split off. The divisions are drawn on the scan.")),
-          h("div", { class: "field" }, h("label", { for: "fold" }, "Books photographed open"),
-            h("select", { id: "fold", onchange: async e => { await opt("fold", e.target.value); draw(); } },
-              h("option", { value: "auto", selected: (o.fold || "auto") === "auto" }, "Mask the facing page when the model sees a book"),
-              h("option", { value: "on", selected: o.fold === "on" }, "Always look for the fold"),
-              h("option", { value: "off", selected: o.fold === "off" }, "Never mask automatically")),
-            h("div", { class: "hint" }, "A strip of the facing page beyond the fold is painted over before transcription, so its words are not picked up. Masks are shown on the scan and can be changed there."),
-            h("div", { class: "row", style: "gap:6px;flex-wrap:wrap" },
-              h("button", { class: "btn small", disabled: !doc.pages.length, onclick: () => docMasks("find") }, "Look for the fold on every page now"),
-              doc.pages.some(q => (q.masks || []).some(m => m.by === "auto")) ? h("button", { class: "btn small", onclick: () => docMasks("clear") }, "Remove the automatic masks") : null),
-            foldDocSay ? h("div", { class: "foldsay", role: "status" }, foldDocSay) : null),
-          h("div", { class: "hint" }, "Changes apply to pages not yet transcribed, and new documents start with the same settings. A finished page can be transcribed again with the Transcribe button."),
-    ];
     const deleteRow = () => 
           confirmDelete ? h("div", { class: "row" }, h("button", { class: "btn danger", onclick: async () => { try { await api("DELETE", `/api/docs/${id}`); nav("#/library"); } catch (e) { toast(e.message); } } }, "Delete document"),
               h("button", { class: "btn", onclick: () => { confirmDelete = false; draw(); } }, "Cancel"))
             : h("div", {}, h("button", { class: "btn link danger", onclick: () => { confirmDelete = true; draw(); } }, "Delete this document…"));
-    const cfgSummary = [({ letters: "Letters", notebook: "Notebook or journal", form: "Form with fields", lists: "Lists and tables" })[o.kind] || "Any kind of document",
-      o.period ? "early modern Spanish hand" : null, o.period ? (o.abbrev === "keep" ? "abbreviations left as written" : "abbreviations expanded") : null,
-      o.language ? o.language : null, o.hints ? "names given" : null].filter(Boolean).join(" · ");
     const pv = pageView();
     const isDoc = t => t === "config" || t === "keywords";
     const shownTab = tab;
@@ -3013,16 +3658,11 @@ async function viewReview(id, pageArg, tabArg) {
     const ctlBtn = (k, label, icon, tip) => h("button", { class: "btn ctl" + (shownTab === k ? " on" : ""), "aria-pressed": String(shownTab === k), "data-ctl": k, title: tip, onclick: () => openPanel(k) }, svg(icon, 16), h("span", {}, label));
     const busyPage = p.state === "reading" || p.state === "checking";
     const many = [...selPages].sort((x, y) => x - y);
-    const paneTitle = { text: "Transcription", config: "Transcription settings", keywords: "Keyword and entity extraction", ask: "Ask the model" }[shownTab];
+    const paneTitle = { text: "Transcription", config: "Transcription controls", keywords: "Keyword and entity extraction", ask: "Ask the model" }[shownTab];
     const sugg = ready ? p.lines.filter(l => l.status === "flag" && l.suggest).length : 0;
     const twNow = Math.max(300, Math.min(maxTw(), tw));
-    const side2 = shownTab === "config" ? h("div", { class: "lines doctab cfgpanel" + (helpOn ? " showhelp" : "") },
-        h("div", { class: "scard" }, h("div", { class: "schd" }, h("b", {}, `Page ${n}`), h("span", { class: "hint keep" }, "instructions and excluded areas for this page only")),
-          h("div", { class: "again inpanel" }, [...againTab().childNodes])),
-        h("div", { class: "scard" + (docOpen ? "" : " shut") },
-          h("button", { class: "schd tog", "aria-expanded": String(docOpen), onclick: () => { docOpen = !docOpen; S.cfgDocOpen = docOpen; draw(); } },
-            h("span", { class: "chev" }, docOpen ? "▾" : "▸"), h("b", {}, "Whole document"), h("span", { class: "hint keep" }, docOpen ? "applies to every page" : cfgSummary)),
-          docOpen ? [h("div", { class: "cfgbody solo" }, configFields())] : null),
+    const side2 = shownTab === "config" ? h("div", { class: "lines doctab cfgpanel" },
+        h("div", { class: "scard" }, h("div", { class: "again inpanel" }, [...againTab().childNodes])),
         h("div", { class: "scard" + (keysOpen ? "" : " shut") },
           h("button", { class: "schd tog", "aria-expanded": String(keysOpen), onclick: () => { keysOpen = !keysOpen; S.keysOpen = keysOpen; draw(); } },
             h("span", { class: "chev" }, keysOpen ? "▾" : "▸"), h("b", {}, "Keyboard shortcuts")),
@@ -3030,11 +3670,13 @@ async function viewReview(id, pageArg, tabArg) {
       : (shownTab === "keywords" ? keywordsRow() : (shownTab === "ask" ? askPanel() : side));
     const fresh = doc.pages.filter(q => q.state === "new").map(q => q.n);
     const working = mine() && engine.state === "working";
+    if (working && engine.page) lastNow = `${engine.step === "check" ? "Checking" : "Transcribing"} page ${engine.page} of ${sum.pages}`;
+    if (sum.active === 0) lastNow = "";
     const nowText = sum.active === 0 ? "" : (doc.paused ? `Paused at ${sum.ready} of ${sum.pages}`
-      : (working && engine.page ? `${engine.step === "check" ? "Checking" : "Transcribing"} page ${engine.page} of ${sum.pages}`
-        // (a pause to cool is told by the model widget; here the place in the document stays)
-        : (engine.state === "cooling" ? (mine() && engine.page ? `${engine.step === "check" ? "Checking" : "Transcribing"} page ${engine.page} of ${sum.pages}` : `${sum.ready} of ${sum.pages} pages done`)
-          : (engine.state === "nomodel" || engine.state === "waiting" ? "Waiting for the model" : "Loading model"))));
+      : (working && engine.page ? lastNow
+        // (a pause to cool, and the model starting again after it, are told by the model widget; here the place in
+        //  the document stays as it was. Only a model that is not there at all is said here.)
+        : (engine.state === "nomodel" ? "Waiting for the model" : (lastNow || `${sum.ready} of ${sum.pages} pages done`))));
     mount(
       h("div", { class: "toolbar" }, h("a", { class: "back", href: "#/library" }, svg(ICON.back), "Library"),
         h("div", { class: "coverbox" },
@@ -3063,24 +3705,27 @@ async function viewReview(id, pageArg, tabArg) {
                           onclick: () => many.length ? rereadPages(many) : reread() },
               h("span", { class: "tico" }, svg("M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3M5.5 8h5M5.5 10.5h5M5.5 13h3", 20)),
               h("b", {}, many.length > 1 ? `Transcribe ${many.length} pages` : `Transcribe page ${many.length ? many[0] : n}`), h("span", { class: "eta" }, about("reread", many.length || 1))),
-          ctlBtn("config", "Transcription settings", "M3 4.5h10M3 8h10M3 11.5h10M6 3v3M10.5 6.5v3M5 10v3", "How this document is transcribed: kind of document, hand, abbreviations, names to expect, masks"),
-          ctlBtn("keywords", "Keyword and entity extraction", "M2.5 8.6V3h5.6l5.4 5.4-5.6 5.6zM5.6 6.1h.01", "Build a list of keywords and entities from the text, and tag the pages with it"),
+          ctlBtn("config", "Transcription controls", "M13.5 2.5c-4.2 0-7.6 2.2-8 6.6l-.4 1.8 1.8-.4c4.4-.4 6.6-3.800 6.600-8zM2.500 13.500l7.500-7.500M7.500 10.500l2.500-.500M5.500 8.500l.500-2.500", "Notes to the model for the document and the page, transcribing a part or all of a page again, excluded areas, columns and the automatic review"),
+          ctlBtn("keywords", "Keyword and entity extraction", "M2.5 8.5v-6h6l5 5-6 6zM5.5 5.5h.01", "Build a list of keywords and entities from the text, and tag the pages with it"),
           ctlBtn("ask", "Ask the model", "M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z", "Have the language model read the transcription to answer a question: slow, and every search is kept")),
         h("span", { class: "tgrow" }),
         sum.active > 0 ? h("div", { class: "tprog" + (Q.open ? " open" : ""), role: "button", tabindex: 0, "aria-expanded": String(Q.open), title: "What is in line for the model: change the order, or call something off",
                                   onclick: e => { if (!e.target.closest("button")) queueToggle(draw); }, onkeydown: e => { if (e.key === "Enter" && e.target === e.currentTarget) queueToggle(draw); } },
-            h("div", { class: "row", style: "gap:8px;font-size:12px" }, h("b", { class: "grow" }, nowText), h("span", { class: "hint" }, !doc.paused && sum.eta != null ? fmtDur(sum.eta) + " left" : ""),
+            h("div", { class: "row", style: "gap:8px;font-size:13px" }, h("b", { class: "grow" }, nowText), h("span", { class: "hint" }, !doc.paused && sum.eta != null ? fmtDur(steady("sum:" + id, sum.eta)) + " left" : ""),
               h("button", { class: "folchip", "aria-pressed": String(follow), title: follow ? "Following the model: each page opens as the model starts on it. Click, or press F, to stay where you are." : "Not following. Click, or press F, to go to the page being transcribed and keep up with the model.",
                             onclick: () => setFollow(!follow, true) }, h("i", {}), follow ? "Following" : "Follow")),
             h("div", { class: "row tbrow" }, h("div", { class: "bar tbar grow", role: "img", "aria-label": `${sum.ready} of ${sum.pages} pages finished` }, h("span", { style: `width:${mainPct().toFixed(2)}%` })),
               /* says what a click on this block does: it opens the queue */
               h("span", { class: "qlab" }, "Queue", sum.queue > 1 ? h("span", { class: "qn" }, String(sum.queue)) : null, h("span", { class: "qchev" }, Q.open ? "▴" : "▾"))))
-          : [sum.queue ? h("button", { class: "btn small" + (Q.open ? " on" : ""), "aria-expanded": String(Q.open), title: "What is in line for the model, in other documents too", onclick: () => queueToggle(draw) }, `Queue · ${sum.queue}`) : null,
+          : [/* the model is at other work on this document (the index, summaries, entities, categories, tagging, a question): the same Follow switch */
+             aiBusy() ? h("button", { class: "folchip", "data-k": "fol", "aria-pressed": String(follow), title: follow ? "Following the model: the panel its results appear in opens when it starts, and the lists keep to what it is reading. Click, or press F, to stay where you are." : "Not following. Click, or press F, to see what the model is working on as it works.",
+                                      onclick: () => followAi(!follow) }, h("i", {}), follow ? "Following" : "Follow") : null,
+             sum.queue ? h("button", { class: "btn small" + (Q.open ? " on" : ""), "aria-expanded": String(Q.open), title: "What is in line for the model, in other documents too", onclick: () => queueToggle(draw) }, `Queue · ${sum.queue}`) : null,
              /* how much is left to review is said in the bottom bar, with the page's own count */
              fresh.length ? h("span", { class: "pill" }, fresh.length === sum.pages ? "Not transcribed yet" : `${plural(fresh.length, "page")} not started`)
                : sum.errors && !sum.ready ? h("span", { class: "pill red" }, "Could not be transcribed") : null],
-        sum.active > 0 ? h("button", { class: "btn small", onclick: async () => { await patch({ paused: !doc.paused }); draw(); } }, doc.paused ? "Resume" : "Pause") : null,
-        engineChip(engine),
+        sum.active > 0 ? h("button", { class: "btn small", onclick: async () => { await patch({ paused: !doc.paused }); draw(); } }, doc.paused ? "Resume document" : "Pause document") : null,
+        holdBtn(engine, draw), engineChip(engine),
         h("a", { class: "btn primary", href: `#/export/${id}` }, "Export")),
       queueBox(id),
       h("div", { class: "body" + (hideScan ? " noscan" : "") + (hideText ? " notext" : "") + (marks ? "" : " nomarks") },
@@ -3094,13 +3739,19 @@ async function viewReview(id, pageArg, tabArg) {
             h("span", { class: "turngrp" },
               h("button", { class: "iconbtn", "aria-label": "Turn the page a quarter to the left", title: "Turn the page a quarter to the left", onclick: () => turnPage(90) }, svg("M4.5 6.5H9a3.5 3.5 0 0 1 0 7H7M4.5 6.5 7 4M4.5 6.5 7 9", 15)),
               h("button", { class: "iconbtn", "aria-label": "Turn the page a quarter to the right", title: "Turn the page a quarter to the right", onclick: () => turnPage(270) }, svg("M11.5 6.5H7a3.5 3.5 0 0 0 0 7h2M11.5 6.5 9 4M11.5 6.5 9 9", 15))),
-            h("button", { class: "btn small ph" + (poly ? " dark" : ""), "aria-pressed": String(!!poly), title: "Exclude an area from the transcription: draw it corner by corner, and it is painted over before the page is transcribed", onclick: () => poly ? endPoly(false) : startPoly() }, poly ? "Cancel area" : "Exclude area"),
+            h("button", { class: "iconbtn bare" + (bare ? " on" : ""), "aria-pressed": String(bare), "aria-label": bare ? "Show what is drawn over the scan" : "Hide everything drawn over the scan",
+                          title: bare ? "The scan alone is shown. Click to show what is drawn over it again: lines, excluded areas, figures, columns." : "Hide everything drawn over the scan (lines, excluded areas, figures, columns) and see the picture alone",
+                          onclick: () => { bare = !bare; S.scanBare = bare; draw(); } },
+              svg(bare ? "M2 2l12 12M6.5 4.3A6.6 6.6 0 0 1 8 4.1c3.4 0 5.6 3.9 5.6 3.9a10 10 0 0 1-1.7 2.1M9.9 10.9A6 6 0 0 1 8 11.9C4.6 11.9 2.4 8 2.4 8a10 10 0 0 1 2.4-2.7" : "M2.4 8S4.6 4.1 8 4.1 13.6 8 13.6 8 11.4 11.9 8 11.9 2.4 8 2.4 8zM8 6.3a1.7 1.7 0 1 0 0 3.4 1.7 1.7 0 0 0 0-3.4z", 15)),
+            h("button", { class: "btn small ph icb" + (focusArm ? " dark" : ""), "aria-pressed": String(focusArm), disabled: p.state !== "ready", title: focusArm ? "Drag a box on the scan round the part to transcribe again. Click to cancel." : "Transcribe one part of the page again: press this, then drag a box round it on the scan",
+                          onclick: armFocus }, svg(ICO_FOCUS, 14), focusArm ? "Drag a box…" : "Focus area"),
+            h("button", { class: "btn small ph icb" + (poly ? " dark" : ""), "aria-pressed": String(!!poly), title: "Exclude an area from the transcription: draw it corner by corner, and it is painted over before the page is transcribed", onclick: () => { focusArm = false; poly ? endPoly(false) : startPoly(); } }, svg(ICO_EXCL, 14), poly ? "Cancel area" : "Exclude area"),
             h("span", { class: "zoomgrp" },
             h("button", { class: "iconbtn", "aria-label": "Zoom out", disabled: zoom !== "fit" && zoom <= 25, onclick: () => setZoom(-25) }, "−"),
             h("button", { class: "btn small" + (zoom === "fit" ? " dark" : ""), style: "min-width:52px;min-height:28px;padding:0 8px", "aria-pressed": String(zoom === "fit"),
                           title: zoom === "fit" ? "The whole page fits the height of this pane" : "Fit the whole page in this pane", onclick: () => setZoom("fit") }, zoom === "fit" ? "Fit" : zoom + "%"),
             h("button", { class: "iconbtn", "aria-label": "Zoom in", disabled: zoom !== "fit" && zoom >= 300, onclick: () => setZoom(25) }, "+"))),
-          h("div", { class: "scanwrap", onwheel: zoomWheel }, h("div", { class: "sheet" + (poly ? " drawing" : "") + (overlay ? " ov" : "") + (["reading", "checking"].includes(p.state) || (p.state === "waiting" && p.urgent) || (region && region.busy) ? " orbit" : ""), style: zoom === "fit" ? (fitW ? `width:${fitW}px` : "width:60%") : `width:${zoom}%`, onpointerdown: onDown,
+          h("div", { class: "scanwrap", onwheel: zoomWheel }, h("div", { class: "sheet" + (bare && !poly && !region ? " bare" : "") + (poly ? " drawing" : "") + (overlay ? " ov" : "") + (["reading", "checking"].includes(p.state) || (p.state === "waiting" && p.urgent) || (region && region.busy) ? " orbit" : ""), style: zoom === "fit" ? (fitW ? `width:${fitW}px` : "width:60%") : `width:${zoom}%`, onpointerdown: onDown,
                                                       ondblclick: () => { if (poly) endPoly(true); },
                                                       onclickcapture: e => { if (poly || Date.now() - dragged < 350) { e.stopPropagation(); e.preventDefault(); } } },
             h("img", { src: img(id, n), alt: `Scan of page ${n}`, draggable: "false" }),
@@ -3115,12 +3766,21 @@ async function viewReview(id, pageArg, tabArg) {
               if (ls.length < 2 || marking) return null;
               const x0 = Math.min(...ls.map(l => l.left != null ? l.left : 15)), x1 = Math.max(...ls.map(l => l.right != null ? l.right : 985)), y0 = Math.min(...ls.map(l => l.top)), y1 = Math.max(...ls.map(l => l.bottom));
               return h("div", { class: "multisel", style: `left:${x0 / 10 - 0.8}%;top:${y0 / 10 - 0.3}%;width:${(x1 - x0) / 10 + 1.6}%;height:${(y1 - y0) / 10 + 0.6}%` }); })(),
-            ready ? p.lines.filter(l => l.top != null).map(l => {
-              const x0 = l.left != null ? Math.max(0, l.left / 10 - 0.6) : 1.5, x1 = l.right != null ? Math.min(100, l.right / 10 + 0.6) : 98.5;
-              return h(overlay ? "div" : "button", { class: "band" + (l.status === "flag" ? " flag" : "") + (l.id === sel && textSel.length < 2 && !marking ? " sel" : "") + (l.box_ok === false ? " unsure" : "") + (l.role === "margin" ? " mg" : ""), "data-k": l.id,
-                            "aria-label": overlay ? null : `Line ${lineNo(l)}: ${l.text}`, title: l.box_ok === false ? "The position of this line on the scan is approximate" : null,
+            ready ? (() => {
+              // a line whose sides are not known is drawn as wide as the page's writing (the lines that are known), not the picture
+              const known = p.lines.filter(l => l.top != null && l.left != null && l.right != null && !l.fig);
+              const tx0 = known.length ? Math.min(...known.map(l => l.left)) : 60, tx1 = known.length ? Math.max(...known.map(l => l.right)) : 940;
+              const figs = (p.figures || []).filter(f => !f.removed);
+              // ... and one that is only roughly placed and falls on a picture is not drawn at all: the words in a picture
+              // (a map's names, a cover's lettering) lie anywhere, and their guide lines were a clutter across it
+              const onFig = l => l.fig || (l.box_ok === false && figs.some(f => { const cy = (l.top + l.bottom) / 2, a0 = l.left != null ? l.left : tx0, a1 = l.right != null ? l.right : tx1;
+                return (f.whole || (cy >= f.y0 && cy <= f.y1 && a0 < f.x1 && a1 > f.x0)); }));
+              return p.lines.filter(l => l.top != null && !(onFig(l) && l.id !== sel)).map(l => {
+              const x0 = Math.max(0, (l.left != null ? l.left : tx0) / 10 - 0.6), x1 = Math.min(100, (l.right != null ? l.right : tx1) / 10 + 0.6);
+              return h(overlay ? "div" : "button", { class: "band" + (l.status === "flag" ? " flag" : "") + (l.id === sel && textSel.length < 2 && !marking ? " sel" : "") + "" + (l.role === "margin" ? " mg" : ""), "data-k": l.id,
+                            "aria-label": overlay ? null : `Line ${lineNo(l)}: ${l.text}`, 
                             style: `top:${l.top / 10}%;height:${Math.max(1.2, (l.bottom - l.top) / 10)}%;left:${x0}%;width:${x1 - x0}%`, onclick: () => select(l.id, "scan") },
-                overlay ? h("span", { class: "over" }, h("span", Object.assign({ class: "ot", "aria-label": `Line ${lineNo(l)}`, onpointerdown: e => e.stopPropagation(), onclick: e => e.stopPropagation() }, typed(l, true)), l.text)) : null); }) : null)),
+                overlay ? h("span", { class: "over" }, h("span", Object.assign({ class: "ot", "aria-label": `Line ${lineNo(l)}`, onpointerdown: e => e.stopPropagation(), onclick: e => e.stopPropagation() }, typed(l, true)), l.text)) : null); }); })() : null)),
           poly ? h("div", { class: "scansay" }, h("span", { class: "grow" }, poly.pts.length ? `${plural(poly.pts.length, "corner")} placed. ${poly.pts.length >= 3 ? "Click the first corner, double-click or press Enter to close." : "Keep clicking to place corners."}` : "Excluding an area: click on the scan to place its corners. They snap to the edges."),
               h("button", { class: "btn small primary", disabled: poly.pts.length < 3, onclick: () => endPoly(true) }, "Finish"), h("button", { class: "btn small", onclick: () => endPoly(false) }, "Cancel"))
             : (foldSay[n] ? h("div", { class: "scansay" }, h("span", { class: "grow" }, foldSay[n]),
@@ -3136,8 +3796,7 @@ async function viewReview(id, pageArg, tabArg) {
         hideText ? null : h("div", { class: "psplit tsplit", role: "separator", "aria-orientation": "vertical", "aria-label": "Drag to make the transcription wider or narrower", title: "Drag to make the transcription wider or narrower", onpointerdown: e => sizeDown(e, "text") }, h("span", {})),
         h("div", { class: "pane text", style: `flex:0 0 ${twNow}px;max-width:none` },
           h("div", { class: "panehead" }, h("div", { class: "caps grow", style: "white-space:nowrap;overflow:hidden;text-overflow:ellipsis" }, paneTitle),
-            shownTab === "config" ? h("button", { class: "btn small" + (helpOn ? " dark" : ""), "aria-pressed": String(helpOn), title: "Show or hide the explanations under each setting", onclick: () => { helpOn = !helpOn; S.helpOn = helpOn; draw(); } }, "ⓘ Help") : null,
-            shownTab !== "text" ? h("button", { class: "btn small", "data-closepanel": "1", onclick: () => setTab("text") }, shownTab === "ask" ? "Close" : "Close settings") : null),
+            shownTab !== "text" ? h("button", { class: "btn small", "data-closepanel": "1", onclick: () => setTab("text") }, "Close") : null),
           foldBtn("atl", "Hide the transcription", () => setFold("text", true), "›"),
           side2)),
       h("div", { class: "foot" },
@@ -3207,8 +3866,8 @@ async function viewReview(id, pageArg, tabArg) {
     const ob = outline(btn), cb = close ? outline(close) : null, pl = Math.round(pr.left) + 1, pR = Math.round(pr.right) - 1;
     left.setAttribute("d", ob.l); right.setAttribute("d", ob.r);
     // from the button the line goes to the bottom of the row, along to the panel, across its top and a little way down each
-    // side; the right side carries on down to the height of the button that closes the panel, turns in to it from its right,
-    // and runs round it
+    // side; while it is drawn, the right side carries on down to the height of the button that closes the panel, turns in to
+    // it from its right, and runs round it; that last piece is then taken away, and the button stands free
     tail.setAttribute("d", `M${ob.cx} ${ob.bottom} V${y} H${pl} H${pR} V${y + dropLen}`);
     hook.setAttribute("d", `M${pl} ${y} V${y + dropLen}`);
     drop.setAttribute("d", cb ? `M${pR} ${y + dropLen} V${Math.max(y + dropLen, cb.cy)} H${cb.right}` : "M0 0");
@@ -3216,7 +3875,7 @@ async function viewReview(id, pageArg, tabArg) {
     const H = left.getTotalLength(), T = tail.getTotalLength(), C = cb ? cl.getTotalLength() : 1, D = cb ? drop.getTotalLength() : 1;
     const rest = (p, shown) => { p.style.strokeDasharray = "none"; p.style.strokeDashoffset = "0"; p.style.opacity = shown ? "1" : "0"; };
     // the opening button's border is its own once it is pressed (the same thin blue line), so the drawn one is seen only while it runs
-    rest(left, false); rest(right, false); rest(tail, true); rest(hook, true); rest(drop, !!cb); rest(cl, !!cb); rest(cr, !!cb);
+    rest(left, false); rest(right, false); rest(tail, true); rest(hook, true); rest(drop, false); rest(cl, !!cb); rest(cr, !!cb);      // (the piece to the closing button is only seen while it is drawn and taken away)
     if (guideFor !== k && tail.animate && !(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)) {
       const t = { duration: 520, easing: "ease-out" };
       // 1: round the opening button, thin (0 to 30%); 2: the thick line to the panel and across it (30 to 70%);
@@ -3225,7 +3884,12 @@ async function viewReview(id, pageArg, tabArg) {
       tail.animate([{ strokeDasharray: `0 ${T + 4}`, opacity: 0 }, { strokeDasharray: `0 ${T + 4}`, opacity: 0, offset: 0.29 }, { strokeDasharray: `1 ${T + 4}`, opacity: 1, offset: 0.3 }, { strokeDasharray: `${T} ${T + 4}`, opacity: 1, offset: 0.7 }, { strokeDasharray: `${T} ${T + 4}`, opacity: 1 }], t);
       hook.animate([{ opacity: 0 }, { opacity: 0, offset: 0.55 }, { opacity: 1, offset: 0.65 }, { opacity: 1 }], t);
       if (cb) {
-        drop.animate([{ strokeDasharray: `0 ${D + 4}`, opacity: 0 }, { strokeDasharray: `0 ${D + 4}`, opacity: 0, offset: 0.69 }, { strokeDasharray: `1 ${D + 4}`, opacity: 1, offset: 0.7 }, { strokeDasharray: `${D} ${D + 4}`, opacity: 1, offset: 0.78 }, { strokeDasharray: `${D} ${D + 4}`, opacity: 1 }], t);
+        // 4: the piece that led from the panel's edge to the closing button is taken away again, from the edge towards the
+        // button (right to left), so that the button stands free with its own border (to 760 ms)
+        const f = 520 / 760;
+        drop.animate([{ strokeDasharray: `0 ${D + 4}`, strokeDashoffset: 0, opacity: 0 }, { strokeDasharray: `0 ${D + 4}`, strokeDashoffset: 0, opacity: 0, offset: 0.69 * f }, { strokeDasharray: `1 ${D + 4}`, strokeDashoffset: 0, opacity: 1, offset: 0.7 * f },
+                      { strokeDasharray: `${D} ${D + 4}`, strokeDashoffset: 0, opacity: 1, offset: 0.78 * f }, { strokeDasharray: `${D} ${D + 4}`, strokeDashoffset: 0, opacity: 1, offset: f, easing: "ease-in-out" },
+                      { strokeDasharray: `${D} ${D + 4}`, strokeDashoffset: -D, opacity: 1 }], { duration: 760, easing: "linear" });
         for (const p of [cl, cr]) p.animate([{ strokeDasharray: `0 ${C + 4}`, opacity: 0 }, { strokeDasharray: `0 ${C + 4}`, opacity: 0, offset: 0.77 }, { strokeDasharray: `1 ${C + 4}`, opacity: 1, offset: 0.78 }, { strokeDasharray: `${C} ${C + 4}`, opacity: 1 }], t);
       }
     }
@@ -3270,7 +3934,8 @@ async function viewReview(id, pageArg, tabArg) {
     const N = doc.pages.length, to = { ArrowRight: n + 1, PageDown: n + 1, ArrowLeft: n - 1, PageUp: n - 1, Home: 1, End: N }[e.key];
     if (to != null) { e.preventDefault(); if (to >= 1 && to <= N && to !== n) { goPage(to); const row = root.querySelector('.prow[aria-current="true"]'); if (row) row.scrollIntoView({ block: "nearest" }); } return; }
     if (e.key === "t" || e.key === "T") { e.preventDefault(); overlay = !overlay; draw(); return; }      // the text over the scan, on and off
-    if ((e.key === "f" || e.key === "F") && sum.active > 0) { e.preventDefault(); setFollow(!follow, true); return; }   // keep up with the model, or stay here
+    if ((e.key === "f" || e.key === "F") && sum.active > 0) { e.preventDefault(); setFollow(!follow, true); return; }
+    if ((e.key === "f" || e.key === "F") && aiBusy()) { e.preventDefault(); followAi(!follow); return; }   // keep up with the model, or stay here
     if (e.key === "b" || e.key === "B") { e.preventDefault(); setBookmark(n, !bmPage().bookmark); return; }                // bookmark this page, or take it off
     if (e.key === "n" || e.key === "N") { e.preventDefault(); nextFlag(); return; }                     // on to the next line waiting for review
     if (tab !== "text") return;
@@ -3292,25 +3957,68 @@ async function viewReview(id, pageArg, tabArg) {
   let stillT = null;
   const onStir = () => { root.classList.add("stirring"); clearTimeout(stillT); stillT = setTimeout(() => root.classList.remove("stirring"), 1500); };
   window.addEventListener("mousemove", onStir);
+  window.addEventListener("mousemove", onRailMove);
   const onResize = () => { if (!sizing && !drag && !dragSel) draw(); else fitSheet(); };      // the panes are sized from the window
   window.addEventListener("pointermove", selMove); window.addEventListener("pointerup", selUp); window.addEventListener("pointercancel", selUp);
   window.addEventListener("pointermove", sizeMove); window.addEventListener("pointerup", sizeUp); window.addEventListener("pointercancel", sizeUp);
   const ticker = setInterval(() => { const b = root.querySelector(".tbar > span"); if (b && doc) b.style.width = mainPct().toFixed(2) + "%"; }, 250);
   window.addEventListener("resize", onResize);
+  function followNow() {
+        const on = k => !!doc.jobs && !!doc.jobs[k] && doc.jobs[k].state === "working";
+        const busyNow = { keywords: on("vocab") || on("types") || on("tag"), ask: on("search"), index: doc.outline.state === "working" };
+        let drawn = false;
+        if (followPref) {
+          if (busyNow.index && !wasBusy.index && !stOpen) railShow = true;
+          for (const k of ["keywords", "ask"]) if (busyNow[k] && !wasBusy[k] && tab !== k) {
+            if (hideText) { hideText = false; S.hideText = false; fitW = 0; }
+            if (k === "ask") { askView = "chat"; askChat = doc.jobs.search.chat || null; askEnter = true; }
+            setTab(k); drawn = true; }
+        }
+        wasBusy = busyNow;
+        if (!drawn) draw();
+        const lt = root.querySelector(".livepage .livetext"); if (lt) lt.scrollTop = lt.scrollHeight;
+        const rd = [...readingNow()], key = rd.length ? rd[0] + "-" + rd[rd.length - 1] + ":" + ((doc.outline.reading || {}).id || "") : "";
+        // the pages being read, in the page list (the page open stays open): where the reading begins is brought to the top,
+        // under the titles that stay there, so that as much of what is read as fits is in view. Done again for the next two
+        // updates, because the list is laid out anew as results come in.
+        if (key !== rdSeen) { rdSeen = key; rdTries = 3; }
+        if (followPref && rd.length && rdTries > 0) { rdTries--; jumpTo(rd[0], null, true); }
+        /* ... and, while summaries are written, the section they go under, in the index and in its editor. This is done at
+           every change, not only when the model moves on: each summary added above pushes the place further down. */
+        const sec = followPref && doc.outline.state === "working" && doc.outline.reading && doc.outline.reading.id;
+        if (sec) {
+          const toc = root.querySelector(".rail .toc"), it = toc ? toc.querySelector(`button[data-sec="${sec}"]`) : null;
+          if (it) { const nx = it.nextElementSibling, held = nx && getComputedStyle(it).position === "sticky" && getComputedStyle(nx).position !== "sticky";      // (a title held at the top reports where it is held, not where it belongs)
+            const top = (held ? nx.offsetTop - it.offsetHeight : it.offsetTop) - toc.offsetTop, want = Math.max(0, top - toc.clientHeight / 3); if (Math.abs(toc.scrollTop - want) > 12) toc.scrollTop = want; }
+          const ta = document.getElementById("sttext"), x = sections().find(q => q.id === sec);
+          if (ta && x && !stDirty) { const key = `@ ${x.page}.${lineNoOf(x.page, x.line)}`, rows = ta.value.split("\n"), at = rows.findIndex(r => r.trimStart().startsWith("#".repeat(x.level) + " ") && r.trimEnd().endsWith(key));
+            if (at >= 0) { const lh = parseFloat(getComputedStyle(ta).lineHeight) || 26, want = Math.max(0, 6 + at * lh - ta.clientHeight / 3); if (Math.abs(ta.scrollTop - want) > 4) { ta.scrollTop = want; ta.scrollLeft = 0; syncStruct(); } } }
+        }
+  }
   const timer = setInterval(async () => {
     const busy = ["queued", "working"].includes(doc.outline.state);
     const ae = document.activeElement;
-    // (the chat bar keeps the focus after a question is sent: the answer's progress must still be shown)
-    const typing = ae && ae.id !== "askq" && ((["INPUT", "SELECT", "TEXTAREA"].includes(ae.tagName) && ae.type !== "checkbox") || ae.isContentEditable);
+    // (the chat bar keeps the focus after a question is sent: the answer's progress must still be shown; so must the
+    // index's while its editor has the focus: what is typed there is held apart from the document, and is not touched)
+    const typing = ae && ae.id !== "askq" && !(ae.closest && ae.closest(".rail") && !renaming) && ((["INPUT", "SELECT", "TEXTAREA"].includes(ae.tagName) && ae.type !== "checkbox") || ae.isContentEditable);
     const jobsOn = Object.values(doc.jobs || {}).some(j => j.state === "queued" || j.state === "working");
     if (editing != null || typing || drag || poly || nodeDrag || noteDrag || dragSel || sizing || renaming || (region && region.busy) || !(sum.active > 0 || page().state !== "ready" || busy || jobsOn || groupRun)) return;
-    const sig = () => JSON.stringify([doc.pages.map(q => [q.state, q.lines.length]), doc.outline.state, doc.outline.sections.length, engine && engine.state, engine && engine.message, engine && engine.live, doc.jobs, doc.vocab, doc.pages.map(q => [q.tags, q.masks, q.img || 0, q.figures]), doc.options, doc.name, doc.cover, sum.ready, sum.flags, doc.paused]);
+    const sig = () => JSON.stringify([doc.pages.map(q => [q.state, q.lines.length]), doc.outline.state, doc.outline.sections.length, (doc.outline.live || []).length, doc.outline.paused, doc.outline.part, doc.outline.sub, doc.outline.reading, engine && engine.state, engine && engine.message, engine && engine.live, doc.jobs, doc.vocab, doc.pages.map(q => [q.tags, q.masks, q.img || 0, q.figures]), doc.options, doc.name, doc.cover, sum.ready, sum.flags, doc.paused]);
     try { const before = sig(); await load();
       if (!(sum.active > 0) && follow !== followPref) follow = followPref;      // the run is over: back to the document's setting for the next one
       if (follow && engine && engine.doc === id && engine.page && engine.page !== n && engine.state === "working") { byModel = true; goPage(engine.page); byModel = false; return; }
-      if (sig() !== before) { draw(); const lt = root.querySelector(".livepage .livetext"); if (lt) lt.scrollTop = lt.scrollHeight; } } catch (e) { /* next tick */ }
+      if (sig() !== before) {
+        // while the index is being written, a list that stands at its end follows the new lines; one scrolled up is left where it is
+        const atEnd = [...(outlineLive() && !doc.outline.scenes ? root.querySelectorAll("#sttext, .rail .toc, .rail .railin") : []),
+                       ...(doc.jobs && doc.jobs.search && doc.jobs.search.state === "working" ? root.querySelectorAll(".askpanel .chat") : [])].filter(e => e.scrollHeight - e.scrollTop - e.clientHeight < 30);
+        /* Following the model through its other work too (the document's Follow setting): the panel where the
+           results appear is opened when such work starts (once: closed by hand, it stays closed), and the lists
+           are brought to what the model is reading whenever that moves on. */
+        followNow();
+        atEnd.forEach(e => { if (e.isConnected) e.scrollTop = e.scrollHeight; }); if (atEnd.length) syncStruct();
+      } } catch (e) { /* next tick */ }
   }, 800);
-  alive.cleanup = () => { const rg = document.getElementById("routeguide"); if (rg) rg.remove(); if (window.CSS && CSS.highlights) CSS.highlights.delete("search"); clearInterval(timer); document.removeEventListener("keydown", onKey); document.removeEventListener("selectionchange", onSelChange); hidePop(); window.removeEventListener("resize", onResize); clearInterval(ticker); window.removeEventListener("mousemove", onStir); clearTimeout(stillT); root.classList.remove("stirring");
+  alive.cleanup = () => { const rg = document.getElementById("routeguide"); if (rg) rg.remove(); if (window.CSS && CSS.highlights) CSS.highlights.delete("search"); clearInterval(timer); document.removeEventListener("keydown", onKey); document.removeEventListener("selectionchange", onSelChange); hidePop(); window.removeEventListener("resize", onResize); clearInterval(ticker); window.removeEventListener("mousemove", onStir); window.removeEventListener("mousemove", onRailMove); clearTimeout(stillT); root.classList.remove("stirring");
     window.removeEventListener("pointermove", selMove); window.removeEventListener("pointerup", selUp); window.removeEventListener("pointercancel", selUp);
     window.removeEventListener("pointermove", sizeMove); window.removeEventListener("pointerup", sizeUp); window.removeEventListener("pointercancel", sizeUp); document.body.classList.remove("sizing");
     window.removeEventListener("pointermove", onMove); window.removeEventListener("pointerup", onUp); window.removeEventListener("pointercancel", onUp); };
@@ -3335,7 +4043,13 @@ async function viewReview(id, pageArg, tabArg) {
 async function viewExport(id, fmtArg) {
   const alive = guard();
   const st = { fmt: fmtArg === "traslado" ? "traslado" : "docx", layout: "reflow", mark: true, images: false, plain: false, page: 1, prev: null, busy: false, saved: "", layer: false,
-               figs: S.expFigs || "inline", figKind: S.expFigKind || "zip", index: S.expIndex !== false };
+               figs: S.expFigs || "inline", figKind: S.expFigKind || "zip", index: S.expIndex !== false,
+               toc: S.expToc !== false, tocLevels: new Set(Array.isArray(S.expTocLevels) ? S.expTocLevels : [1, 2, 3]) };
+  // the table of contents asked for: the levels of sections it lists (none when it is left out)
+  const tocAsk = () => st.toc ? [1, 2, 3].filter(l => st.tocLevels.has(l)) : [];
+  const tocRows = () => { const pv = st.prev, want = tocAsk(); return pv && want.length && !["pdf", "traslado", "figs"].includes(st.fmt) ? (pv.contents || []).filter(r => want.includes(r.level)).map(r => ({ ...r, depth: want.indexOf(r.level) })) : []; };
+  function setToc(patch) { Object.assign(st, patch); S.expToc = st.toc; S.expTocLevels = [...st.tocLevels]; st.saved = ""; draw();
+    const sc = scroller(), t = sc && sc.querySelector("#pvtoc"); if (sc) sc.scrollTo({ top: t ? Math.max(0, sc.scrollTop + t.getBoundingClientRect().top - sc.getBoundingClientRect().top - headH() - 14) : 0, behavior: "smooth" }); }
   const FORMATS = [["docx", "Word", ".docx, editable"], ["pdf", "Searchable PDF", "The scan with the text behind it"], ["md", "Markdown", ".md, plain and portable"], ["txt", "Plain text", ".txt"],
                    ["traslado", "Traslado file", "Scans, text and history, for another Traslado user"],
                    ["figs", "Figures", "The pictures found on the pages, with their captions"]];
@@ -3377,7 +4091,7 @@ async function viewExport(id, fmtArg) {
   async function run() {
     st.busy = true; st.saved = ""; draw();
     try {
-      const r = await api("POST", `/api/docs/${id}/export`, { format: st.fmt === "figs" ? figFmt() : st.fmt, layout: st.layout, mark: st.mark, images: st.images, plain: st.plain, figs: st.figs, index: st.index });
+      const r = await api("POST", `/api/docs/${id}/export`, { format: st.fmt === "figs" ? figFmt() : st.fmt, layout: st.layout, mark: st.mark, images: st.images, plain: st.plain, figs: st.figs, index: st.index, toc: tocAsk() });
       if (r instanceof Response) {
         const blob = await r.blob(), cd = r.headers.get("content-disposition") || "";
         const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
@@ -3400,6 +4114,9 @@ async function viewExport(id, fmtArg) {
         h("figcaption", {}, h("div", {}, h("b", {}, `Figure ${f.num}`), ` · page ${f.page}`), h("div", {}, f.caption || h("i", {}, "No caption")),
           st.figKind !== "grid" ? h("small", {}, `figure-${String(f.num).padStart(3, "0")}-p${f.page}….jpg · caption ${({ page: "printed on the page", model: "written by the model", you: "written by you" })[f.from] || "none"}`) : null))))];
     }
+    const toc = tocRows();
+    if (toc.length) { out.push(h("h3", { class: "sec l1", id: "pvtoc" }, "Contents"), h("p", { class: "pfref" }, "The numbers are pages of the original document."));
+      toc.forEach((r, i) => out.push(h("div", { class: "ixrow tocrow d" + r.depth, "data-k": "toc" + i, style: `margin-left:${r.depth * 22}px` }, h("div", { class: "ixl" }, r.depth ? h("span", {}, r.title) : h("b", {}, r.title), h("span", { class: "dots" }), h("span", { class: "pg" }, r.page))))); }
     for (const sh of pv.sheets || []) {
       out.push(h("div", { class: "pbreak", "data-n": sh.n, role: "separator", "aria-label": `Page ${sh.n} begins` }, h("span", {}, `Page ${sh.n}`)));
       if (pdf) out.push(h("div", { class: "pframe", style: sh.w && sh.h ? `aspect-ratio:${sh.w}/${sh.h}` : "" },
@@ -3499,6 +4216,13 @@ async function viewExport(id, fmtArg) {
               h("span", {}, "The original page image above each page's text")) : null,
             (pv.index || []).length ? h("label", { class: "check" }, h("input", { type: "checkbox", checked: st.index, onchange: e => { S.expIndex = e.target.checked; set({ index: e.target.checked }); } }),
               h("span", {}, "An index of the entities at the end", h("div", { class: "hint" }, `${pv.index.reduce((a, g) => a + g.rows.length, 0)} entities under their categories, each with its definition and its pages.`))) : null),
+          // a table of contents from the index of sections, at the start: all levels unless one is switched off
+          (pv.contents || []).length && !pdf && !share && !pics ? h("div", { class: "tocopt" },
+            h("label", { class: "check" }, h("input", { type: "checkbox", id: "exptoc", checked: st.toc, onchange: e => setToc({ toc: e.target.checked }) }),
+              h("span", {}, "A table of contents at the start", h("div", { class: "hint" }, "The document's index of sections, each with its page."))),
+            st.toc ? h("div", { class: "toclv" }, [1, 2, 3].filter(l => pv.contents.some(r => r.level === l)).map(l => { const n = pv.contents.filter(r => r.level === l).length;
+              return h("label", { class: "check mini", "data-k": "lv" + l }, h("input", { type: "checkbox", checked: st.tocLevels.has(l), onchange: e => { const v = new Set(st.tocLevels); e.target.checked ? v.add(l) : v.delete(l); setToc({ tocLevels: v }); } }),
+                h("span", {}, ["Top level", "Second level", "Third level"][l - 1], h("small", {}, ` · ${n}`))); })) : null) : null,
           pv.period && !share && !pics ? h("label", { class: "check" }, h("input", { type: "checkbox", checked: st.plain, onchange: e => set({ plain: e.target.checked }) }),
             h("span", {}, "Write expanded abbreviations without brackets", h("div", { class: "hint" }, pdf ? "q[ue] is stored as que in the hidden text, so searches find it." : "q[ue] is written que."))) : null,
           share ? h("div", { class: "field", style: "gap:6px" }, h("div", { class: "label" }, "What is in it"),

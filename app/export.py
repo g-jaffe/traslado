@@ -39,10 +39,10 @@ def _join(parts, text, unreviewed):
 
 
 def sections_by_place(doc):
-    """{page n: {line id: section}} from the document's structure."""
+    """{page n: {line id: [the sections that begin there, the outermost first]}} from the document's structure."""
     out = {}
     for s in (doc.get("outline") or {}).get("sections") or []:
-        out.setdefault(s["page"], {})[s["line"]] = s
+        out.setdefault(s["page"], {}).setdefault(s["line"], []).append(s)       # a part and its first chapter begin at one line
     return out
 
 
@@ -148,7 +148,10 @@ def page_blocks(page, layout="reflow", plain=False, sections=None, note_start=0,
         text = with_marks(ln.get("text") or "", marks.get(ln.get("id"), []), note_mark, plain)
         flagged = ln.get("status") == "flag"
         role = ln.get("role") or "text"
-        sec = sections.get(ln.get("id"))
+        here = sections.get(ln.get("id")) or []
+        for over in here[:-1]:         # the sections this one stands in that begin here too: their titles first
+            blocks.append({"type": "section", "level": over.get("level") or 1, "parts": [{"text": over.get("title") or "", "unreviewed": False, "glue": ""}]})
+        sec = here[-1] if here else None
         if sec:
             same = " ".join(text.lower().split()) == " ".join((sec.get("title") or "").lower().split())
             if role == "heading" or same:
@@ -206,6 +209,18 @@ def page_ranges(ns):
         out.append(str(ns[i]) if j == i else (f"{ns[i]}–{ns[j]}" if j > i + 1 else f"{ns[i]}, {ns[j]}"))
         i = j + 1
     return ", ".join(out)
+
+
+def contents(doc, levels=(1, 2, 3)):
+    """The table of contents from the document's sections -> [{level, title, page}], only the levels asked for, in
+    reading order. `depth` is how far an entry is set in: its level among the levels that are shown."""
+    want = sorted({int(x) for x in (levels or ()) if str(x).isdigit() and 1 <= int(x) <= 3}) if not isinstance(levels, bool) else [1, 2, 3]
+    out = []
+    for sx in sorted((doc.get("outline") or {}).get("sections") or [], key=lambda x: (x.get("page") or 0, 0)):
+        lv = int(sx.get("level") or 1)
+        if lv in want and str(sx.get("title") or "").strip():
+            out.append({"level": lv, "depth": want.index(lv), "title": " ".join(str(sx["title"]).split()), "page": int(sx.get("page") or 1)})
+    return out
 
 
 def index_entries(doc):
@@ -268,11 +283,14 @@ def _flat(parts, mark=None):
 
 
 # -- Markdown and plain text
-def to_markdown(doc, layout="reflow", mark=True, plain=False, figs="off", index=False):
+def to_markdown(doc, layout="reflow", mark=True, plain=False, figs="off", index=False, toc=()):
     esc = lambda t: re.sub(r"^(\s*)([#>+*-]|\d+[.)])(\s)", r"\1\\\2\3", t)       # a line that would turn into a list or heading
     m = (lambda t: f"<mark>{t}</mark>") if mark else None
     structured = bool((doc.get("outline") or {}).get("sections"))
     out = [f"# {doc.get('name') or 'Untitled'}", ""]
+    rows = contents(doc, toc) if toc else []
+    if rows:                                               # the table of contents: the sections, set in by level, with their pages
+        out += ["## Contents", ""] + [f"{'  ' * r['depth']}- {esc(r['title'])}, {r['page']}" for r in rows] + [""]
     for pg in document_blocks(doc, layout, plain, "[^{}]", figs):
         run = []
         for b in pg["blocks"]:
@@ -323,9 +341,17 @@ def to_markdown(doc, layout="reflow", mark=True, plain=False, figs="off", index=
     return "\n".join(out).rstrip() + "\n"
 
 
-def to_text(doc, layout="reflow", mark=True, plain=False, figs="off", index=False):
+def to_text(doc, layout="reflow", mark=True, plain=False, figs="off", index=False, toc=()):
     m = (lambda t: f"[?] {t}") if mark else None
     out = [doc.get("name") or "Untitled", ""]
+    rows = contents(doc, toc) if toc else []
+    if rows:
+        wide = min(72, max(len("    " * r["depth"] + r["title"]) for r in rows) + 4)
+        out += ["CONTENTS", ""]
+        for r in rows:
+            left = "    " * r["depth"] + r["title"]
+            out.append(left + " " + "." * max(2, wide - len(left)) + " " + str(r["page"]))
+        out += ["", ""]
     for pg in document_blocks(doc, layout, plain, "[{}]", figs):
         for b in pg["blocks"]:
             if b["type"] in ("figure", "figref"):
@@ -371,13 +397,37 @@ def to_text(doc, layout="reflow", mark=True, plain=False, figs="off", index=Fals
 
 
 # -- Word
-def to_docx(doc, store, layout="reflow", mark=True, images=False, plain=False, figs="off", index=False):
+def to_docx(doc, store, layout="reflow", mark=True, images=False, plain=False, figs="off", index=False, toc=()):
     import docx
     from docx.enum.text import WD_BREAK, WD_COLOR_INDEX
     from docx.shared import Inches, Pt
     d = docx.Document()
     d.core_properties.title = doc.get("name") or "Untitled"
     d.add_heading(doc.get("name") or "Untitled", level=1)
+    toc_rows = contents(doc, toc) if toc else []
+    if toc_rows:
+        # The table of contents, as in a printed book: each section set in by its level, its page at the right margin
+        # after a row of dots; then the text begins on a new page.
+        from docx.enum.text import WD_TAB_ALIGNMENT, WD_TAB_LEADER
+        d.add_heading("Contents", level=2)
+        note = d.add_paragraph()
+        nr = note.add_run("The numbers are pages of the original document.")
+        nr.italic = True
+        nr.font.size = Pt(9)
+        sec0 = d.sections[-1]
+        right0 = sec0.page_width - sec0.left_margin - sec0.right_margin
+        for r in toc_rows:
+            par = d.add_paragraph()
+            par.paragraph_format.left_indent = Inches(0.28 * r["depth"])
+            par.paragraph_format.space_after = Pt(2 if r["depth"] else 4)
+            par.paragraph_format.space_before = Pt(6 if r["depth"] == 0 else 0)
+            par.paragraph_format.tab_stops.add_tab_stop(right0 - Inches(0.28 * r["depth"]), WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
+            run = par.add_run(r["title"])
+            run.bold = r["depth"] == 0
+            if r["depth"] >= 2:
+                run.font.size = Pt(9.5)
+            par.add_run("\t" + str(r["page"])).font.size = Pt(9.5 if r["depth"] >= 2 else 11)
+        d.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
 
     def write(par, parts):
         for pt in parts:
@@ -571,14 +621,14 @@ def to_pdf(doc, store, plain=False):
     return bytes(pdf.output())
 
 
-def export(doc, store, fmt, layout="reflow", mark=True, images=False, plain=False, who="", source=False, figs="inline", index=True):
+def export(doc, store, fmt, layout="reflow", mark=True, images=False, plain=False, who="", source=False, figs="inline", index=True, toc=()):
     """-> (bytes, file name, mime type). With source, the export is put inside a Traslado file, which also
     holds the scans, the transcription and its history."""
     fmt = fmt if fmt in MIME else "md"
     base = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", doc.get("name") or "Untitled").strip()[:80] or "Untitled"
     if source and fmt != "traslado":
         from . import package
-        data, name, _mime = export(doc, store, fmt, layout, mark, images, plain, who, figs=figs, index=index)
+        data, name, _mime = export(doc, store, fmt, layout, mark, images, plain, who, figs=figs, index=index, toc=toc)
         return package.pack(doc, store, who, extra=(name, data)), base + package.EXT, MIME["traslado"]
     if fmt == "traslado":
         from . import package
@@ -591,11 +641,11 @@ def export(doc, store, fmt, layout="reflow", mark=True, images=False, plain=Fals
         from . import figexport
         return figexport.to_grid(doc, store), f"{base} - figures.jpg", MIME[fmt]
     if fmt == "md":
-        data = to_markdown(doc, layout, mark, plain, figs, index).encode("utf-8")
+        data = to_markdown(doc, layout, mark, plain, figs, index, toc).encode("utf-8")
     elif fmt == "txt":
-        data = to_text(doc, layout, mark, plain, figs, index).encode("utf-8")
+        data = to_text(doc, layout, mark, plain, figs, index, toc).encode("utf-8")
     elif fmt == "docx":
-        data = to_docx(doc, store, layout, mark, images, plain, figs, index)
+        data = to_docx(doc, store, layout, mark, images, plain, figs, index, toc)
     else:
         data = to_pdf(doc, store, plain)
     return data, f"{base}.{fmt}", MIME[fmt]

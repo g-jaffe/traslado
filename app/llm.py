@@ -389,12 +389,28 @@ class Client:
             return self._squeezers[key]
 
     def structured(self, name, schema, instruction, image_jpeg=None, tail=None, system=None, short_keys=False,
-                   max_tokens=4096, stop=None, on_text=None):
+                   max_tokens=4096, stop=None, on_text=None, on_part=None):
         """One structured answer. The fixed text (instruction, schema, format note) goes first, then the image,
         then the part that changes per call, so a server with a prompt cache re-reads as little as possible.
         -> (data with ordinary keys, info about the call). Raises LLMError."""
         sq = self.squeezer(name, schema, short_keys)
         mode = self.mode
+        if on_part is not None and on_text is None:
+            # `on_part(data)`: the answer so far, as data, each time one more item of its list is complete (for
+            # showing a long list as it is written; the data is not checked, and the last word is the return value)
+            had = [0]
+
+            def on_text(text):
+                n = text.count("}") + text.count('",')
+                if n == had[0]:
+                    return
+                had[0] = n
+                data = _so_far(sq, text)
+                if data is not None:
+                    try:
+                        on_part(data)
+                    except Exception:
+                        log.debug("%s: the answer so far could not be shown", name, exc_info=True)
         note = sq.note or ""
         if mode != "grammar":
             note = (note + "\n" if note else "") + "Answer with the JSON object only, on one line."
@@ -453,6 +469,26 @@ class Client:
                 problem = "the answer did not follow the format"
                 log.warning("%s: unparsable answer, attempt %d (%s)", name, attempt + 1, str(e)[:160])
         raise LLMError(f"The model's answer could not be used: {problem}.")
+
+
+def _so_far(sq, text):
+    """An answer still being written -> its data up to the last complete item of its list, or None."""
+    text = text or ""
+    a, b, c = text.find("{"), text.rfind("}"), text.rfind('",')
+    if a < 0:
+        return None
+    tries = []
+    if c > max(a, b):
+        tries.append(text[a:c + 1] + "]}")                  # a list of plain strings: up to the last one finished
+    if b > a:
+        tries += [text[a:b + 1] + "]}", text[a:b + 1]]
+    for t in tries:
+        try:
+            data = sq.parse(t)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            continue
+    return None
 
 
 def _refused_json(error):

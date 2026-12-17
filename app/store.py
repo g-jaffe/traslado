@@ -12,7 +12,7 @@ A line:      {id, top, bottom, left, right, role, draft, text, status, suggest{t
              draft  = what the first read wrote (never changed afterwards)
              text   = what the document says now
              status = ok | flag (needs a decision) | fixed (suggestion accepted) | kept (first read kept) | edited
-An outline:  {state: none|queued|working|ready|error, error, at, sections[{id, title, level, page, line, locked, by}]}
+An outline:  {state: none|queued|working|ready|error, error, at, sections[{id, title, level, page, line, locked, by, kind?}]}
 History:     every change, as {id, t, who, kind, page, line, rev, data}. It travels with a shared document and
              is what a merge is computed from (see package.py).
 """
@@ -28,6 +28,9 @@ from pathlib import Path
 from .paths import data_dir
 
 DEFAULT_OPTIONS = {"kind": "other", "language": "", "hints": "", "never_guess": True,
+                   "notes": "",            # the editor's notes to the model, for every page of this document
+                   "parts": [],            # prompts added to those notes from the library: [{name, text}]
+                   "abbr": None,           # abbreviations expanded in [brackets]: True / False; None = as before 0.48 (see schemas.abbr_on)
                    "period": True,         # early modern Spanish hand: period spelling kept, abbreviations handled
                    "abbrev": "expand",     # with period on: "expand" -> q[ue], or "keep" as written
                    "check": "on",          # "on": each page is checked against its scan after it is transcribed; "off": never by itself
@@ -61,7 +64,13 @@ def upgrade(doc):
         doc["outline"].setdefault(k, copy.deepcopy(v))
     opts = doc.setdefault("options", {})
     for k, v in DEFAULT_OPTIONS.items():
-        opts.setdefault(k, False if k == "period" else v)         # an older document keeps how it was read
+        opts.setdefault(k, False if k == "period" else copy.deepcopy(v))         # an older document keeps how it was read
+    # (the language and the words to expect had boxes of their own before 0.48: they are now part of the notes)
+    old = [f"It is written in {opts['language']}." if str(opts.get("language") or "").strip() else "",
+           ("Names and words that may appear (use them only where the writing matches): " + " ".join(str(opts["hints"]).split())) if str(opts.get("hints") or "").strip() else ""]
+    if any(old):
+        opts["notes"] = " ".join(x for x in [str(opts.get("notes") or "").strip()] + old if x)[:1400]
+        opts["language"], opts["hints"] = "", ""
     for p in doc.get("pages", []):
         p.setdefault("rev", 1 if p.get("lines") or p.get("state") == "ready" else 0)
         if "boxes" not in p:
@@ -258,26 +267,54 @@ class Store:
             out = []
             for doc in self.docs.values():
                 made, groups = doc.get("created") or 0, {}
+                asked = {}                                 # pages of each request, done ones too: how far it has come
+                for p in doc["pages"]:
+                    asked[p.get("q") or ""] = asked.get(p.get("q") or "", 0) + 1
                 for p in doc["pages"]:
                     if p.get("state") in ACTIVE:
-                        g = groups.setdefault(p.get("q") or "", {"at": 0.0, "pages": [], "kinds": set(), "now": None})
+                        g = groups.setdefault(p.get("q") or "", {"at": 0.0, "pages": [], "kinds": set(), "now": None, "work": 0.0})
+                        g["work"] += WEIGHT.get(p.get("state"), 0.0)
                         g["at"] = max(g["at"], float(p.get("qat") or 0))
                         g["pages"].append(p["n"])
                         g["kinds"].add(p.get("qk") or ("check" if p["state"] == "checking" and p.get("lines") else "transcribe"))
                 for q, g in groups.items():
                     out.append({"doc": doc["id"], "name": doc["name"], "q": q, "kind": "check" if g["kinds"] == {"check"} else "transcribe",
                                 "at": g["at"], "left": len(g["pages"]), "of": len(doc["pages"]), "first": min(g["pages"]),
-                                "pages": g["pages"][:400], "paused": bool(doc.get("paused")), "made": made})
+                                "pages": g["pages"][:400], "paused": bool(doc.get("paused")), "made": made,
+                                "work": round(g["work"], 2), "total": max(asked.get(q, 0), len(g["pages"]))})
                 for kind, j in (doc.get("jobs") or {}).items():
                     if j.get("state") in ("queued", "working"):
                         out.append({"doc": doc["id"], "name": doc["name"], "q": "job:" + kind, "kind": kind, "at": float(j.get("qat") or 0),
                                     "left": max(0, int(j.get("total") or 0) - int(j.get("done") or 0)), "of": int(j.get("total") or 0),
-                                    "query": str(j.get("query") or "")[:80], "paused": False, "made": made})
+                                    "query": str(j.get("query") or "")[:80], "paused": False, "made": made,
+                                    "done": int(j.get("done") or 0), "started": float(j.get("started") or 0), "writing": bool(j.get("writing"))})
                 if doc["outline"].get("state") in ("queued", "working"):
                     out.append({"doc": doc["id"], "name": doc["name"], "q": "outline", "kind": "outline", "at": float(doc["outline"].get("qat") or time.time()),
-                                "left": 0, "of": 0, "paused": False, "made": made})
+                                "left": 0, "of": 0, "paused": False, "made": made, "scenes": bool(doc["outline"].get("scenes")),
+                                "part": int(doc["outline"].get("part") or 0), "parts": int(doc["outline"].get("parts") or 0), "sub": int(doc["outline"].get("sub") or 0), "subs": int(doc["outline"].get("subs") or 0),
+                                "started": float(doc["outline"].get("started") or 0) if doc["outline"].get("state") == "working" else 0.0})
             out.sort(key=lambda it: (it["paused"], -it["at"], it["made"]))
             return out
+
+    def text_chars(self, doc_id):
+        """How much transcription a document has, in characters (for the time its text takes the model to read)."""
+        with self.lock:
+            doc = self.docs.get(doc_id)
+            return sum(len(ln.get("text") or "") for p in (doc or {}).get("pages", []) for ln in p.get("lines") or [])
+
+    def newer_than(self, at):
+        """Is anything in line that was asked for after `at`? Work that takes many calls (the index, its summaries)
+        asks this between calls and steps aside for it: what was asked for most recently is done first."""
+        at = float(at or 0)
+        with self.lock:
+            for doc in self.docs.values():
+                if doc["outline"].get("state") == "queued" and float(doc["outline"].get("qat") or 0) > at:
+                    return True
+                if any(j.get("state") in ("queued", "working") and float(j.get("qat") or 0) > at for j in (doc.get("jobs") or {}).values()):
+                    return True
+                if not doc.get("paused") and any(p.get("state") in ("checking", "waiting") and float(p.get("qat") or 0) > at for p in doc["pages"]):
+                    return True
+        return False
 
     def queue_ahead(self, doc_id):
         """Pages' worth of work in documents that will be read before this one (older, not paused)."""

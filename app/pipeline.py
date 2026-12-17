@@ -267,9 +267,18 @@ def margin_from_boxes(lines):
         return lines
     lefts, rights = sorted(ln["left"] for ln in full), sorted(ln["right"] for ln in full)
     col_l, col_r = lefts[len(lefts) // 4], rights[(3 * len(rights)) // 4]
+    # The other way round first: a line the model called a marginal note that begins exactly where the lines of
+    # the text begin is no note but a short line of the text: the last word of a paragraph left alone on its
+    # line, a line of dialogue of one word. A note stands beside the column, not in it. (Where the text begins is
+    # taken from the lines themselves, so this holds for a page of two columns as for one.)
+    starts = [ln["left"] for ln in full]
+    for ln in ok:
+        if ln.get("role") == "margin" and sum(1 for x in starts if abs(x - ln["left"]) <= 12) >= 3 and ln["right"] <= col_r + 12:
+            ln["role"] = "text"
     found = []
     for ln in ok:
-        outside = ln["right"] <= col_l + 12 or ln["left"] >= col_r - 12
+        # (wholly beside the column: a word or two at the column's own left edge is narrow too, but begins with it)
+        outside = (ln["right"] <= col_l + 12 and ln["left"] < col_l - 15) or ln["left"] >= col_r - 12
         if outside and ln["right"] - ln["left"] <= 0.35 * (col_r - col_l) and ln.get("role") in ("text", "para", "item") \
                 and not _NUMBER.match(ln.get("text") or ""):         # a page or line number is not a note
             found.append(ln)
@@ -450,6 +459,7 @@ class Engine:
         self.clock = {"key": None, "t0": 0.0}                   # when work on the current page began
         self.halt = _Halt(self.stop, self.cancel)
         self.wake = threading.Event()
+        self.held = False                       # the whole queue is paused by the user: nothing new is started until it is let go
         self.busy = threading.Lock()            # held for one step, or for a connection test
         self.client, self.client_sig = None, None
         self.foreign = False             # a model other than the chosen one is loaded (a comparison is under way)
@@ -652,6 +662,7 @@ class Engine:
         if self.live["doc"] and self.live["doc"] == out.get("doc"):
             out["live"] = {"page": self.live["page"], "lines": self.live["lines"]}
         out["managed"] = self.managed.status()
+        out["held"] = bool(self.held)
         out["speed"] = self.speed()
         adv = self.settings.get()["advanced"]
         if adv.get("temp_limit_gpu") or adv.get("temp_limit_cpu"):
@@ -759,6 +770,11 @@ class Engine:
         self._rebox_old_pages()
         while not self.stop.is_set():
             self.wake.clear()
+            if self.held:                                  # paused by the user: the model stays loaded, nothing is started
+                if self.status["state"] not in ("waiting", "nomodel"):
+                    self._set("idle", "")
+                self.wake.wait(2)
+                continue
             adv = self.settings.get()["advanced"]
             work = self.store.next_work(bool(adv.get("auto_outline", True)))
             if not work:
@@ -1025,7 +1041,7 @@ class Engine:
                 part, inf = self._read_cut(client, doc, doc_id, n, {"x0": x0, "y0": 0, "x1": x1, "y1": 1000}, adv,
                                            f"\nThe image is column {k + 1} of {len(cols)} of the picture (one page of several photographed together, or one "
                                            "column of a page), cut out. Transcribe this column only, from its top to its bottom."
-                                           + schemas.page_note(doc["pages"][n - 1].get("note")), 4096,
+                                           + schemas.page_note(doc["pages"][n - 1].get("note"), doc["pages"][n - 1].get("parts")), 4096,
                                            on_text=lambda t, before=before: self._live(doc_id, n, t, before))
                 part = table_rows(part)
                 figure_text(part, self._found_figs(doc_id, n, doc["pages"][n - 1].get("masks"), cols))
@@ -1043,7 +1059,7 @@ class Engine:
             self._figures(client, doc_id, n, cols)
             return
         instruction = (schemas.READ_INSTRUCTION.format(guess=schemas.guess_line(opts)) + "\n\n" + schemas.doc_context(opts)
-                       + schemas.page_note(doc["pages"][n - 1].get("note")))
+                       + schemas.page_note(doc["pages"][n - 1].get("note"), doc["pages"][n - 1].get("parts")))
         data, info = self._call(lambda: client.structured("read", schemas.READ_SCHEMA, instruction, jpeg, None, schemas.SYSTEM,
                                                           bool(adv.get("short_keys")), 4096, self.halt,
                                                           on_text=lambda t: self._live(doc_id, n, t)))
@@ -1229,7 +1245,7 @@ class Engine:
         opts = doc.get("options") or {}
         lines = doc["pages"][n - 1]["lines"]
         instruction = (schemas.CHECK_INSTRUCTION.format(guess=schemas.guess_line(opts)) + "\n\n" + schemas.doc_context(opts)
-                       + schemas.page_note(doc["pages"][n - 1].get("note")))
+                       + schemas.page_note(doc["pages"][n - 1].get("note"), doc["pages"][n - 1].get("parts")))
         # the text as it stands: the first transcription, or what the person has since made of a line
         tail = "DRAFT:\n" + schemas.draft_listing([ln.get("text") or ln["draft"] for ln in lines])
         data, info = self._call(lambda: client.structured("check", schemas.CHECK_SCHEMA, instruction, jpeg, tail, schemas.SYSTEM,
@@ -1259,7 +1275,7 @@ class Engine:
         self.store.mutate(doc_id, lambda d: d["outline"].update(state="working", error=""))
         n_ctx = client.caps.get("n_ctx") or (s["advanced"].get("ctx") if s["backend"].get("mode") == "managed" else None) or 8192
 
-        def progress(k, total):
+        def progress(k, total, sub=0, subs=0):
             if k > 1:                                  # a long text is several calls: cool down and rest between them too
                 self.in_call = False
                 self._cool(doc_id, None, "outline")
@@ -1268,31 +1284,65 @@ class Engine:
                     self._set("cooling", f"Resting {rest:.0f} s between parts.", doc_id, None, "outline")
                     self.stop.wait(min(rest, 600))
                 self.in_call = True
-            self._set("working", f"Part {k} of {total}" if total > 1 else "", doc_id, None, "outline")
+            self._set("working", (f"Checking title {sub} of {subs} on its page" if subs else f"Part {k} of {total}") if total > 1 else "", doc_id, None, "outline")
+            # where it stands is kept with the document, so the interface can show it steadily (the engine's own
+            # message changes with every pause to cool) and work out the time left from the parts done
+            self.store.mutate(doc_id, lambda d: d["outline"].update(part=int(k), parts=int(total), sub=int(sub), subs=int(subs)) if d["outline"].get("state") == "working" else None)
+        resume = doc["outline"].get("resume")          # put down earlier for newer work: taken up where it stopped
+        if not resume:
+            # (a list emptied for a rewrite, when it was asked for, stays empty until the first sections come)
+            self.store.mutate(doc_id, lambda d: d["outline"].update(part=0, parts=0, sub=0, subs=0, started=time.time(), live=d["outline"].get("live") if d["outline"].pop("cleared", False) else None))
+        self.store.mutate(doc_id, lambda d: d["outline"].update(paused=False))
         self._set("working", "", doc_id, None, "outline")
-        keep = bool(doc["outline"].get("keep"))
+        scenes = bool(doc["outline"].get("scenes"))       # the third step alone: summaries inside the sections there are
+        keep = bool(doc["outline"].get("keep")) or scenes
+        asked_at = float(doc["outline"].get("qat") or 0)
+
+        def stays(d):                                  # the sections that are kept whatever the model finds
+            out = [dict(x) for x in d["outline"].get("sections") or [] if x.get("locked") or keep]
+            return [x for x in out if not (scenes and x.get("kind") == "scene" and not x.get("locked"))]
+
+        def live(found):                               # what has been found so far, for the interface to show as it grows
+            def put(d):
+                if d["outline"].get("state") == "working":
+                    d["outline"]["live"] = outline.tidy([dict(x) for x in found], stays(d), d, d["outline"].get("sections"))
+            self.store.mutate(doc_id, put)
+        def reading(lo, hi, sec):                      # the pages the call in hand reads (shown on the page list), and whose summaries
+            self.store.mutate(doc_id, lambda d: d["outline"].update(reading={"from": int(lo), "to": int(hi), "id": sec}))
+        hooks = {"resume": resume, "live": live, "reading": reading, "pause": lambda: self.held or self.store.newer_than(asked_at),
+                 "image": lambda n: ingest.jpeg_for_model(self.store.page_path(doc_id, n), 1024, doc["pages"][n - 1].get("masks"))}
         if keep:                                       # adding only: the model is told every section there is, is locked
             doc = dict(doc, outline=dict(doc["outline"], sections=[dict(x, locked=True) for x in doc["outline"].get("sections") or []]))
-        sections, info = self._call(lambda: self._outline_call(client, doc, n_ctx, bool(s["advanced"].get("short_keys")), progress))
+        try:
+            sections, info = self._call(lambda: self._outline_call(client, doc, n_ctx, bool(s["advanced"].get("short_keys")), progress, hooks))
+        except outline.Paused as e:
+            # something newer is in line: this goes back in line as it stands, and is taken up again after it
+            self.store.mutate(doc_id, lambda d: d["outline"].update(state="queued", resume=e.state, paused=True) if d["outline"].get("state") == "working" else None)
+            return
         self.status["last"] = {"step": "outline", "tokens": int(info["tokens"]), "seconds": round(info["seconds"], 1),
                                "write_seconds": round(info["seconds"], 1), "mode": client.mode, "mtp": None}
 
         def save(d):
             if d["outline"].get("state") != "working":
                 return
-            was = {(x["page"], x["line"]): bool(x.get("locked")) for x in d["outline"].get("sections") or []}
+            was = {(x["page"], x["line"], x["level"]): bool(x.get("locked")) for x in d["outline"].get("sections") or []}
             now_locked = [dict(x) for x in d["outline"].get("sections") or [] if x.get("locked") or keep]   # locked while it ran
+            if scenes:                                 # the summaries made before give way to the new ones
+                now_locked = [x for x in now_locked if not (x.get("kind") == "scene" and not was.get((x["page"], x["line"], x["level"])))]
             final = outline.tidy([x for x in sections if not x.get("locked")], now_locked, d, d["outline"].get("sections"))
             if keep:                                   # what was kept only for this run goes back to how its padlock stood
                 for x in final:
-                    if (x["page"], x["line"]) in was:
-                        x["locked"] = was[(x["page"], x["line"])]
-            d["outline"].update(state="ready", error="", at=time.time(), sections=final, keep=False)
+                    if (x["page"], x["line"], x["level"]) in was:
+                        x["locked"] = was[(x["page"], x["line"], x["level"])]
+            d["outline"].update(state="ready", error="", at=time.time(), sections=final, keep=False, scenes=False, resume=None, live=None, paused=False)
             d["history"].append(new_event("", "outline", data={"sections": final, "source": "model"}))
         self.store.mutate(doc_id, save)
 
-    def _outline_call(self, client, doc, n_ctx, short_keys, progress):
-        sections, info = outline.build(client, doc, n_ctx, short_keys, self.stop, progress)
+    def _outline_call(self, client, doc, n_ctx, short_keys, progress, hooks=None):
+        if doc["outline"].get("scenes"):
+            sections, info = outline.scenes(client, doc, n_ctx, short_keys, self.stop, progress, hooks)
+        else:
+            sections, info = outline.build(client, doc, n_ctx, short_keys, self.stop, progress, grouping=not doc["outline"].get("keep"), hooks=hooks)
         info.update(total_s=info["seconds"], write_s=info["seconds"])
         return sections, info
 
@@ -1454,6 +1504,8 @@ class Engine:
         short = bool(adv.get("short_keys"))
         ctx = self.n_ctx(client)
         vocab = doc["vocab"]
+        if not job.get("started"):                         # when its first step began: the time left is worked out from it
+            self.store.mutate(doc_id, lambda d: (d["jobs"].get(kind) or {}).setdefault("started", time.time()))
 
         def update(fn):
             def change(d):
@@ -1479,13 +1531,38 @@ class Engine:
             if kind == "search" and job.get("chat"):
                 # a follow-up: the turns of its conversation so far, oldest first
                 turns = sorted((x for x in doc.get("searches") or [] if (x.get("chat") or x.get("id")) == job["chat"]), key=lambda x: x.get("t") or 0)
+            if kind == "search" and job.get("full") is None:
+                # before anything is read: does the request want a short reply, or everything of a kind, in groups?
+                self._set("working", "Looking at the request", doc_id, None, "job")
+                update(lambda d, j: j.update(state="working"))
+                try:
+                    full, info = self._call(lambda: tags.intent_step(client, job.get("query"), short, self.halt))
+                except LLMError as e:
+                    if str(e) == "stopped" or getattr(e, "retryable", False):
+                        raise
+                    full, info = False, None
+                if info:
+                    finish(info)
+                update(lambda d, j: j.update(full=bool(full)))
+                return                                 # (one call a turn of the engine: newer work can come first)
             if kind == "search" and turns and not job.get("decided"):
                 if not tags.chat_fits(turns, ctx, job.get("query")):
                     raise LLMError("This conversation has grown as long as the model's context allows. Start a new conversation to go on.")
                 self._set("working", "Answering a follow-up", doc_id, None, "job")
-                update(lambda d, j: j.update(state="working", writing=True))
+                update(lambda d, j: j.update(state="working", writing=True, src=sorted({h["page"] for h in tags.merged_hits(turns)})))      # (written from the pages of the conversation: they are marked)
                 got, info = self._call(lambda: tags.follow_step(client, job.get("query"), turns, ctx, short, self.halt))
                 finish(info)
+                if got["action"] == "answer" and job.get("full") and got.get("hits"):
+                    # everything was asked for, and the pages are already here: the full, grouped reply is written from them
+                    try:
+                        summ, more = self._call(lambda: tags.summary_step(client, job.get("query"), tags.merged_hits(turns), ctx, short, self.halt, turns=turns, full=True))
+                        finish(more)
+                        if summ.get("points"):
+                            cited = {r["page"] for pt in summ["points"] for r in pt["refs"]}
+                            got = dict(got, summary=summ, hits=[h for h in tags.merged_hits(turns) if h["page"] in cited])
+                    except LLMError as e:
+                        if str(e) == "stopped" or getattr(e, "retryable", False):
+                            raise
                 if got["action"] == "answer":
                     # answered from what the conversation already holds: no page is read again
                     label = self.model_label()
@@ -1529,26 +1606,35 @@ class Engine:
             self._set("working", f"{label}: {span}" + (f" (step {k} of {total})" if total > 1 else ""), doc_id, None, "job")
             update(lambda d, j: j.update(now=list(group)))
             part = tags.read_pages(doc, set(group))
+
+            def writing(items):                            # the entries of the call in hand, as the model writes them (shown, not kept)
+                update(lambda d, j: j.update(stream=list(items)))
             if kind == "vocab":
                 so_far = [x["term"] for x in vocab["items"] if job.get("keep")] + [x["term"] for x in job["acc"]]
-                found, info = self._call(lambda: tags.vocab_step(client, part, job.get("prompt"), job["types"], so_far, len(doc["pages"]), short, self.halt))
-                update(lambda d, j: j.update(acc=j["acc"] + found, todo=j["todo"][1:], done=j["done"] + 1))
+                found, info = self._call(lambda: tags.vocab_step(client, part, job.get("prompt"), job["types"], so_far, len(doc["pages"]), short, self.halt, on_part=writing))
+                update(lambda d, j: j.update(acc=j["acc"] + found, todo=j["todo"][1:], done=j["done"] + 1, stream=[]))
             elif kind == "types":
                 so_far = [t for t in vocab["types"] if job.get("keep")] + list(job["acc"])
-                found, info = self._call(lambda: tags.types_step(client, part, job.get("prompt"), so_far, bool(job.get("keep")), short, self.halt))
-                update(lambda d, j: j.update(acc=j["acc"] + [t for t in found if t not in j["acc"]], todo=j["todo"][1:], done=j["done"] + 1))
+                found, info = self._call(lambda: tags.types_step(client, part, job.get("prompt"), so_far, bool(job.get("keep")), short, self.halt, on_part=writing))
+                update(lambda d, j: j.update(acc=j["acc"] + [t for t in found if t not in j["acc"]], todo=j["todo"][1:], done=j["done"] + 1, stream=[]))
             elif kind == "search":
-                found, info = self._call(lambda: tags.search_step(client, part, job.get("asked") or job.get("query"), short, self.halt))
+                found, info = self._call(lambda: tags.search_step(client, part, job.get("asked") or job.get("query"), short, self.halt, full=bool(job.get("full"))))
                 hits = job["acc"] + found
                 summary = None
                 if len(job["todo"]) == 1 and hits:
                     # every page has been read: one more call writes the reply from the pages' notes and quotes
                     self._set("working", "Searching: writing the answer", doc_id, None, "job")
-                    update(lambda d, j: j.update(now=[], writing=True))
+                    # (a follow-up: with the conversation so far, and the pages cited earlier beside the new ones)
+                    use = tags.merged_hits(turns, hits) if turns else hits
+                    # what this last step found is shown while the answer is written, and every page the answer is
+                    # written from is marked in the page list (src), not the pages of the step just read
+                    update(lambda d, j: j.update(now=[], writing=True, stream=list(found), src=sorted({h["page"] for h in use})))
+
+                    def wrote(k, total):                   # a full reply is written a part of the pages at a time
+                        self._set("working", "Searching: writing the answer" + (f" (part {k} of {total})" if total > 1 else ""), doc_id, None, "job")
+                        update(lambda d, j: j.update(wpart=k, wparts=total))
                     try:
-                        # (a follow-up: with the conversation so far, and the pages cited earlier beside the new ones)
-                        use = tags.merged_hits(turns, hits) if turns else hits
-                        summary, more = self._call(lambda: tags.summary_step(client, job.get("query"), use, ctx, short, self.halt, turns=turns))
+                        summary, more = self._call(lambda: tags.summary_step(client, job.get("query"), use, ctx, short, self.halt, turns=turns, full=bool(job.get("full")), progress=wrote))
                         if turns:
                             cited = {r["page"] for pt in summary.get("points") or [] for r in pt["refs"]}
                             new = {h["page"] for h in hits}
@@ -1559,7 +1645,7 @@ class Engine:
                             raise
                         log.warning("search: no closing answer (%s)", e)
                         summary = {"kind": "find", "answer": "", "points": [], "failed": str(e)[:200]}
-                update(lambda d, j: j.update(acc=j["acc"] + found, todo=j["todo"][1:], done=j["done"] + 1, summary=summary, writing=False))
+                update(lambda d, j: j.update(acc=j["acc"] + found, todo=j["todo"][1:], done=j["done"] + 1, summary=summary, writing=False, stream=[], src=None, wpart=None, wparts=None))
             elif kind == "title":
                 so_far = job["acc"][-1] if job["acc"] else None
                 got, info = self._call(lambda: tags.title_step(client, part, so_far, len(doc["pages"]), short, self.halt))
@@ -1672,6 +1758,23 @@ class Engine:
             log.warning("confirming line positions failed: %s", e)
         return info
 
+    def name_note(self, text):
+        """An abbreviation of one to four letters and a short name for a note, from the model -> {abbr, name}. Waits a little for the step in hand; raises
+        RuntimeError when the model stays busy."""
+        if not self.busy.acquire(timeout=25):
+            raise RuntimeError("The model is busy with other work. Type a name, or try again when it is free.")
+        try:
+            client = self.get_client()
+            data, _info = client.structured("notename", schemas.NOTE_NAME_SCHEMA, schemas.NOTE_NAME_INSTRUCTION, None, "THE NOTE:\n" + text,
+                                            schemas.SYSTEM, bool(self.settings.get()["advanced"].get("short_keys")), 60, self.halt)
+            abbr = re.sub(r"[^A-Za-z0-9]", "", str(data.get("abbr") or ""))[:4].upper()
+            name = " ".join(str(data.get("name") or "").split()).strip(" .")[:40]
+            if not abbr and not name:
+                raise RuntimeError("The model gave no name. Type one.")
+            return {"abbr": abbr or "".join(w[0] for w in name.split()[:4]).upper(), "name": name}
+        finally:
+            self.busy.release()
+
     def read_region(self, doc_id, n, box, note=""):
         """Read one part of a page again, cut out so the model sees only that. -> the lines it read, with boxes
         on the whole page. Waits for the step in progress to finish. Raises LLMError / RuntimeError."""
@@ -1687,7 +1790,7 @@ class Engine:
                 lines, info = self._read_cut(client, doc, doc_id, n, box, adv,
                                              "\nThe image is one part of the page, cut out to be read closely. Transcribe only what is in it; "
                                              "a line cut off by the edge of the cut-out is given as far as it can be read."
-                                             + schemas.page_note(note or doc["pages"][n - 1].get("note")), 2048)
+                                             + schemas.page_note(note or doc["pages"][n - 1].get("note"), doc["pages"][n - 1].get("parts")), 2048)
             finally:
                 self._set("idle", "")
             self._note(info, "region")

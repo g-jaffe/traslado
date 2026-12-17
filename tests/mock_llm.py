@@ -106,6 +106,30 @@ def answer(body, st):
         else:
             data = dict(zip(names, ["answer", "", "answer", "Yes: it is the same frost the first answer speaks of.",
                                     [dict(zip(pk, ["The note of page %d says so." % pages[0], [dict(zip(rk, [pages[0], 0]))]]))]]))
+    elif "keeps a note of instructions for transcribing documents" in prompt:
+        note = prompt.split("THE NOTE:", 1)[1].strip()
+        data = dict(zip(list(props), ["".join(w[0] for w in note.split()[:3]).upper() or "N", " ".join(note.split()[:3]).strip(".").capitalize()]))
+    elif "Decide what kind of reply they want" in prompt:
+        st.intent_calls = getattr(st, "intent_calls", 0) + 1
+        asked = prompt.split("THE EDITOR'S REQUEST:", 1)[1].split("\n", 1)[0].lower()
+        data = {list(props)[0]: "all instances" in asked or "every " in asked}
+    elif "Write the one or two sentences that open the reply" in prompt:
+        st.lead_calls = getattr(st, "lead_calls", []) + [prompt]
+        data = {list(props)[0]: "Frost is spoken of throughout the notebook."}
+    elif "From these alone, write the complete reply" in prompt:
+        st.full_calls = getattr(st, "full_calls", []) + [prompt]
+        pages = [int(x) for x in re.findall(r"^PAGE (\d+):", prompt, re.M)]
+        if getattr(st, "full_cap", 0) and len(pages) > st.full_cap:
+            st.cut = True                                  # more than one answer holds: the call ends at its token limit
+        ak, gk = list(props)[:2]
+        gp = (props[gk].get("items") or {}).get("properties") or {}
+        tk, ik = list(gp)[:2]
+        ip = (gp[ik].get("items") or {}).get("properties") or {}
+        xk, fk = list(ip)[:2]
+        rk = list((ip[fk].get("items") or {}).get("properties") or {})
+        half = max(1, len(pages) // 2)
+        mk = lambda ns: [{xk: "Frost is spoken of on page %d." % n, fk: [dict(zip(rk, [n, 1]))]} for n in ns]
+        data = {ak: "Frost is mentioned on %d pages." % len(pages), gk: [{tk: "Early in the notebook", ik: mk(pages[:half])}, {tk: "Later", ik: mk(pages[half:])}]}
     elif "From these alone, write what the editor is given first" in prompt:
         st.summary_calls = getattr(st, "summary_calls", []) + [prompt]
         pages = [int(x) for x in re.findall(r"^PAGE (\d+):", prompt, re.M)]
@@ -187,6 +211,24 @@ def answer(body, st):
             data = {top_key: [dict(zip(item_keys, [300, 700, "para", SAMPLE_LINE]))]}
         else:
             data = {top_key: [dict(zip(item_keys, [t, b, role, wrong or text])) for t, b, role, text, wrong in PAGE]}
+    elif "one of its entries is said to begin on this page" in prompt:
+        # the entry stands as it is: a section at its own line, under its own title
+        st.review_calls = getattr(st, "review_calls", []) + [prompt]
+        m = re.search(r'^  "(.*)", at line (\d+)$', prompt, re.M)
+        data = dict(zip(list(props), ["section", int(m.group(2)), m.group(1)]))
+    elif "give the document its top level" in prompt:
+        # three parts over the list: the first section alone, the last alone, the rest between; nothing folded or dropped
+        st.group_calls = getattr(st, "group_calls", []) + [prompt]
+        nums = [int(x) for x in re.findall(r"^(\d+)\. ", prompt.split("THE SECTIONS", 1)[-1], re.M)]
+        names = list(props)
+        pk = list((props[names[0]].get("items") or {}).get("properties") or {})
+        data = {names[0]: [dict(zip(pk, [1, "Front matter"])), dict(zip(pk, [2, "The notebook"])), dict(zip(pk, [nums[-1], "Back matter"]))] if getattr(st, "grouping", False) and len(nums) > 3 else [dict(zip(pk, [1, "All"]))],
+                names[1]: [], names[2]: []}
+    elif "as entries for a table of contents under this section" in prompt:
+        # two situations in every section it is shown: at its first line and at its fourth
+        st.scene_calls = getattr(st, "scene_calls", []) + [prompt]
+        places = re.findall(r"^(\d+)\.(\d+): ", prompt.split("THE TEXT:", 1)[-1], re.M)
+        data = {top_key: [dict(zip(item_keys, [int(places[k][0]), int(places[k][1]), t])) for k, t in ((0, "The beans are sown."), (3, "Frost is expected")) if k < len(places)]}
     elif "Work out the structure" in prompt:
         # one section at the first line of every page in the part it was given; never at a locked place
         body_text = prompt.split("THE TEXT", 1)[-1]
@@ -286,7 +328,8 @@ class Handler(BaseHTTPRequestHandler):
                 if st.pace:
                     time.sleep(st.pace)
             n_out = max(1, len(text) // 4)
-            last = {"choices": [{"delta": {}, "finish_reason": "stop"}],
+            cut, st.cut = getattr(st, "cut", False), False
+            last = {"choices": [{"delta": {}, "finish_reason": "length" if cut else "stop"}],
                     "usage": {"completion_tokens": n_out, "prompt_tokens": 900},
                     "timings": {"prompt_ms": 400.0, "predicted_ms": n_out * 12.0, "predicted_n": n_out, "prompt_n": 900}}
             self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\ndata: [DONE]\n\n")

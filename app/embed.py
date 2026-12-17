@@ -251,8 +251,9 @@ class Index:
                 if job and job["state"] in ("unavailable", "error") and time.time() - job.get("at", 0) < 3:
                     return dict(job)
                 job = self.jobs[doc_id] = {"state": "indexing", "done": 0, "total": 0, "error": "", "at": time.time()}
+                said = dict(job)                           # copied before the work starts: a small document can be
                 threading.Thread(target=self._build, args=(doc_id,), name="traslado-index", daemon=True).start()
-                return dict(job)
+                return said                                # done before this line, and the answer must still say "indexing"
         try:
             q = self.embedder.embed([" ".join(str(query).split())[:600]], query=True)[0]
         except Unavailable as e:
