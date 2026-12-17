@@ -29,6 +29,28 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "app", "vendor"))
 import squeezer as sqz                                     # noqa: E402
 
 
+def look_back(win, arch, backend, pages=4):
+    """-> (tag, assets, backend used, files, note) of the newest llama.cpp release with a build for this target,
+    looking through the last pages x 30 releases."""
+    import json
+    for page in range(1, pages + 1):
+        with sqz._get(f"https://api.github.com/repos/{sqz.LLAMA_REPO}/releases?per_page=30&page={page}") as r:
+            releases = json.loads(r.read())
+        for rel in releases:
+            assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets") or []}
+            if not any("-bin-" in n for n in assets):
+                continue
+            used, files, note = sqz.pick_assets(list(assets), backend=backend if win else "auto", system="windows" if win else "darwin",
+                                                machine="arm64" if arch == "arm64" else "x86_64")
+            files = [f for f in files if f]
+            if files:
+                return rel["tag_name"], assets, used, files, note
+        if not releases:
+            break
+    raise SystemExit(f"No {'Windows' if win else 'macOS'} {arch} build in the last {pages * 30} llama.cpp releases. "
+                     "Give an older release with --tag, or build llama.cpp for this processor yourself.")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", choices=("arm64", "x64"), help="default: this machine's")
@@ -51,6 +73,12 @@ def main():
                                         system="windows" if win else "darwin",
                                         machine="arm64" if arch == "arm64" else "x86_64")
     files = [f for f in files if f]
+    if not files and not args.tag:
+        # The newest release does not always carry every build (some have had no Intel Mac one): the newest that
+        # has a build for this computer is used instead, and the script says so.
+        newest = tag
+        tag, assets, used, files, note = look_back(win, arch, args.backend)
+        print(f"  release {newest} has no {'Windows' if win else 'macOS'} {arch} build: using {tag}, the newest that has one")
     if not files:
         raise SystemExit(f"No {'Windows' if win else 'macOS'} {arch} build in release {tag} ({note}).")
     if win and used != args.backend:

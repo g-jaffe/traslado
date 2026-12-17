@@ -196,6 +196,7 @@ function applyAnim(a) {
   window.__an = { style, color, k, sp, cache: new Map() };
   el.setAttribute("data-anim", style);
   el.style.setProperty("--an-c", color); el.style.setProperty("--an-t", t + "s"); el.style.setProperty("--an-k", String(k));
+  el.style.setProperty("--an-o", (Math.ceil((3 * k + 2) / 2)) + "px");      // how far in from its edge the ring's line is drawn (animImage)
   ANIM_RADII.forEach(r => el.style.setProperty("--an-img-" + r, animImage(style, color, k, t, r)));
   Object.keys(ANIM_BASE).forEach(st => el.style.setProperty("--an-s-" + st, animImage(st, color, k, +(ANIM_BASE[st] / sp).toFixed(3), 4)));
 }

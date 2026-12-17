@@ -1807,3 +1807,10 @@ body.sizing { cursor: col-resize; user-select: none; -webkit-user-select: none; 
 .ctls .btn.tbtn { position: relative; overflow: visible; }
 .ctls .btn.tbtn:has(+ .btn.ctl)::after { content: ""; position: absolute; left: 100%; top: calc(50% - 1.5px); width: 9px; height: 3px; background: var(--an-c); pointer-events: none; }
 /* (the Transcription controls button itself keeps the outline of the other panel buttons) */
+/* A section at work (a part, a chapter, a summary's box) is ringed ON its own border, which is hidden meanwhile: the
+   ring takes the border's place, so it neither runs over the pages inside nor reaches the box beside it or the panel
+   around it. Its corners are the box's own. (--an-o: how far in from its edge the picture draws its line.) */
+[data-anim] .stop.orbit::after, [data-anim] .srun.orbit::after, [data-anim] .sgroup.orbit::after { inset: calc(0.5px - var(--an-o, 3px)); margin: 0; z-index: 6; }
+.stop.orbit, .srun.orbit, .sgroup.orbit { border-color: transparent !important; }
+.stop.orbit::after { border-radius: 11px; --an-img: var(--an-img-11); } .srun.orbit::after { border-radius: 9px; --an-img: var(--an-img-9); }
+.sgroup.orbit::after { border-radius: 9px; --an-img: var(--an-img-9); }
