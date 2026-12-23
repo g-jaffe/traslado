@@ -1878,7 +1878,7 @@ async function viewReview(id, pageArg, tabArg) {
     // ---- the notes as they are sent: the document's, then this page's, each piece in the colour it has in the library
     const P = S.app.presets || {}, LEAD = S.app.leads || {}, OWN = "#1F5FD1", OWNP = "#0F766E";
     const seg = (k, tag, text, col, own) => h("div", { class: "nbseg" + (own ? " own" : ""), "data-k": k, style: `--c:${col}` }, h("span", { class: "nbsegtag" }, tag), h("div", { class: "nbsegtx" }, text));
-    const dTyped = docNoteNow().trim(), pTyped = noteNow().trim(), dParts = doc.options.parts || [], pParts = page().parts || [];
+    const dTyped = docNoteNow().trim(), pTyped = noteNow().trim(), dParts = Array.isArray(doc.options.parts) ? doc.options.parts : [], pParts = Array.isArray(page().parts) ? page().parts : [];
     const rules = [doc.options.period && P.esp ? seg("esp", "ESP · Early modern Spanish hand", P.esp, PRESET_COLORS.esp) : null, abbrNow() && P.abbr ? seg("abbr", "ABBR · Abbreviations", P.abbr, PRESET_COLORS.abbr) : null].filter(Boolean);
     const said = (typed, list, col, pre) => (typed ? [seg(pre + "own", "Custom note", typed, col, true)] : []).concat(list.map((x, i) => seg(pre + i, x.name ? label(x) : "Note", x.text, colorOf(x.text))));
     const dSaid = said(dTyped, dParts, OWN, "d"), pSaid = said(pTyped, pParts, OWNP, "p"), empty = !rules.length && !dSaid.length && !pSaid.length;
@@ -1924,13 +1924,13 @@ h("div", { class: "seg nbscope", role: "group", "aria-label": "Which note is bei
       noteScope === "page"
         ? notesBox({ key: "page", id: "pnote", label: "Notes to AI", note: `page ${n} only`, scope: "page",
                      placeholder: "For example: the lower half is a list of names; the last three lines are in another hand",
-                     text: noteNow, setDraft: v => { noteDraft = v; }, save: saveNote, parts: () => page().parts || [],
+                     text: noteNow, setDraft: v => { noteDraft = v; }, save: saveNote, parts: () => (Array.isArray(page().parts) ? page().parts : []),
                      setParts: async list => { take(await api("PATCH", `/api/docs/${id}/pages/${n}`, { parts: list })); },
                      // (what the document's notes already hold is not offered again for the page: the model would be told it twice)
                      taken: x => (x.key === "esp" && !!doc.options.period) || (x.key === "abbr" && abbrNow()) || (doc.options.parts || []).some(q => q.text === x.text) })
         : notesBox({ key: "doc", id: "dnote", label: "Notes to AI", presets: true, scope: "doc",
                      placeholder: "For example: the hand writes long s; the marginal notes are by another writer; expand q with a bar as que",
-                     text: docNoteNow, setDraft: v => { docNoteDraft = v; }, save: saveDocNote, parts: () => doc.options.parts || [], setParts: list => patch({ options: { parts: list } }) }),
+                     text: docNoteNow, setDraft: v => { docNoteDraft = v; }, save: saveDocNote, parts: () => (Array.isArray(doc.options.parts) ? doc.options.parts : []), setParts: list => patch({ options: { parts: list } }) }),
         h("div", { class: "aiflow" + (noteScope === "page" ? " forpage" : "") },
           h("div", { class: "airow big", "data-k": "page" }, h("div", { class: "grow" }, h("b", {}, `Page ${n}`), h("div", { class: "hint keep" }, about("reread", 1).replace(" · ", ""))),
             h("button", { class: "aibtn " + (p.state === "ready" || p.state === "error" ? "redo" : "make"), title: p.lines && p.lines.length ? "Transcribes and checks the page from the start, with these notes. What is there now is replaced; decisions made on its lines are kept in the history." : "Transcribes and checks the page, with these notes",

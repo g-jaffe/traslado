@@ -2669,6 +2669,22 @@ def test_summaries_say_what_happened():
     print("  ok  summaries: one section's bad answer does not lose the others theirs; too-short sections and failures are counted; the top level cannot empty the index")
 
 
+def test_shared_notes_stay_notes():
+    """A Traslado file keeps the library notes as a list and the abbreviations' switch as it was; a document opened from
+    one by an older version, which had turned both into text, is put right when it is loaded."""
+    from app import package as _pkg, store as _store
+    parts = [{"name": "GRAV", "title": "Grave accents", "text": "Keep the grave accents."}]
+    raw = {"uid": "u1", "name": "x", "options": {"notes": "First line.\nSecond line.", "parts": parts, "abbr": None, "period": True},
+           "pages": [{"n": 1, "state": "ready", "lines": [], "note": "p", "parts": parts}], "history": []}
+    doc = _pkg.clean_document(raw)
+    assert doc["options"]["parts"] == schemas.clean_parts(parts) and doc["options"]["abbr"] is None and doc["options"]["notes"] == "First line.\nSecond line.", doc["options"]
+    assert doc["pages"][0]["parts"] == schemas.clean_parts(parts), doc["pages"][0].get("parts")
+    old = {"options": {"parts": str(parts), "abbr": "None"}, "pages": [{"n": 1, "parts": "[]"}]}
+    _store.upgrade(old)
+    assert old["options"]["parts"] == parts and old["options"]["abbr"] is None and old["pages"][0]["parts"] == [], old["options"]
+    print("  ok  shared files: library notes stay a list and are repaired in documents opened by an older version")
+
+
 def test_anim_setting():
     """The marking of work in progress: only known styles and weights, a #rrggbb colour and a speed in range are kept."""
     from app import settings as sm
@@ -2720,7 +2736,7 @@ if __name__ == "__main__":
     skipped = []
     for fn in (test_squeezer, test_client_modes, test_free_mode_parse, test_line_logic, test_line_boxes, test_reflow_rules,
                test_structure_in_parts, test_temperature_limit, test_no_model_yet, test_runaway_recovery, test_app_flow,
-               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all, test_delete_models_and_uninstall, test_regularise, test_model_tasks, test_figures_and_notes, test_summaries_say_what_happened, test_anim_setting, test_no_console_windows):
+               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all, test_delete_models_and_uninstall, test_regularise, test_model_tasks, test_figures_and_notes, test_summaries_say_what_happened, test_shared_notes_stay_notes, test_anim_setting, test_no_console_windows):
         if os.name == "nt" and fn in POSIX_ONLY:
             # said out loud, never silently: this check is not run on Windows, and the reason
             skipped.append(fn.__name__)

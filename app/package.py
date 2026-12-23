@@ -123,7 +123,9 @@ def _event(raw, pages):
         elif isinstance(v, str):
             clean[_s(k, 24)] = v[:1000]
         elif isinstance(v, dict) and k == "options":
-            clean[k] = {a: b for a, b in v.items() if a in DEFAULT_OPTIONS and isinstance(b, (bool, str))}
+            clean[k] = {a: b for a, b in v.items() if a in DEFAULT_OPTIONS and a != "parts" and (isinstance(b, (bool, str)) or (a == "abbr" and b is None))}
+            if isinstance(v.get("parts"), list):
+                clean[k]["parts"] = __import__("app.schemas", fromlist=["x"]).clean_parts(v["parts"])
     try:
         t = float(raw.get("t"))
     except (TypeError, ValueError):
@@ -142,7 +144,17 @@ def clean_document(raw):
     opts = {}
     for k, default in DEFAULT_OPTIONS.items():
         v = (raw.get("options") or {}).get(k, default) if isinstance(raw.get("options"), dict) else default
-        opts[k] = bool(v) if isinstance(default, bool) else _s(v, 600)
+        # (each option in its own kind: the library notes are a list and the abbreviations' switch may be unset; both
+        #  were once written out as text here, which the notes panel then could not read)
+        from . import schemas
+        if k == "parts":
+            opts[k] = schemas.clean_parts(v)
+        elif k == "abbr":
+            opts[k] = v if isinstance(v, bool) else None
+        elif k == "notes":
+            opts[k] = schemas.note_text(v, 1400)
+        else:
+            opts[k] = bool(v) if isinstance(default, bool) else _s(v, 600)
     pages = []
     for k, p in enumerate(raw["pages"], 1):
         if not isinstance(p, dict):
@@ -162,7 +174,7 @@ def clean_document(raw):
                       "state": "waiting" if state == "reading" else state, "error": _s(p.get("error"), 300),
                       "checked": bool(p.get("checked")), "rev": _i(p.get("rev"), 0, 100000, 0), "rid": _s(p.get("rid"), 32),
                       "boxes": p.get("boxes") if p.get("boxes") in ("image", "model") else None, "lines": lines, "stats": stats,
-                      "boxv": _i(p.get("boxv"), 0, 100, 0), "note": _s(p.get("note"), 800),
+                      "boxv": _i(p.get("boxv"), 0, 100, 0), "note": _s(p.get("note"), 800), "parts": __import__("app.schemas", fromlist=["x"]).clean_parts(p.get("parts")),
                       "bookmark": " ".join(_s(p.get("bookmark"), 60).split()),
                       "regions": [_s(x, 32) for x in (p.get("regions") or [])[:500] if isinstance(x, str)],
                       "tags": [_s(x, 12) for x in (p.get("tags") or [])[:60] if isinstance(x, str)],

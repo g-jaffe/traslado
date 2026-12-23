@@ -581,6 +581,14 @@ Data: `~/Library/Application Support/Traslado`. Logs: `~/Library/Logs/Traslado` 
 The notes written as each change was made, newest first. They describe the app as it was then: later notes, and
 [The screens as they are now](#the-screens-as-they-are-now), take precedence.
 
+### A Traslado file opened on another computer: "parts.map is not a function" (0.59.2)
+
+Opening a Traslado file turned two of the document's options into text: the library notes added to its notes (a
+list) and the abbreviations' switch (which may be unset). The notes panel then failed on the text where it expected
+the list. `package.clean_document` now keeps each option in its own kind, and carries a page's library notes too,
+which it used to leave out; `store.upgrade` reads the text back into the list in documents already opened this
+way, so they need not be imported again; and the panel no longer fails on anything that is not a list.
+
 ### The index is not emptied by its own later steps; summaries say what happened; the Intel Mac build (0.59.1)
 
 - **Rewrite sections lost most of what it had found**, and showed no top level for it. The step that makes the

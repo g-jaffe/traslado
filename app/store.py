@@ -66,6 +66,21 @@ def upgrade(doc):
     opts = doc.setdefault("options", {})
     for k, v in DEFAULT_OPTIONS.items():
         opts.setdefault(k, False if k == "period" else copy.deepcopy(v))         # an older document keeps how it was read
+    # A document opened from a Traslado file before 0.59.2 had its library notes and the abbreviations' switch written
+    # out as text ("[{'name': ...}]", "None"): they are read back into what they were.
+    def as_list(v):
+        if isinstance(v, str):
+            try:
+                v = __import__("ast").literal_eval(v) if v.strip().startswith("[") else []
+            except (ValueError, SyntaxError):
+                v = []
+        return [x for x in v if isinstance(x, dict) and str(x.get("text") or "").strip()] if isinstance(v, list) else []
+    opts["parts"] = as_list(opts.get("parts"))
+    if not isinstance(opts.get("abbr"), bool):
+        opts["abbr"] = {"True": True, "False": False}.get(str(opts.get("abbr")), None)
+    for p in doc.get("pages") or []:
+        if isinstance(p, dict) and "parts" in p and not isinstance(p["parts"], list):
+            p["parts"] = as_list(p["parts"])
     # (the language and the words to expect had boxes of their own before 0.48: they are now part of the notes)
     old = [f"It is written in {opts['language']}." if str(opts.get("language") or "").strip() else "",
            ("Names and words that may appear (use them only where the writing matches): " + " ".join(str(opts["hints"]).split())) if str(opts.get("hints") or "").strip() else ""]
