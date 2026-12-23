@@ -1745,7 +1745,7 @@ def create_app(settings=None, store=None, engine=None):
                 return "No page has been transcribed yet, so there is nothing to work a structure out from."
             if d["outline"].get("state") != "working":
                 # keep: every section there is stays as it is, and the model only adds what is missing
-                d["outline"].update(state="queued", error="", qat=time.time(), keep=bool(body.get("keep")), scenes=bool(body.get("scenes")), part=0, parts=0, sub=0, subs=0, started=0, resume=None, paused=False,
+                d["outline"].update(state="queued", error="", note="", qat=time.time(), keep=bool(body.get("keep")), scenes=bool(body.get("scenes")), part=0, parts=0, sub=0, subs=0, started=0, resume=None, paused=False,
                                     # written anew: the list is emptied (but for what is locked) and fills as the model answers
                                     live=None if body.get("keep") or body.get("scenes") else [dict(x) for x in d["outline"].get("sections") or [] if x.get("locked")],
                                     cleared=not (body.get("keep") or body.get("scenes")))

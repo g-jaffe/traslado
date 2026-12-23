@@ -1329,14 +1329,27 @@ class Engine:
                 return
             was = {(x["page"], x["line"], x["level"]): bool(x.get("locked")) for x in d["outline"].get("sections") or []}
             now_locked = [dict(x) for x in d["outline"].get("sections") or [] if x.get("locked") or keep]   # locked while it ran
-            if scenes:                                 # the summaries made before give way to the new ones
+            if scenes and sections:                    # the summaries made before give way to the new ones (when there are new ones)
                 now_locked = [x for x in now_locked if not (x.get("kind") == "scene" and not was.get((x["page"], x["line"], x["level"])))]
             final = outline.tidy([x for x in sections if not x.get("locked")], now_locked, d, d["outline"].get("sections"))
             if keep:                                   # what was kept only for this run goes back to how its padlock stood
                 for x in final:
                     if (x["page"], x["line"], x["level"]) in was:
                         x["locked"] = was[(x["page"], x["line"], x["level"])]
-            d["outline"].update(state="ready", error="", at=time.time(), sections=final, keep=False, scenes=False, resume=None, live=None, paused=False)
+            note = ""
+            if scenes:                                 # what came of it is said, above all when little or nothing did
+                made, bits = len(sections), []
+                if not info.get("asked"):
+                    bits.append("No summaries were added: " + ("every section is too short to need one." if info.get("short") else "there is no section without sections of its own to summarise."))
+                else:
+                    if not made:
+                        bits.append("No summaries were added.")
+                    if info.get("failed"):
+                        bits.append(f"The model's answer could not be used for {info['failed']} of {info['asked']} sections ({info.get('why') or 'no reason given'}).")
+                    if info.get("empty"):
+                        bits.append(f"For {info['empty']} of {info['asked']} sections the model gave no summary, or placed it on lines outside the section.")
+                note = " ".join(bits)
+            d["outline"].update(state="ready", error="", note=note, at=time.time(), sections=final, keep=False, scenes=False, resume=None, live=None, paused=False)
             d["history"].append(new_event("", "outline", data={"sections": final, "source": "model"}))
         self.store.mutate(doc_id, save)
 

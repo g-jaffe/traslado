@@ -581,6 +581,27 @@ Data: `~/Library/Application Support/Traslado`. Logs: `~/Library/Logs/Traslado` 
 The notes written as each change was made, newest first. They describe the app as it was then: later notes, and
 [The screens as they are now](#the-screens-as-they-are-now), take precedence.
 
+### The index is not emptied by its own later steps; summaries say what happened; the Intel Mac build (0.59.1)
+
+- **Rewrite sections lost most of what it had found**, and showed no top level for it. The step that makes the
+  top level (`outline.group`) also let the model name entries to drop ("not sections") and to fold into the next
+  ("lead-ins"), up to 300 of each, and a weaker model, above all in a document of plates and pictures, named
+  most of the list. Now an entry is dropped only if its title says it carries on or repeats the one before it;
+  it is folded only if at most a dozen written lines lie between it and the next and it is not on a page with a
+  picture; and if the model wants more than a quarter of the list gone, nothing is taken away. The parts it
+  names are still used. Likewise the look at the scans (`review_titles`): if the model calls more than half of
+  what it was shown "no section", those entries stay.
+- **Add summaries**: a section the model's answer cannot be used for no longer ends the whole run (it is counted);
+  sections from 1000 characters get summaries (it was 2500, which left out short letters and chapters); when
+  nothing new was made, the summaries there were are kept; and a line under the index editor says what happened
+  ("No summaries were added: every section is too short…", "The model's answer could not be used for 2 of 9
+  sections (…)"), kept as `outline.note`.
+- **The Intel Mac build**: llama.cpp publishes no ready-made Intel Mac build any more (none in its last 120
+  releases). `packaging/fetch_llama.py` now builds `llama-server` there from the source of the same release the
+  Apple Silicon app carries (`build_from_source`: one self-contained program, without Metal, for macOS 12 and
+  later; some minutes on GitHub's machine). The same options were built and run here on Linux; the Mac build
+  itself has not been run.
+
 ### The top bar (0.59.0)
 
 - **The model and its queue are one piece** at the left of the bar (`modelQueue` in `app.js`), in the library as

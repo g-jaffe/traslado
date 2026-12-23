@@ -2970,7 +2970,8 @@ h("div", { class: "seg nbscope", role: "group", "aria-label": "Which note is bei
           const tr = aiTrack("outline", true, parts, done), left = o.state === "queued" ? null : (parts && done ? steady("outline:" + id + ":" + o.started, gone / done * (parts - done), done) : tr.left);
           return aiBar([o.state === "queued" ? (engine && engine.held ? "The queue is paused" : o.paused ? "Put down while newer work is done; it goes on after that" : "In line for the model") : (o.scenes ? "Summarising the chapters" : "Working out the sections"),
                         parts && o.state !== "queued" ? (o.subs ? ` · checking title ${Math.min(o.subs, Math.max(1, o.sub))} of ${o.subs} on its page` : ` · ${o.scenes ? "chapter" : "part"} ${Math.min(parts, Math.max(1, o.part))} of ${parts}`) : ""], left, t0, null); })(),
-        o.state === "error" ? h("div", { class: "note", style: "margin:0" }, "It could not be worked out. ", o.error) : null));
+        o.state === "error" ? h("div", { class: "note", style: "margin:0" }, "It could not be worked out. ", o.error) : null,
+        o.state === "ready" && o.note ? h("div", { class: "note", style: "margin:0", role: "status" }, o.note) : null));
   }
   // ---- left navigation: sections of the document, then its pages
   function railParts() {

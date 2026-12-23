@@ -51,6 +51,52 @@ def look_back(win, arch, backend, pages=4):
                      "Give an older release with --tag, or build llama.cpp for this processor yourself.")
 
 
+def build_from_source(tag, arch, dest, exe_name="llama-server", jobs=None):
+    """Build llama-server for a Mac from the source of release `tag` -> 0. One self-contained program (no libraries
+    beside it). Intel: without Metal, as llama.cpp's own Intel builds were (Metal on Intel Macs' graphics is slower
+    than the processor, or does not work). Needs git and cmake, which a Mac with Xcode's tools and Homebrew has."""
+    for tool in ("git", "cmake"):
+        if not shutil.which(tool):
+            raise SystemExit(f"No ready-made macOS {arch} build in release {tag}, and {tool} is not installed to build one "
+                             f"(brew install {tool}).")
+    print(f"  no ready-made macOS {arch} build in release {tag}: building llama-server from its source (some minutes)", flush=True)
+    work = tempfile.mkdtemp(prefix="llama-src-")
+    try:
+        src, out = os.path.join(work, "llama.cpp"), os.path.join(work, "build")
+        subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--branch", tag, f"https://github.com/{sqz.LLAMA_REPO}.git", src], check=True)
+        cfg = ["cmake", "-S", src, "-B", out, "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_CURL=OFF", "-DLLAMA_OPENSSL=OFF",
+               "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF", "-DLLAMA_BUILD_TOOLS=ON", "-DLLAMA_BUILD_SERVER=ON", "-DGGML_NATIVE=OFF"]
+        if sys.platform == "darwin":
+            cfg += [f"-DCMAKE_OSX_ARCHITECTURES={'arm64' if arch == 'arm64' else 'x86_64'}", "-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0",
+                    f"-DGGML_METAL={'ON' if arch == 'arm64' else 'OFF'}"]
+        subprocess.run(cfg, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["cmake", "--build", out, "--config", "Release", "--target", "llama-server", "-j", str(jobs or os.cpu_count() or 4)],
+                       check=True, stdout=subprocess.DEVNULL)
+        built = next((os.path.join(dp, exe_name) for dp, _d, fns in os.walk(out) if exe_name in fns), None)
+        if not built:
+            raise SystemExit("The build finished without a llama-server in it.")
+        shutil.rmtree(dest, ignore_errors=True)
+        os.makedirs(dest)
+        shutil.copy2(built, os.path.join(dest, exe_name))
+        os.chmod(os.path.join(dest, exe_name), 0o755)
+        for fn in os.listdir(src):
+            if fn.upper().startswith("LICENSE") and os.path.isfile(os.path.join(src, fn)):
+                shutil.copy2(os.path.join(src, fn), os.path.join(dest, fn))
+        with open(os.path.join(dest, "VERSION"), "w") as f:
+            f.write(f"llama.cpp {tag} macos-{arch} (built from source)\n")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    exe = os.path.join(dest, exe_name)
+    print(f"llama.cpp {tag} ({arch}), built from source: {os.path.getsize(exe) / 2 ** 20:.0f} MB -> {dest}")
+    try:
+        text = (lambda r: r.stdout + r.stderr)(subprocess.run([exe, "--help"], capture_output=True, text=True, timeout=60))
+        print("  draft-mtp (MTP drafts): " + ("available" if "draft-mtp" in text else "NOT in this build"))
+        print("  --mmproj (image input): " + ("available" if "--mmproj" in text else "NOT in this build"))
+    except Exception:
+        print("  (this build is for another kind of computer, so it was not run here)")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", choices=("arm64", "x64"), help="default: this machine's")
@@ -73,12 +119,14 @@ def main():
                                         system="windows" if win else "darwin",
                                         machine="arm64" if arch == "arm64" else "x86_64")
     files = [f for f in files if f]
+    if not files and not win:
+        # llama.cpp stopped publishing ready-made Intel Mac builds (none since late 2026), so there the server is
+        # built from the release's source, on this Mac: the same release as the Apple Silicon app carries.
+        return build_from_source(tag, arch, dest, exe_name)
     if not files and not args.tag:
-        # The newest release does not always carry every build (some have had no Intel Mac one): the newest that
-        # has a build for this computer is used instead, and the script says so.
         newest = tag
         tag, assets, used, files, note = look_back(win, arch, args.backend)
-        print(f"  release {newest} has no {'Windows' if win else 'macOS'} {arch} build: using {tag}, the newest that has one")
+        print(f"  release {newest} has no Windows {arch} build: using {tag}, the newest that has one")
     if not files:
         raise SystemExit(f"No {'Windows' if win else 'macOS'} {arch} build in release {tag} ({note}).")
     if win and used != args.backend:

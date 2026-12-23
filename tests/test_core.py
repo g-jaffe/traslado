@@ -1338,7 +1338,7 @@ def test_structure_in_parts():
         def structured(self, name, schema, instruction, image, tail, system, short_keys, max_tokens, stop, **more):
             self.asked.append(instruction.split('"')[1])
             first = __import__("re").findall(r"^(\d+)\.(\d+): ", tail, __import__("re").M)
-            return {"scenes": [{"page": int(first[2][0]), "line": int(first[2][1]), "title": "She crosses the parapet."}, {"page": int(first[9][0]), "line": int(first[9][1]), "title": "The first night"},
+            return {"scenes": [{"page": int(first[min(2, len(first) - 1)][0]), "line": int(first[min(2, len(first) - 1)][1]), "title": "She crosses the parapet."}, {"page": int(first[min(9, len(first) - 1)][0]), "line": int(first[min(9, len(first) - 1)][1]), "title": "The first night"},
                                {"page": 99, "line": 1, "title": "not here"}]}, {"out_tokens": 20, "total_s": 0.3}
     long_book = {"pages": [{"n": n, "lines": [{"id": i, "text": f"line {i} of page {n} " + "word " * 40} for i in range(1, 9)]} for n in range(1, 13)],
                  "outline": {"sections": out + [{"id": "old", "title": "An old summary", "level": 3, "page": 4, "line": 2, "locked": False, "by": "model", "kind": "scene"},
@@ -1347,7 +1347,7 @@ def test_structure_in_parts():
     long_book["pages"][1]["lines"][0]["text"] = "To Ana"
     sc = Scenes()
     new, info = outline.scenes(sc, long_book, 8192)
-    assert "Dedication" not in sc.asked and "The Novel" not in sc.asked and "Acknowledgments" not in sc.asked and "Chapter Two" not in sc.asked and {"Chapter One", "Chapter Three", "Chapter One: Royo"} == set(sc.asked) and info["calls"] == len(sc.asked), sc.asked
+    assert "Dedication" not in sc.asked and "The Novel" not in sc.asked and "Chapter Two" not in sc.asked and {"Title Page", "Chapter One", "Chapter Three", "Acknowledgments", "Chapter One: Royo"} == set(sc.asked) and info["calls"] == len(sc.asked), sc.asked
     one = [x for x in new if x["page"] in (3, 4)]
     assert [(x["level"], x["title"], x["page"], x["line"], x["kind"]) for x in one] == [(3, "She crosses the parapet", 3, 1, "scene"), (3, "The first night", 4, 2, "scene")], one
     assert all(x["level"] == 2 for x in new if x["page"] >= 7 and x["page"] < 9), "under a main section the summaries are one level down"
@@ -2617,6 +2617,58 @@ def test_figures_and_notes():
         srv.shutdown()
 
 
+def test_summaries_say_what_happened():
+    """Add summaries: a section the model cannot answer for does not lose the others theirs; what came of it is counted."""
+    from app import llm as _llm, outline as _outline
+    srv, st, url = mock_llm.start()
+    try:
+        c = _llm.Client(url)
+        pages = [{"n": n, "lines": [{"id": i + 1, "text": ("palabra " * 20)[:110]} for i in range(12)]} for n in range(1, 5)]
+        secs = [{"id": "p", "title": "Part one", "level": 1, "page": 1, "line": 1}] + [{"id": f"c{n}", "title": f"Chapter {n}", "level": 2, "page": n, "line": 2 if n == 1 else 1} for n in range(1, 5)]
+        doc = {"pages": pages, "outline": {"sections": secs}}
+        found, info = _outline.scenes(c, doc, 8192)
+        assert info["asked"] == 4 and info["failed"] == 0 and len(found) >= 4 and all(x["level"] == 3 and x["kind"] == "scene" for x in found), (info, len(found))
+        real = c.structured
+        calls = []
+
+        def flaky(name, *a, **k):
+            calls.append(name)
+            if name == "scenes" and len(calls) == 2:
+                raise _llm.LLMError("The model's answer could not be used: it was not valid JSON.")
+            return real(name, *a, **k)
+        c.structured = flaky
+        found, info = _outline.scenes(c, doc, 8192)
+        assert info["failed"] == 1 and "not valid JSON" in info["why"] and {x["page"] for x in found} == {1, 3, 4}, (info, sorted({x["page"] for x in found}))
+        short = {"pages": [{"n": 1, "lines": [{"id": 1, "text": "A title page"}]}], "outline": {"sections": [{"id": "a", "title": "Title", "level": 1, "page": 1, "line": 1}]}}
+        found, info = _outline.scenes(_llm.Client(url), short, 8192)
+        assert found == [] and info["asked"] == 0 and info["short"] == 1
+        # the top level: a model that lists most of the document as "drop" or "fold" takes nothing away
+        many = [{"id": f"s{n}", "title": f"Carta {n}", "level": 1, "page": n, "line": 1, "locked": False} for n in range(1, 13)]
+        book = {"pages": [{"n": n, "lines": [{"id": 1, "text": "x"}]} for n in range(1, 13)]}
+
+        class Greedy:
+            def __init__(self, data):
+                self.data = data
+
+            def structured(self, *a, **k):
+                return self.data, {"out_tokens": 1, "total_s": 0.0}
+        out, _c = _outline.group(Greedy({"parts": [], "fold": [], "drop": list(range(2, 12))}), [dict(x) for x in many], book)
+        assert len(out) == 12, len(out)
+        out, _c = _outline.group(Greedy({"parts": [{"first": 1, "title": "Preliminares"}, {"first": 3, "title": "Las cartas"}], "fold": list(range(1, 12)), "drop": []}), [dict(x) for x in many], book)
+        assert len([x for x in out if x["level"] == 2]) == 12 and [x["title"] for x in out if x["level"] == 1] == ["Preliminares", "Las cartas"], [(x["level"], x["title"]) for x in out][:4]
+        # a plate before a chapter is not that chapter's lead-in: an entry on a page with a picture is never folded away
+        plates = {"pages": [{"n": n, "lines": [{"id": 1, "text": "x"}], **({"figures": [{"id": "f"}]} if n == 2 else {})} for n in range(1, 13)]}
+        out, _c = _outline.group(Greedy({"parts": [], "fold": [2, 5], "drop": []}), [dict(x) for x in many], plates)
+        assert len(out) == 11 and any(x["title"] == "Carta 2" for x in out) and not any(x["title"] == "Carta 5" for x in out), [x["title"] for x in out]
+        cont = [dict(x) for x in many]
+        cont[4]["title"] = "Carta 4 (continued)"
+        out, _c = _outline.group(Greedy({"parts": [], "fold": [], "drop": [5, 7]}), cont, book)      # only the one that says it carries on goes
+        assert len(out) == 11 and all("continued" not in x["title"] for x in out) and any(x["title"] == "Carta 7" for x in out)
+    finally:
+        srv.shutdown()
+    print("  ok  summaries: one section's bad answer does not lose the others theirs; too-short sections and failures are counted; the top level cannot empty the index")
+
+
 def test_anim_setting():
     """The marking of work in progress: only known styles and weights, a #rrggbb colour and a speed in range are kept."""
     from app import settings as sm
@@ -2668,7 +2720,7 @@ if __name__ == "__main__":
     skipped = []
     for fn in (test_squeezer, test_client_modes, test_free_mode_parse, test_line_logic, test_line_boxes, test_reflow_rules,
                test_structure_in_parts, test_temperature_limit, test_no_model_yet, test_runaway_recovery, test_app_flow,
-               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all, test_delete_models_and_uninstall, test_regularise, test_model_tasks, test_figures_and_notes, test_anim_setting, test_no_console_windows):
+               test_region_and_notes, test_call_given_up, test_reread_restarts, test_live_and_cover, test_keywords_and_tags, test_fold_masks, test_confirm_boxes, test_managed_server, test_default_model_download, test_embedding_search, test_columns, test_updates, test_context_fit, test_fitting_and_models, test_manual_start_and_queue, test_compare_models, test_check_off_and_reject_all, test_delete_models_and_uninstall, test_regularise, test_model_tasks, test_figures_and_notes, test_summaries_say_what_happened, test_anim_setting, test_no_console_windows):
         if os.name == "nt" and fn in POSIX_ONLY:
             # said out loud, never silently: this check is not run on Windows, and the reason
             skipped.append(fn.__name__)

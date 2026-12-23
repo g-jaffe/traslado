@@ -348,6 +348,7 @@ def review_titles(client, found, doc, image, short_keys=False, stop=None, each=N
     info = {"calls": 0, "tokens": 0, "seconds": 0.0}
     todo = [e for e in found if not e.get("seen") and e["page"] in pages and doubtful(e, found, pages[e["page"]])][:REVIEW_MAX]
     first = min(((e["page"], e["line"]) for e in found), default=None)
+    gone = []
     for k, e in enumerate(todo):
         if not any(e is x for x in found):
             continue                                        # it went with an earlier look (the heading under an epigraph)
@@ -383,6 +384,7 @@ def review_titles(client, found, doc, image, short_keys=False, stop=None, each=N
         title = " ".join(str(data.get("title") or "").split()).strip(" .")[:120]
         if kind == "none" and (e["page"], e["line"]) != first:
             found[:] = [x for x in found if x is not e]
+            gone.append(e)
             continue
         if kind in ("section", "lead_in") and title and not (kind == "lead_in" and head == e["line"]):
             e["title"] = title
@@ -392,6 +394,10 @@ def review_titles(client, found, doc, image, short_keys=False, stop=None, each=N
             lost = [x for x in found if x is not e and x["page"] == e["page"] and x["line"] in span]
             e["level"] = min([e["level"]] + [x["level"] for x in lost])
             found[:] = [x for x in found if not any(x is y for y in lost)]
+    # a model that calls most of what it was shown "no section" is not reading the pictures: those entries stay
+    if len(gone) > max(2, info["calls"] // 2):
+        found.extend(gone)
+        found.sort(key=lambda x: (x["page"], x["line"], x["level"]))
     return found, info
 
 
@@ -446,9 +452,25 @@ def group(client, sections, doc, n_ctx=None, short_keys=False, stop=None):
             except (TypeError, ValueError):
                 pass
         return out
-    drop = {k for k in numbers("drop") if not main[k - 1].get("locked") and k != 1}
+    # What the model may take away is held to what can be seen to be no section. Asked to name the entries to drop,
+    # a weaker model lists most of the document, and the index came back nearly empty with no top level to show
+    # for it. So: an entry is dropped only if its title says it carries on ("... (continued)") or repeats the title
+    # of the entry before it (a running head); and if the model wants more than a quarter of the list gone, by
+    # dropping and folding together, it has misread the task and nothing is taken away (the parts are still used).
+    fold_t = lambda t: " ".join(CONTINUED.sub("", str(t)).casefold().split()).strip(" .:;,-–—")
+    plain = lambda k: bool(CONTINUED.search(main[k - 1]["title"])) or (k > 1 and fold_t(main[k - 1]["title"]) == fold_t(main[k - 2]["title"]))
+    drop = {k for k in numbers("drop") if not main[k - 1].get("locked") and k != 1 and plain(k)}
+    # a lead-in is short and is text: an entry is folded into the next only if at most a dozen written lines lie
+    # between the two, and it does not stand on a page with a picture (a plate or a map is its own entry, not the
+    # epigraph of the chapter after it)
+    order = [(p["n"], ln["id"]) for p in doc.get("pages") or [] for ln in p.get("lines") or [] if (ln.get("text") or "").strip()]
+    pos = {pl: i for i, pl in enumerate(order)}
+    has_pic = {p["n"] for p in doc.get("pages") or [] if p.get("figures")}
+    span = lambda k: pos.get((main[k]["page"], main[k]["line"]), 10 ** 6) - pos.get((main[k - 1]["page"], main[k - 1]["line"]), -10 ** 6)
     fold = {k for k in numbers("fold") if k not in drop and k < len(main) and not main[k - 1].get("locked") and not main[k].get("locked")
-            and main[k]["page"] - main[k - 1]["page"] <= 1}
+            and main[k]["page"] - main[k - 1]["page"] <= 1 and span(k) <= 12 and main[k - 1]["page"] not in has_pic}
+    if len(drop | fold) > max(2, len(main) // 4):
+        drop, fold = set(), set()
     for k in sorted(fold):                                  # the section after a lead-in begins at the lead-in
         main[k].update(page=main[k - 1]["page"], line=main[k - 1]["line"])
     gone = {id(main[k - 1]) for k in drop | fold}
@@ -492,7 +514,7 @@ def group(client, sections, doc, n_ctx=None, short_keys=False, stop=None):
     return out + kept, call
 
 
-SCENE_MIN = 2500          # a section shorter than this (characters) gets no summaries: a title page, a dedication
+SCENE_MIN = 1000          # a section shorter than this (characters) gets no summaries: a title page, a dedication (it was 2500 before 0.59.1, which left out short letters and chapters without a word)
 SCENE_SCHEMA = {"type": "object", "properties": {"scenes": {"type": "array", "maxItems": 8, "items": {"type": "object", "properties": {
     "page": {"type": "integer"}, "line": {"type": "integer"}, "title": {"type": "string", "maxLength": 90}}, "required": ["page", "line", "title"]}}}, "required": ["scenes"]}
 SCENE_INSTRUCTION = """Below is the text of one section of a document, "{title}". Each line starts with its place, written page.line.
@@ -511,7 +533,7 @@ def scenes(client, doc, n_ctx=None, short_keys=False, stop=None, progress=None, 
     rows = [(p["n"], ln["id"], (ln.get("text") or "")) for p in doc.get("pages") or [] for ln in p.get("lines") or [] if (ln.get("text") or "").strip()]
     where = {(n, i): k for k, (n, i, _t) in enumerate(rows)}
     place = lambda x: where.get((x["page"], x["line"]), min((k for k, (n, i, _t) in enumerate(rows) if (n, i) >= (x["page"], x["line"])), default=len(rows)))
-    todo = []
+    todo, short = [], 0
     for k, x in enumerate(secs):
         nxt = secs[k + 1] if k + 1 < len(secs) else None
         if x["level"] >= 3 or (nxt is not None and nxt["level"] > x["level"]):
@@ -519,10 +541,13 @@ def scenes(client, doc, n_ctx=None, short_keys=False, stop=None, progress=None, 
         lo, hi = place(x), place(nxt) if nxt is not None else len(rows)
         if sum(len(t) for _n, _i, t in rows[lo:hi]) >= SCENE_MIN:
             todo.append((x, lo, hi))
+        else:
+            short += 1
     hooks = hooks or {}
     resume = hooks.get("resume") or {}
     found, info = list(resume.get("found") or []), dict(resume.get("info") or {"calls": 0, "tokens": 0, "seconds": 0.0}, parts=len(todo))
     begun = int(resume.get("done") or 0) if resume.get("stage") == "scenes" else 0
+    info.update(asked=len(todo), short=short, failed=int(info.get("failed") or 0), empty=int(info.get("empty") or 0), why=info.get("why") or "")
     for k, (x, lo, hi) in enumerate(todo):
         if k < begun:
             continue
@@ -551,7 +576,16 @@ def scenes(client, doc, n_ctx=None, short_keys=False, stop=None, progress=None, 
                     if at is not None and lo <= at < hi and title:
                         part.append({"page": rows[at][0], "line": rows[at][1], "level": x["level"] + 1, "title": title, "kind": "scene"})
                 hooks["live"](found + part)
-        data, call = client.structured("scenes", SCENE_SCHEMA, instruction, None, "THE TEXT:\n" + text, SYSTEM, short_keys, 700, stop, on_part=shown)
+        try:
+            data, call = client.structured("scenes", SCENE_SCHEMA, instruction, None, "THE TEXT:\n" + text, SYSTEM, short_keys, 700, stop, on_part=shown)
+        except llm.LLMError as e:
+            # one section the model could not answer for (an answer that cannot be read, a refusal) does not lose the
+            # others their summaries: it is counted and said at the end. Being stopped, or a server that is gone, still ends it.
+            if str(e) == "stopped" or getattr(e, "retryable", False) or llm.overflow(e):
+                raise
+            info["failed"] += 1
+            info["why"] = str(e)[:200]
+            continue
         info["calls"] += 1
         info["tokens"] += int(call["out_tokens"])
         info["seconds"] += call["total_s"]
@@ -567,6 +601,8 @@ def scenes(client, doc, n_ctx=None, short_keys=False, stop=None, progress=None, 
             seen.add(at)
             got.append((at, title))
         got.sort()
+        if not got:
+            info["empty"] += 1                              # the model answered, with nothing usable (no summary, or places not in the section)
         if got:
             got[0] = (lo, got[0][1])                        # the first begins with the section
         for at, title in got:
