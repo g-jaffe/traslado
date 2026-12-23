@@ -14,11 +14,9 @@ on the pages with their captions. The name: in Golden Age Spanish a *traslado* i
 
 ![Reviewing a page: the index on the left, the pages grouped by section, the scan, and the transcription with the model's suggestion for one line](docs/images/review.png)
 
-> **Early version.** Traslado is new and has had little use on real manuscripts. Expect rough edges, and check
-> its transcriptions against the page. The screenshots show a real manuscript, the translator's prologue to a 1792
-> Spanish translation of Graffigny's *Cartas de una Peruana*. Everything the model appears to have written in
-> them (the transcription, the index, the entities, the answer to a question) was prepared by hand from those pages
-> for the pictures: it is not a model's output.
+The screenshots show a real manuscript, the translator's prologue to a 1792 Spanish translation of Graffigny's
+*Cartas de una Peruana*. What the model appears to have written in them (the transcription, the index, the
+entities, the answer to a question) was prepared by hand from those pages for the pictures.
 
 ## What you need
 
@@ -102,7 +100,7 @@ the right its **transcription** (or one of the panels below).
 
 ### 3. Guide the model
 
-**Transcription controls** (the quill button, next to **Transcribe page**) is where you tell the model about the
+**Transcription controls** (the **Controls** button, next to **Transcribe page**) is where you tell the model about the
 document, and where a page, or a part of it, is transcribed again.
 
 ![Transcription controls: the note library, a custom note, and the notes as the model will be given them](docs/images/controls.png)
@@ -123,7 +121,7 @@ document, and where a page, or a part of it, is transcribed again.
 
 ### 4. Keywords and entities
 
-**Keyword and entity extraction** builds a list of the people, places, works or anything else you ask for, in
+**Keyword and entity extraction** (the **Keywords** button) builds a list of the people, places, works or anything else you ask for, in
 categories you choose (or the model suggests), each entity with a short definition. **Tag all pages** has the
 model mark the pages each entity appears on.
 
@@ -135,7 +133,7 @@ definitions can be added to the end of an export.
 
 ### 5. Ask the model
 
-**Ask the model** answers questions about the document from its transcription, with references to the pages and
+**Ask the model** (the **Ask** button) answers questions about the document from its transcription, with references to the pages and
 the passages it used. Each conversation is kept, and you can ask follow-ups. Ask for *everything* of a kind
 ("find every ... and group them by ...") and the model reads every page for it and answers with a complete
 list, in the groups you asked for.
@@ -159,8 +157,8 @@ two copies merge.
 
 ### While the model works
 
-- **The queue.** Everything you ask of the model waits its turn; the newest request goes first. Click the
-  progress bar to see the queue, change its order or cancel. **Pause queue** holds it: nothing new is started
+- **The queue.** Everything you ask of the model waits its turn; the newest request goes first. The model's
+  state and the queue are always at the left of the top bar: click the queue there to see it, change its order or cancel. **Pause queue** holds it: nothing new is started
   (a long piece of work, such as the index, stops at its next step) until you press **Resume queue**.
 - **Follow.** While the model works, **Follow** keeps in view what it is working on: the page being
   transcribed, the index or the entity list as it is written, or the pages read for an answer.

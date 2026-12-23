@@ -1708,7 +1708,7 @@ body.sizing { cursor: col-resize; user-select: none; -webkit-user-select: none; 
 .abar .fill.full { transition: none; animation: none; left: 0; width: 100% !important; }
 
 /* ---- 0.55.0: the marking of work in progress takes its style, colour, speed and weight from Settings (applyAnim) */
-:root { --an-c: #7C3AED; --an-t: .5s; --an-k: 1; }
+:root { --an-c: #7C3AED; --an-t: 2.6s; --an-k: 1; }
 @property --an-a { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
 .orbit { --bead: radial-gradient(circle, var(--an-c) 0 calc(1.5px * var(--an-k)), #fff calc(1.5px * var(--an-k) + .1px) calc(1.5px * var(--an-k) + 1px), transparent calc(1.5px * var(--an-k) + 1.1px)); }
 /* Each style is written out whole (so one never leaves a trace in another), for the app's setting on the root and for
@@ -1814,3 +1814,55 @@ body.sizing { cursor: col-resize; user-select: none; -webkit-user-select: none; 
 .stop.orbit, .srun.orbit, .sgroup.orbit { border-color: transparent !important; }
 .stop.orbit::after { border-radius: 11px; --an-img: var(--an-img-11); } .srun.orbit::after { border-radius: 9px; --an-img: var(--an-img-9); }
 .sgroup.orbit::after { border-radius: 9px; --an-img: var(--an-img-9); }
+/* ---- 0.58.0: a button with two wordings keeps the width of the longer; Ask the model's picture switch */
+.swaplbl { display: inline-grid; } .swaplbl > span { grid-area: 1 / 1; text-align: center; white-space: nowrap; } .swaplbl > .ghost { visibility: hidden; }
+.composer .askpics { grid-column: 1 / -1; margin: 0; } .composer .askpics em { font-style: normal; color: var(--ink3); }
+
+/* ---- 0.59.0: the top bar. The model and its queue are one piece at the left, always there; then the page's actions,
+   the panels and Export. Everything in the row is the row's full height (48px). */
+.toolbar.tb2 { flex-wrap: nowrap; align-items: stretch; gap: 10px; min-height: 64px; height: 64px; padding: 8px 14px; box-sizing: border-box; }
+.toolbar.tb2 > * { flex: none; } .toolbar.tb2 > .back, .toolbar.tb2 > .coverbox, .toolbar.tb2 > a:first-child { align-self: center; }
+.toolbar.tb2 > .title, .toolbar.tb2:has(.ctls) > .title { flex: 0 1 auto; min-width: 70px; max-width: 20%; align-self: center; overflow: hidden; }
+.toolbar.tb2.lib > .title { flex: none; max-width: none; } .toolbar.tb2.lib > input[type=search] { align-self: center; } .toolbar.tb2 > .tgrow { flex: 1 1 0; }
+.mq { flex: 1 1 0 !important; min-width: 0; display: flex; align-items: stretch; border: 1px solid var(--line3); border-radius: 10px; background: var(--white); overflow: hidden; }
+.toolbar.tb2.lib .mq { flex: 0 1 460px !important; }
+.mq > * { flex: none; border: 0; border-right: 1px solid var(--line2); border-radius: 0; background: none; } .mq > *:last-child { border-right: 0; }
+.mq .echip { height: auto; padding: 0 10px; border-radius: 0; border: 0; border-right: 1px solid var(--line2); box-shadow: none; } .mq .echip:hover { box-shadow: none; background: var(--accent-bg2); }
+.mq .echip.busy { background: var(--accent-bg2); } .mq .echip.warn { background: var(--amber-bg2); }
+.mqq { flex: 1 1 0 !important; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 6px; padding: 0 12px; cursor: pointer; }
+.mqq:hover, .mqq.open { background: var(--accent-bg2); } .mqq:focus-visible { outline-offset: -2px; }
+.mq1 { display: flex; align-items: baseline; gap: 10px; font-size: 13px; line-height: 16px; min-width: 0; }
+.mq1 b { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .mqq.idle .mq1 b { font-weight: 400; color: var(--ink3); } .mqq.err .mq1 b { color: var(--red-ink); }
+.mqeta { flex: none; color: var(--ink3); white-space: nowrap; }
+.mqn { flex: none; display: inline-flex; align-items: center; gap: 4px; color: var(--ink3); white-space: nowrap; } .mqn i { font-style: normal; font-weight: 700; min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--well); color: var(--ink2); text-align: center; }
+.mqn em { font-style: normal; } .mqq:hover .mqn, .mqq.open .mqn { color: var(--accent-d); }
+.mqbar { height: 6px; border-radius: 3px; background: var(--well); overflow: hidden; } .mqbar span { display: block; height: 100%; border-radius: 3px; background: var(--an-c); transition: width .4s ease; }
+.mqq.ai .mqbar span { width: 35% !important; animation: mqslide 1.6s ease-in-out infinite alternate; } @keyframes mqslide { from { margin-left: 0; } to { margin-left: 65%; } }
+@media (prefers-reduced-motion: reduce) { .mqq.ai .mqbar span { animation: none; } }
+/* tiles: an icon over a word, the row's full height */
+.mqa, .btn.tile { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; height: auto; min-height: 0; min-width: 66px; padding: 0 10px; font: inherit; font-size: 13px; line-height: 15px; white-space: nowrap; cursor: pointer; color: var(--ink); }
+.mqa svg, .btn.tile svg { flex: none; stroke-width: 1.4; }
+.mqa:hover:not(:disabled) { background: var(--bg2); } .mqa:disabled { color: var(--ink3); opacity: .6; cursor: default; }
+.mqa.hold.on { background: var(--amber-bg); color: var(--amber-ink); font-weight: 600; }
+.mqa.fol[aria-pressed="true"] { background: var(--accent-bg); color: var(--accent-d); font-weight: 600; }
+.btn.tile { border-radius: 10px; font-weight: 500; } .btn.tile.ctl, .ctls .btn.tile.ctl { height: auto; min-height: 0; gap: 3px; font-weight: 500; }
+.btn.tile.ctl span, .toolbar.tb2 .ctls .btn.ctl span { display: inline; }
+.btn.tile.exp { border-color: var(--ink); background: var(--ink); color: #fff; font-weight: 600; text-decoration: none; } .btn.tile.exp:hover { background: #000; color: #fff; }
+.toolbar.tb2 .ctls { align-items: stretch; gap: 10px; margin: 0; }
+.toolbar.tb2 .ctls .btn.tbtn { height: auto; min-height: 0; border-radius: 10px; padding: 0 14px 0 8px; gap: 9px; }
+.toolbar.tb2 .ctls .btn.tbtn .tico { width: 32px; height: 32px; }
+.tl2 { display: flex; flex-direction: column; align-items: flex-start; line-height: 17px; } .tl2 b { font-size: 14px; font-weight: 700; white-space: nowrap; } .tl2 .eta, .btn.tbtn .tl2 .eta { font-size: 13px; margin: 0; opacity: .88; }
+.tl2 .eta:empty { display: none; }
+.toolbar.tb2 .ctls .btn.tbtn:has(+ .btn.ctl)::after { width: 10px; }
+/* narrower windows: the words go, the icons and the order stay */
+@media (max-width: 1320px) { .mqa span, .btn.tile span, .toolbar.tb2 .ctls .btn.ctl span, .mq .echip .el, .mqn, .tl2 .eta { display: none; } .mqa, .btn.tile { min-width: 44px; padding: 0 8px; } .toolbar.tb2 > .title .sub { display: none; } .btn.tile.docpause { display: none; } }
+@media (max-width: 900px) { .mqeta { display: none; } .toolbar.tb2 .ctls .btn.tbtn .tico { display: none; } .toolbar.tb2 .ctls .btn.tbtn { padding: 0 10px; } .toolbar.tb2 { gap: 6px; padding: 8px; } .toolbar.tb2 .ctls { gap: 6px; } .toolbar.tb2 .ctls .btn.tbtn:has(+ .btn.ctl)::after { width: 6px; } }
+.toolbar.tb2 { min-height: 65px; height: 65px; }      /* (48px of buttons, 8px each side, the line under it) */
+.mq .echip .el { width: 66px; min-width: 66px; } .mqa.hold { width: 74px; } .mqa.fol { width: 68px; }
+@media (max-width: 1320px) { .mqa.hold, .mqa.fol { width: 44px; } .mq .echip .el { display: none; } }
+@media (max-width: 1640px) { .btn.tile.docpause { display: none; } }
+.toolbar.tb2 > .title, .toolbar.tb2:has(.ctls) > .title { max-width: 17%; }
+.mqa.fol:disabled, .mqa.fol[aria-pressed="true"]:disabled { background: none; color: var(--ink3); font-weight: 400; }
+.mqn { font-size: 0; gap: 3px; } .mqn i, .mqn em { font-size: 13px; }      /* (the count and the arrow say "queue" well enough: the words are the request's) */
+.toolbar.tb2 > .title .sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 1500px) { .toolbar.tb2 > .title, .toolbar.tb2:has(.ctls) > .title { max-width: 13%; } }

@@ -30,6 +30,7 @@ from .paths import data_dir
 DEFAULT_OPTIONS = {"kind": "other", "language": "", "hints": "", "never_guess": True,
                    "notes": "",            # the editor's notes to the model, for every page of this document
                    "parts": [],            # prompts added to those notes from the library: [{name, text}]
+                   "images": False,        # the index, entities, tagging and questions are given each page's picture with its text
                    "abbr": None,           # abbreviations expanded in [brackets]: True / False; None = as before 0.48 (see schemas.abbr_on)
                    "period": True,         # early modern Spanish hand: period spelling kept, abbreviations handled
                    "abbrev": "expand",     # with period on: "expand" -> q[ue], or "keep" as written

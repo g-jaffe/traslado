@@ -189,7 +189,7 @@ function animImage(style, color, k, t, r, n) {
   return `url("data:image/svg+xml,${encodeURIComponent(svgText)}")`;
 }
 function applyAnim(a) {
-  a = a || {}; const el = document.documentElement, style = ANIM_BASE[a.style] ? a.style : "beads", sp = Math.max(0.25, Math.min(4, +a.speed || 1));
+  a = a || {}; const el = document.documentElement, style = ANIM_BASE[a.style] ? a.style : "glow", sp = Math.max(0.25, Math.min(4, +a.speed || 0.5));
   const k = { thin: 0.7, medium: 1, bold: 1.5 }[a.weight] || 1, color = /^#[0-9a-f]{6}$/i.test(a.color || "") ? a.color : "#7C3AED", sig = [style, color, sp, k].join("|");
   if (el.__anim === sig) return; el.__anim = sig;
   const t = +(ANIM_BASE[style] / sp).toFixed(3);
@@ -215,6 +215,9 @@ function fitRings() {
   });
   for (const [el, url] of todo) { el.__ring = url; el.style.setProperty("--an-el", url); }
 }
+/* A button whose wording changes when it asks to be clicked again: both wordings are laid in the same place and only one
+   shows, so the button keeps the width of the longer and nothing beside it moves. */
+function swapLabel(shown, other) { return h("span", { class: "swaplbl" }, h("span", {}, shown), h("span", { class: "ghost", "aria-hidden": "true" }, other)); }
 function mount(...nodes) {
   applyAnim(typeof S !== "undefined" && S.app ? S.app.anim : null);
   const list = nodes.flat(Infinity).filter(x => x != null && x !== false);
@@ -244,7 +247,7 @@ function queueToggle(redraw, on) {
 }
 // A click anywhere else closes the queue (moving the pointer off it does not); the control that opens it toggles it itself.
 document.addEventListener("pointerdown", e => {
-  if (!Q.open || !(e.target instanceof Element) || e.target.closest(".qpop, .tprog, [aria-expanded][title*='in line for the model']")) return;
+  if (!Q.open || !(e.target instanceof Element) || e.target.closest(".qpop, .tprog, .mqq, [aria-expanded][title*='in line for the model']")) return;
   queueToggle(Q.redraw || (() => {}), false);
 }, true);
 async function queueDo(it, action) {
@@ -353,6 +356,28 @@ function engineChip(engine) {
     h("span", { class: "ei", "aria-hidden": "true" }, kind === "busy" || kind === "cool" ? [h("i", {}), h("i", {}), h("i", {})] : null),
     h("span", { class: "el" }, h("b", {}, "Model"), h("span", { class: "es" }, word)),
     h("span", { class: "eg", "aria-hidden": "true" }, svg("M8 5.6a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8zM8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1", 13)));
+}
+
+/* The model and its queue as one piece of the toolbar, always there (with the model off and nothing in line too):
+   the model's state (opens the settings), what is in line with its progress (opens the queue), Pause, and Follow.
+   q: { text, eta, pct, n (requests in line), tone } for the queue's part; fol: { on, can, set, tip } for Follow, or null. */
+function modelQueue(engine, redraw, q, fol) {
+  const held = S.heldAt && Date.now() - S.heldAt < 4000 ? S.held : !!(engine && engine.held);
+  const idle = !q || !q.text;
+  return h("div", { class: "mq" },
+    engineChip(engine),
+    h("div", { class: "mqq" + (Q.open ? " open" : "") + (idle ? " idle" : "") + (q && q.tone ? " " + q.tone : ""), role: "button", tabindex: 0, "aria-expanded": String(Q.open),
+               title: "What is in line for the model: change the order, or call something off",
+               onclick: () => queueToggle(redraw), onkeydown: e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); queueToggle(redraw); } } },
+      h("div", { class: "mq1" }, h("b", {}, idle ? "Queue empty" : q.text), h("span", { class: "mqeta" }, (q && q.eta) || ""),
+        h("span", { class: "mqn" }, "Queue", q && q.n > 1 ? h("i", {}, String(q.n)) : null, h("em", {}, Q.open ? "▴" : "▾"))),
+      h("div", { class: "mqbar", role: "img", "aria-label": idle ? "Nothing in line" : `${Math.round((q && q.pct) || 0)}% done` }, h("span", { style: `width:${Math.max(0, Math.min(100, (q && q.pct) || 0)).toFixed(2)}%` }))),
+    h("button", { class: "mqa hold" + (held ? " on" : ""), "aria-pressed": String(held), "aria-label": held ? "The queue is paused. Let it go on" : "Pause the queue",
+      title: held ? "The queue is paused: nothing new is started, in any document. Click to let it go on." : "Pause the queue: the model finishes what it is on and starts nothing new, in any document, until you let it go on.",
+      onclick: async () => { try { await api("POST", "/api/queue/hold", { on: !held }); S.held = !held; S.heldAt = Date.now(); } catch (e) { toast(e.message); } if (redraw) redraw(); } },
+      svg(held ? "M5 3.2v9.6l8-4.8z" : "M5 3v10M11 3v10", 16), swapLabel(held ? "Resume" : "Pause", held ? "Pause" : "Resume")),
+    fol ? h("button", { class: "mqa fol", "data-k": "fol", "aria-pressed": String(!!fol.on), disabled: !fol.can, title: fol.can ? fol.tip : "Follow keeps in view what the model is working on. There is nothing to follow while the model is not working on this document.", onclick: () => fol.set(!fol.on) },
+      svg("M1.5 8s2.5-4.500 6.500-4.500S14.500 8 14.500 8 12 12.500 8 12.500 1.500 8 1.500 8zM8 6.200a1.800 1.800 0 1 0 0 3.600 1.800 1.800 0 0 0 0-3.600z", 16), h("span", {}, "Follow")) : null);
 }
 
 // ---------------------------------------------------------------------------------------------- routing
@@ -726,7 +751,7 @@ async function viewSettings() {
     const a = S.app.anim || {}, COLORS = [["#7C3AED", "Violet"], ["#1F5FD1", "Blue"], ["#0F766E", "Teal"], ["#15803D", "Green"], ["#B45309", "Amber"], ["#C81E1E", "Red"], ["#BE185D", "Pink"], ["#334155", "Slate"]];
     const still = a.style === "still", sp = +a.speed || 1;
     return h("div", { class: "card ancard" },
-      h("div", { class: "caps" }, "Work in progress animation"),
+      h("div", { class: "caps" }, "AI Animation"),
       h("div", { class: "hint keep" }, "The ring drawn round a page, a section or the scan while the model is working on it."),
       h("div", { class: "anbody" },
         h("div", { class: "anform" },
@@ -745,7 +770,7 @@ async function viewSettings() {
           h("div", { class: "anlab", id: "anwt" }, "Weight"),
           h("div", { class: "seg anwt", role: "radiogroup", "aria-labelledby": "anwt" }, [["thin", "Thin"], ["medium", "Medium"], ["bold", "Bold"]].map(([k, nm]) =>
             h("button", { class: a.weight === k || (!a.weight && k === "medium") ? "on" : "", role: "radio", "aria-checked": String(a.weight === k), onclick: () => setAnim({ weight: k }) }, nm))),
-          h("div", {}), h("div", {}, h("button", { class: "btn link small", onclick: () => setAnim({ style: "beads", color: "#7C3AED", speed: 1, weight: "medium" }) }, "Back to the original"))),
+          h("div", {}), h("div", {}, h("button", { class: "btn link small", onclick: () => setAnim({ style: "glow", color: "#7C3AED", speed: 0.5, weight: "medium" }) }, "Back to the default"))),
         h("div", { class: "anstage", "aria-label": "Preview", role: "img" },
           h("div", { class: "anlab" }, "Preview"),
           h("div", { class: "ansec orbit" }, h("b", {}, "Chapter 2"), h("div", { class: "anpages" }, [1, 2, 3].map(k => h("span", { class: "anpg", "data-k": k }, h("i", {}), h("i", {}), h("i", { class: "s" }))))),
@@ -955,14 +980,13 @@ async function viewLibrary() {
     const be = S.app.backend, es = engine ? engine.state : "idle";
     const keepFocus = document.activeElement && document.activeElement.id === "search";
     mount(
-      h("div", { class: "toolbar" }, h("div", { class: "title" }, h("h1", {}, "Traslado")),
+      h("div", { class: "toolbar tb2 lib" }, h("div", { class: "title" }, h("h1", {}, "Traslado")),
         h("label", { class: "sr", for: "search" }, "Search documents"),
         h("input", { id: "search", type: "search", value: S.search, placeholder: "Search documents", style: "flex:0 1 260px;min-height:34px",
                      oninput: e => { S.search = e.target.value; draw(); } }),
         h("span", { class: "tgrow" }),                      // the queue, the model and Import stand at the right
-        queueN ? h("button", { class: "btn" + (Q.open ? " on" : ""), "aria-expanded": String(Q.open), title: "What is in line for the model: change the order, or call something off", onclick: () => queueToggle(draw) }, `Queue · ${queueN}`) : null,
-        holdBtn(engine, draw), engineChip(engine),
-        h("button", { class: "btn primary", onclick: () => picker.click() }, "Import"), picker),
+        modelQueue(engine, draw, queueN ? { text: (engine && engine.state === "working" && engine.message) || `${plural(queueN, "request")} in line`, eta: "", pct: 0, n: queueN } : null, null),
+        h("button", { class: "btn tile exp", onclick: () => picker.click() }, svg("M8 10V2M5 5l3-3 3 3M3 13h10", 18), h("span", {}, "Import")), picker),
       queueBox(""),
       h("div", { class: "body wrap" },
         h("div", { class: "main" }, h("div", { class: "inner full" },
@@ -1959,7 +1983,11 @@ h("div", { class: "seg nbscope", role: "group", "aria-label": "Which note is bei
           h("span", {}, h("b", {}, "Split columns into separate images")))),
       h("div", { class: "field" }, h("div", { class: "caps" }, "Review settings"),
         h("label", { class: "check", title: "After transcribing a page, the model reads it again against the scan and suggests corrections for you to accept or reject. That doubles the time a page takes; a small model can do it badly." }, h("input", { type: "checkbox", id: "checkopt", checked: (o.check || "on") !== "off", onchange: async e => { await opt("check", e.target.checked ? "on" : "off"); draw(); } }),
-          h("span", {}, h("b", {}, "Model auto review after transcription"))))),
+          h("span", {}, h("b", {}, "Model auto review after transcription")))),
+      h("div", { class: "field" }, h("div", { class: "caps" }, "Index, entities and questions"),
+        h("label", { class: "check", title: "Building the index, finding categories and entities, tagging pages and Ask the model normally read the transcription only. On: the model is also shown the picture of each page, so it can use what only the picture shows (a heading's size and place, a drawing, a word transcribed wrong). A call takes one picture, so the pages are then read one at a time: much slower, about as long a page as transcribing it, and a picture takes a large share of the model's context. Summaries and the writing of an answer still work from the text." },
+          h("input", { type: "checkbox", id: "imgopt", checked: !!o.images, onchange: async e => { await opt("images", e.target.checked); draw(); } }),
+          h("span", {}, h("b", {}, "Model also looks at page images"))))),
       p.state !== "ready" && p.state !== "error" ? h("div", { class: "hint keep" }, "This page is being transcribed. Changing the notes starts it over with the new notes.") : null);
   }
   async function setChecked(v) {
@@ -2307,7 +2335,8 @@ h("div", { class: "seg nbscope", role: "group", "aria-label": "Which note is bei
       h("textarea", { id: "askq", rows: 2, maxlength: 400, value: askQ, "aria-label": cur ? "A follow-up question" : "Your question", placeholder: askView === "chat" ? "Ask a follow-up…" : "Ask about this document…",
                       oninput: e => { askQ = e.target.value; },
                       onkeydown: e => { e.stopPropagation(); if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } else if (e.key === "Escape" && askView === "chat" && !e.target.value) toList(); } }),
-      h("button", { class: "btn primary send", disabled: busy || !sum.ready, title: "Send (Ctrl+Enter)", onclick: send }, busy ? "…" : "Ask"));
+      h("button", { class: "btn primary send", disabled: busy || !sum.ready, title: "Send (Ctrl+Enter)", onclick: send }, busy ? "…" : "Ask"),
+      doc.options.images ? h("div", { class: "hint keep askpics" }, `Page images are on for this document: the model reads one page a call (${plural(sum.ready, "call")}).`) : null);
     const enter = askEnter ? " enter" : ""; askEnter = false;
     if (askView !== "chat") {
       /* home: the conversations there are, newest first; the chat bar under them starts a new one */
@@ -2475,7 +2504,7 @@ h("div", { class: "seg nbscope", role: "group", "aria-label": "Which note is bei
       h("div", { class: "grow" }, h("b", {}, title)),
       has ? h("button", { class: "aibtn add", disabled: aiBusy || !sum.ready, title: "Keeps everything there is and adds what is missing", onclick: () => { kwArm = ""; run(true); } }, h("i", {}, "+"), addLabel) : null,
       h("button", { class: "aibtn " + (has ? "redo" : "make") + (armed(key) ? " armed" : ""), disabled: aiBusy || !sum.ready, title: has ? "Throws away what there is and makes it anew" : "", onclick: () => { if (has && !armed(key)) { kwArm = key; draw(); return; } kwArm = ""; run(false); } },
-        h("i", {}, has ? "↻" : "✦"), armed(key) ? "Click again: replaces all" : (has ? redoLabel : addLabel.replace(/^Add /, "Create "))));
+        h("i", {}, has ? "↻" : "✦"), has ? swapLabel(armed(key) ? "Click again: replaces all" : redoLabel, armed(key) ? redoLabel : "Click again: replaces all") : addLabel.replace(/^Add /, "Create ")));
     const ai = kwMode === "ai" ? h("div", { class: "aibox" },
       h("div", { class: "field" }, h("label", { for: "vprompt" }, "Notes to AI"),
         h("textarea", { id: "vprompt", rows: 3, "data-fit": "1", maxlength: 1200, value: notes, placeholder: "What the index is for and what to look out for. For example: the nuns and confessors named, the convents and towns, the devotions and illnesses described",
@@ -2504,7 +2533,7 @@ h("div", { class: "seg nbscope", role: "group", "aria-label": "Which note is bei
           onclick: () => saveVocab({ types: types.filter(x => x !== t) }) }, "Delete"))]), typeSlot(types.length)))
       : null;
     const vj = job("vocab"), tj = job("types"), vlive = running("vocab") && vj && vj.live ? vj.live : [], tlive = running("types") && tj && tj.live ? tj.live : [];
-    const typeNames = kwMode !== "manual" && (items.length || !untouched || tlive.length) ? [types.filter(t => !running("types") || (tj && tj.keep) || tlive.includes(t) || !tlive.length).map(t => h("b", { class: "tyname", "data-k": t, style: `color:${kwInk(t)}` }, t)),
+    const typeNames = kwMode !== "manual" ? [types.filter(t => !running("types") || (tj && tj.keep) || tlive.includes(t) || !tlive.length).map(t => h("b", { class: "tyname", "data-k": t, style: `color:${kwInk(t)}` }, t)),
       tlive.filter(t => !types.includes(t)).map(t => h("b", { class: "tyname coming", "data-k": "live" + t }, t))] : null;
     // ---- the entities
     const order = {}; items.forEach((x, k) => { order[x.id] = k; });
@@ -2554,9 +2583,9 @@ h("div", { class: "seg nbscope", role: "group", "aria-label": "Which note is bei
             h("i", {}, "+"), sel.length ? `Tag the ${plural(sel.length, "selected page")}` : "Tag selected pages")),
         jobLine("tag", "Tagging")),
       items.length ? kwPlots(items) : null,
-      empty ? h("div", { class: "kwstart" },
+      empty ? [h("div", { class: "kwbar", "data-k": "cats0" }, h("div", { class: "grow catline" }, h("b", {}, "Categories"), typeNames)), h("div", { class: "kwstart", "data-k": "start" },
         h("button", { class: "btn", title: "Write the categories and the entities yourself", onclick: () => { kwMode = "manual"; draw(); const x = document.getElementById("vnew"); if (x) x.focus(); } }, "Manually create list"),
-        h("button", { class: "btn primary", disabled: !sum.ready, title: sum.ready ? "Have the model choose the categories and find the entities" : "Available when a page has been transcribed", onclick: () => { kwMode = "ai"; draw(); } }, "✦ AI assisted create"))
+        h("button", { class: "btn primary", disabled: !sum.ready, title: sum.ready ? "Have the model choose the categories and find the entities" : "Available when a page has been transcribed", onclick: () => { kwMode = "ai"; draw(); } }, "✦ AI assisted create"))]
       // the categories first, with the buttons that change the list (by hand, or with the model); the entities fall under them
       : h("div", { class: "kwbar" }, h("div", { class: "grow catline" }, h("b", {}, "Categories"), typeNames),
         h("button", { class: "btn small" + (kwMode === "manual" ? " dark" : ""), "aria-pressed": String(kwMode === "manual"), title: "Change the categories and the entities by hand", onclick: () => { kwMode = kwMode === "manual" ? "view" : "manual"; kwArm = ""; draw(); } }, kwMode === "manual" ? "Done" : "Edit"),
@@ -2931,7 +2960,7 @@ h("div", { class: "seg nbscope", role: "group", "aria-label": "Which note is bei
               h("button", { class: "aibtn " + (list.length ? "redo" : "make") + (stArm ? " armed" : ""), disabled: !sum.ready || running || stDirty,
                             title: stDirty ? "Apply or discard your changes first" : (list.length ? "The model proposes the sections again; only the locked ones are kept" : "The model reads the transcription and proposes the sections"),
                             onclick: () => { if (list.length && !stArm) { stArm = true; draw(); return; } buildOutline(false); } },
-                h("i", {}, list.length ? "↻" : "✦"), stArm ? "Click again to replace" : (list.length ? "Rewrite sections" : "Create sections"))),
+                h("i", {}, list.length ? "↻" : "✦"), list.length ? swapLabel(stArm ? "Click again to replace" : "Rewrite sections", stArm ? "Rewrite sections" : "Click again to replace") : "Create sections")),
             // (the summaries have a row of their own under the sections', so the pane's least width fits each row on one line)
             h("div", { class: "airow", "data-k": "scenes" }, h("div", { class: "grow" }, h("b", {}, "Summaries")),
               h("button", { class: "aibtn " + (list.length && !list.some(x => x.kind === "scene") ? "go" : "add"), disabled: !list.length || !sum.ready || running || stDirty, title: !list.length ? "Summaries go under sections: create the sections first" : stDirty ? "Apply or discard your changes first" : "The model reads each chapter (each section with none inside it) and adds, under its title, a short summary of each situation it is made of. One call a chapter; earlier summaries are replaced, locked ones stay.", onclick: () => buildOutline(false, true) }, h("i", {}, "+"), "Add summaries")))),
@@ -3656,7 +3685,7 @@ h("div", { class: "seg nbscope", role: "group", "aria-label": "Which note is bei
     const isDoc = t => t === "config" || t === "keywords";
     const shownTab = tab;
     const openPanel = k => { if (hideText) { hideText = false; S.hideText = false; fitW = 0; } setTab(shownTab === k ? "text" : k); };
-    const ctlBtn = (k, label, icon, tip) => h("button", { class: "btn ctl" + (shownTab === k ? " on" : ""), "aria-pressed": String(shownTab === k), "data-ctl": k, title: tip, onclick: () => openPanel(k) }, svg(icon, 16), h("span", {}, label));
+    const ctlBtn = (k, label, icon, tip) => h("button", { class: "btn ctl tile" + (shownTab === k ? " on" : ""), "aria-pressed": String(shownTab === k), "data-ctl": k, title: tip, "aria-label": tip.split(":")[0], onclick: () => openPanel(k) }, svg(icon, 18), h("span", {}, label));
     const busyPage = p.state === "reading" || p.state === "checking";
     const many = [...selPages].sort((x, y) => x - y);
     const paneTitle = { text: "Transcription", config: "Transcription controls", keywords: "Keyword and entity extraction", ask: "Ask the model" }[shownTab];
@@ -3679,7 +3708,7 @@ h("div", { class: "seg nbscope", role: "group", "aria-label": "Which note is bei
         //  the document stays as it was. Only a model that is not there at all is said here.)
         : (engine.state === "nomodel" ? "Waiting for the model" : (lastNow || `${sum.ready} of ${sum.pages} pages done`))));
     mount(
-      h("div", { class: "toolbar" }, h("a", { class: "back", href: "#/library" }, svg(ICON.back), "Library"),
+      h("div", { class: "toolbar tb2" }, h("a", { class: "back", href: "#/library" }, svg(ICON.back), "Library"),
         h("div", { class: "coverbox" },
           h("button", { class: "cover mini", title: "Change the cover", "aria-label": "Change the document's cover picture", onclick: () => { coverMenu = !coverMenu; picking = false; draw(); } },
             h("img", { src: coverUrl(doc), alt: "", draggable: "false" })),
@@ -3693,41 +3722,30 @@ h("div", { class: "seg nbscope", role: "group", "aria-label": "Which note is bei
             h("button", { class: "btn link small", onclick: () => { renaming = true; draw(); const i = document.getElementById("rename"); i.focus(); i.select(); } }, "Rename"), " · ",
             sum.ready ? h("button", { class: "btn link small", disabled: running("title"), title: "The model reads the transcription and proposes a title for the document", onclick: () => startJob({ kind: "title" }) },
               running("title") ? "Finding a title…" : "Suggest a title") : null)),
-        h("span", { class: "tgrow" }),
+        /* the model and its queue, always there; then the page's actions and the panels; Export at the end */
+        modelQueue(engine, draw,
+          sum.active > 0 ? { text: nowText, eta: !doc.paused && sum.eta != null ? fmtDur(steady("sum:" + id, sum.eta)) + " left" : (doc.paused ? "document paused" : ""), pct: mainPct(), n: sum.queue }
+            : aiBusy() ? { text: (engine && engine.message) || "The model is working", eta: "", pct: 0, n: sum.queue, tone: "ai" }
+            : sum.queue ? { text: `${plural(sum.queue, "request")} in line`, eta: "", pct: 0, n: sum.queue }
+            : sum.errors && !sum.ready ? { text: "Could not be transcribed", eta: "", pct: 0, n: 0, tone: "err" } : null,
+          { on: follow, can: sum.active > 0 || aiBusy(), set: v => (sum.active > 0 ? setFollow(v, true) : followAi(v)),
+            tip: follow ? "Following the model: the screen keeps to what it is working on. Click, or press F, to stay where you are." : "Not following. Click, or press F, to see what the model is working on as it works." }),
+        sum.active > 0 ? h("button", { class: "btn tile docpause", title: doc.paused ? "Let this document's pages go on" : "Hold this document's pages; the rest of the queue goes on", onclick: async () => { await patch({ paused: !doc.paused }); draw(); } },
+          svg(doc.paused ? "M5 3.2v9.6l8-4.8z" : "M5 3v10M11 3v10", 16), h("span", {}, doc.paused ? "Resume doc" : "Pause doc")) : null,
         h("div", { class: "ctls" },
-          /* A document not yet transcribed (or with pages added to it): one button for all of those pages, and a
-             small one for the open page alone. Otherwise: the selected pages, or the open page. */
           !many.length && fresh.length > 1 && page().state === "new"
             ? [h("button", { class: "btn tbtn go", title: "Transcribe and check every page that has not been started. It becomes one entry in the queue.", onclick: () => rereadPages(fresh) },
                  h("span", { class: "tico" }, svg("M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3M5.5 8h5M5.5 10.5h5M5.5 13h3", 20)),
-                 h("b", {}, fresh.length === doc.pages.length ? `Transcribe all ${fresh.length} pages` : `Transcribe the ${fresh.length} pages not started`), h("span", { class: "eta" }, about("reread", fresh.length))),
-               h("button", { class: "btn small", title: "Transcribe only the page that is open, to see how it comes out", onclick: reread }, `Only page ${n}`)]
+                 h("span", { class: "tl2" }, h("b", {}, fresh.length === doc.pages.length ? `Transcribe all ${fresh.length} pages` : `Transcribe the ${fresh.length} pages not started`), h("span", { class: "eta" }, about("reread", fresh.length).replace(/^\s*·\s*/, "")))),
+               h("button", { class: "btn tile", title: "Transcribe only the page that is open, to see how it comes out", onclick: reread }, svg("M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3", 18), h("span", {}, `Only p. ${n}`))]
             : h("button", { class: "btn tbtn" + (busyPage && !many.length ? " busy" : ""), title: many.length > 1 ? `Transcribe the ${many.length} selected pages again, from the start, ahead of the pages waiting their turn` : "Transcribe and check this page now, from the start, ahead of the pages waiting their turn",
                           onclick: () => many.length ? rereadPages(many) : reread() },
               h("span", { class: "tico" }, svg("M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3M5.5 8h5M5.5 10.5h5M5.5 13h3", 20)),
-              h("b", {}, many.length > 1 ? `Transcribe ${many.length} pages` : `Transcribe page ${many.length ? many[0] : n}`), h("span", { class: "eta" }, about("reread", many.length || 1))),
-          ctlBtn("config", "Transcription controls", "M13.5 2.5c-4.2 0-7.6 2.2-8 6.6l-.4 1.8 1.8-.4c4.4-.4 6.6-3.800 6.600-8zM2.500 13.500l7.500-7.500M7.500 10.500l2.500-.500M5.500 8.500l.500-2.500", "Notes to the model for the document and the page, transcribing a part or all of a page again, excluded areas, columns and the automatic review"),
-          ctlBtn("keywords", "Keyword and entity extraction", "M2.5 8.5v-6h6l5 5-6 6zM5.5 5.5h.01", "Build a list of keywords and entities from the text, and tag the pages with it"),
-          ctlBtn("ask", "Ask the model", "M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z", "Have the language model read the transcription to answer a question: slow, and every search is kept")),
-        h("span", { class: "tgrow" }),
-        sum.active > 0 ? h("div", { class: "tprog" + (Q.open ? " open" : ""), role: "button", tabindex: 0, "aria-expanded": String(Q.open), title: "What is in line for the model: change the order, or call something off",
-                                  onclick: e => { if (!e.target.closest("button")) queueToggle(draw); }, onkeydown: e => { if (e.key === "Enter" && e.target === e.currentTarget) queueToggle(draw); } },
-            h("div", { class: "row", style: "gap:8px;font-size:13px" }, h("b", { class: "grow" }, nowText), h("span", { class: "hint" }, !doc.paused && sum.eta != null ? fmtDur(steady("sum:" + id, sum.eta)) + " left" : ""),
-              h("button", { class: "folchip", "aria-pressed": String(follow), title: follow ? "Following the model: each page opens as the model starts on it. Click, or press F, to stay where you are." : "Not following. Click, or press F, to go to the page being transcribed and keep up with the model.",
-                            onclick: () => setFollow(!follow, true) }, h("i", {}), follow ? "Following" : "Follow")),
-            h("div", { class: "row tbrow" }, h("div", { class: "bar tbar grow", role: "img", "aria-label": `${sum.ready} of ${sum.pages} pages finished` }, h("span", { style: `width:${mainPct().toFixed(2)}%` })),
-              /* says what a click on this block does: it opens the queue */
-              h("span", { class: "qlab" }, "Queue", sum.queue > 1 ? h("span", { class: "qn" }, String(sum.queue)) : null, h("span", { class: "qchev" }, Q.open ? "▴" : "▾"))))
-          : [/* the model is at other work on this document (the index, summaries, entities, categories, tagging, a question): the same Follow switch */
-             aiBusy() ? h("button", { class: "folchip", "data-k": "fol", "aria-pressed": String(follow), title: follow ? "Following the model: the panel its results appear in opens when it starts, and the lists keep to what it is reading. Click, or press F, to stay where you are." : "Not following. Click, or press F, to see what the model is working on as it works.",
-                                      onclick: () => followAi(!follow) }, h("i", {}), follow ? "Following" : "Follow") : null,
-             sum.queue ? h("button", { class: "btn small" + (Q.open ? " on" : ""), "aria-expanded": String(Q.open), title: "What is in line for the model, in other documents too", onclick: () => queueToggle(draw) }, `Queue · ${sum.queue}`) : null,
-             /* how much is left to review is said in the bottom bar, with the page's own count */
-             fresh.length ? h("span", { class: "pill" }, fresh.length === sum.pages ? "Not transcribed yet" : `${plural(fresh.length, "page")} not started`)
-               : sum.errors && !sum.ready ? h("span", { class: "pill red" }, "Could not be transcribed") : null],
-        sum.active > 0 ? h("button", { class: "btn small", onclick: async () => { await patch({ paused: !doc.paused }); draw(); } }, doc.paused ? "Resume document" : "Pause document") : null,
-        holdBtn(engine, draw), engineChip(engine),
-        h("a", { class: "btn primary", href: `#/export/${id}` }, "Export")),
+              h("span", { class: "tl2" }, h("b", {}, many.length > 1 ? `Transcribe ${many.length} pages` : `Transcribe page ${many.length ? many[0] : n}`), h("span", { class: "eta" }, about("reread", many.length || 1).replace(/^\s*·\s*/, "")))),
+          ctlBtn("config", "Controls", "M13.5 2.5c-4.2 0-7.6 2.2-8 6.6l-.4 1.8 1.8-.4c4.4-.4 6.6-3.800 6.600-8zM2.500 13.500l7.500-7.500M7.500 10.500l2.500-.500M5.500 8.500l.500-2.500", "Transcription controls: notes to the model for the document and the page, transcribing a part or all of a page again, excluded areas, columns and the automatic review"),
+          ctlBtn("keywords", "Keywords", "M2.5 8.5v-6h6l5 5-6 6zM5.5 5.5h.01", "Keyword and entity extraction: build a list of keywords and entities from the text, and tag the pages with it"),
+          ctlBtn("ask", "Ask", "M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z", "Ask the model: have the language model read the transcription to answer a question. Slow, and every search is kept"),
+          h("a", { class: "btn tile exp", href: `#/export/${id}`, title: "Export this document" }, svg("M8 2v8M5 7l3 3 3-3M3 13h10", 18), h("span", {}, "Export")))),
       queueBox(id),
       h("div", { class: "body" + (hideScan ? " noscan" : "") + (hideText ? " notext" : "") + (marks ? "" : " nomarks") },
         navColumn(),
@@ -3745,7 +3763,7 @@ h("div", { class: "seg nbscope", role: "group", "aria-label": "Which note is bei
                           onclick: () => { bare = !bare; S.scanBare = bare; draw(); } },
               svg(bare ? "M2 2l12 12M6.5 4.3A6.6 6.6 0 0 1 8 4.1c3.4 0 5.6 3.9 5.6 3.9a10 10 0 0 1-1.7 2.1M9.9 10.9A6 6 0 0 1 8 11.9C4.6 11.9 2.4 8 2.4 8a10 10 0 0 1 2.4-2.7" : "M2.4 8S4.6 4.1 8 4.1 13.6 8 13.6 8 11.4 11.9 8 11.9 2.4 8 2.4 8zM8 6.3a1.7 1.7 0 1 0 0 3.4 1.7 1.7 0 0 0 0-3.4z", 15)),
             h("button", { class: "btn small ph icb" + (focusArm ? " dark" : ""), "aria-pressed": String(focusArm), disabled: p.state !== "ready", title: focusArm ? "Drag a box on the scan round the part to transcribe again. Click to cancel." : "Transcribe one part of the page again: press this, then drag a box round it on the scan",
-                          onclick: armFocus }, svg(ICO_FOCUS, 14), focusArm ? "Drag a box…" : "Focus area"),
+                          onclick: armFocus }, svg(ICO_FOCUS, 14), swapLabel(focusArm ? "Drag a box…" : "Focus area", focusArm ? "Focus area" : "Drag a box…")),
             h("button", { class: "btn small ph icb" + (poly ? " dark" : ""), "aria-pressed": String(!!poly), title: "Exclude an area from the transcription: draw it corner by corner, and it is painted over before the page is transcribed", onclick: () => { focusArm = false; poly ? endPoly(false) : startPoly(); } }, svg(ICO_EXCL, 14), poly ? "Cancel area" : "Exclude area"),
             h("span", { class: "zoomgrp" },
             h("button", { class: "iconbtn", "aria-label": "Zoom out", disabled: zoom !== "fit" && zoom <= 25, onclick: () => setZoom(-25) }, "−"),

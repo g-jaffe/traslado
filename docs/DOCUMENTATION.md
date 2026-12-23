@@ -581,6 +581,43 @@ Data: `~/Library/Application Support/Traslado`. Logs: `~/Library/Logs/Traslado` 
 The notes written as each change was made, newest first. They describe the app as it was then: later notes, and
 [The screens as they are now](#the-screens-as-they-are-now), take precedence.
 
+### The top bar (0.59.0)
+
+- **The model and its queue are one piece** at the left of the bar (`modelQueue` in `app.js`), in the library as
+  well as in a document, and always there, with the model off and nothing in line too: the model's state (opens
+  Settings), what is in line with its progress and time left (opens the queue), **Pause** / **Resume**, and
+  **Follow** (greyed while the model is not at work on this document).
+- **Then** Transcribe page, joined to **Controls** (Transcription controls), **Keywords** (Keyword and entity
+  extraction), **Ask** (Ask the model) and **Export**: tiles with an icon over a short word; the full names are
+  their tooltips and the titles of their panels.
+- **Everything in the row is the row's full height** (48px). Under 1320px the words go and the icons stay, in the
+  same order. "Pause document" (this document's pages only) is a tile shown on windows 1640px and wider; on
+  narrower ones the queue's own list does the same by cancelling or reordering. The pills that said "Not
+  transcribed yet" are gone (the Transcribe button says it).
+- Pause and Resume, and the model's words, have fixed widths, so nothing moves when the queue is paused.
+
+### Page images for the index, entities and questions; steadier buttons (0.58.0)
+
+- **Model also looks at page images** (Transcription controls, "Index, entities and questions"; the document's
+  option `images`, off by default). On, building the index's sections, choosing categories, finding entities,
+  tagging pages and the reading step of Ask the model are each given the page's picture with its transcription
+  (`PICTURE_NOTE` in `tags.py` and `outline.py`, `SEARCH_IMAGE` for a question). A call takes one picture, so the
+  pages are then read one a call: far slower, and a picture takes a large share of the context. Summaries, the
+  index's top level and the writing of an answer still work from text alone. Ask the model says under its box
+  when the option is on. Tested with the stand-in model only (every call carried a picture).
+- **Buttons that ask to be clicked again keep their width** (`swapLabel`: both wordings are laid in the same
+  place): Rewrite sections, the entity panel's rewrite, Focus area. Nothing beside them moves.
+- **A new document shows its starting categories** in Keyword and entity extraction, above the two buttons that
+  start a list; they no longer appear only while editing by hand.
+- **AI Animation** is the name of the animation's card in Settings; a new installation starts with Glow at half
+  speed ("Back to the default" gives the same). A setting already saved is kept.
+
+### The README without the early-version warning (0.57.1)
+
+The warning at the top of the README is gone; a plain sentence under the first screenshot still says that
+what the model appears to write in the screenshots was prepared by hand. Published without new installers
+(nothing in the app changed).
+
 ### README and documentation; the Intel Mac build; rings on sections (0.57.0)
 
 - **README and documentation rewritten** for the app as it is now. The README has new screenshots of the

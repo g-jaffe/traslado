@@ -39,7 +39,7 @@ DEFAULTS = {
     "text_speed": {},          # {"model": label, "sec_per_kchar": seconds to read 1000 characters of text, "n": steps measured}
     "check_updates": True,     # look on GitHub for a newer version when the app starts (only if app/repo.py names one)
     "update_skip": "",         # a version the user chose not to be told about again
-    "anim": {"style": "beads", "color": "#7C3AED", "speed": 1.0, "weight": "medium"},      # how work in progress is marked on pages and sections
+    "anim": {"style": "glow", "color": "#7C3AED", "speed": 0.5, "weight": "medium"},      # how work in progress is marked on pages and sections
     "doc_defaults": {},        # the reading settings last chosen for a document: new documents start with them
 }
 

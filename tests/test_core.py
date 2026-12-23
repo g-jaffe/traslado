@@ -1467,6 +1467,11 @@ def test_structure_in_parts():
         got, _info = _tags.summary_step(c, "find all instances of frost and organise them by time", many[:10], 8192, full=True)
         assert sorted({r["page"] for p in got["points"] for r in p["refs"]}) == list(range(1, 11)) and got["parts"] >= 4, got["parts"]
         st.full_cap = 0
+        # the pictures too: the page's picture goes with its text in the call, and the model is told how to use it
+        st.search_seen = []
+        _tags.search_step(c, [(1, "Mrs. Allbright says frost is likely")], "frost", image=b"\xff\xd8jpeg")
+        _tags.search_step(c, [(1, "Mrs. Allbright says frost is likely")], "frost")
+        assert ["<image" in x and "THE PICTURE of the page is attached" in x for x in st.search_seen[-2:]] == [True, False], st.search_seen[-2:]
         # everything asked for: a page may give many passages, and long ones
         assert _tags.SEARCH_FULL_SCHEMA["properties"]["hits"]["items"]["properties"]["quotes"]["maxItems"] == _tags.FULL_QUOTES == 24
         long_page = "Item one. " + "word " * 120 + "the end of it."

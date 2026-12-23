@@ -303,7 +303,7 @@ def plan(doc, items, n_ctx, batch=True, only=None):
 
 
 # ----------------------------------------------------------------------------------------------------- steps
-def vocab_step(client, part, prompt, types, so_far, total_pages, short_keys=False, stop=None, on_part=None):
+def vocab_step(client, part, prompt, types, so_far, total_pages, short_keys=False, stop=None, on_part=None, image=None):
     """One part of the transcription -> (new entries [{term, type}], call info). `on_part(entries)` is given the
     entries so far while the model is still writing."""
     instruction = VOCAB_INSTRUCTION.format(prompt=(prompt or "Names of people, places and institutions, and the main subjects of the text.")[:1200],
@@ -330,11 +330,11 @@ def vocab_step(client, part, prompt, types, so_far, total_pages, short_keys=Fals
                 out.append({"term": term, "type": typ if typ in types else types[-1], "about": " ".join(str(x.get("about") or "").split())[:ABOUT_LEN]})
         return out
     more = {"on_part": lambda d: on_part(made(d))} if on_part else {}
-    data, info = client.structured("vocab", VOCAB_SCHEMA, instruction, None, "\n\n".join(tail), SYSTEM, short_keys, 1500, stop, **more)
+    data, info = client.structured("vocab", VOCAB_SCHEMA, instruction + (PICTURE_NOTE if image else ""), image, "\n\n".join(tail), SYSTEM, short_keys, 1500, stop, **more)
     return made(data), info
 
 
-def tag_step(client, doc, group, items, short_keys=False, stop=None):
+def tag_step(client, doc, group, items, short_keys=False, stop=None, picture=None):
     """Tag one page, or several in one call -> ({page n: [entry ids]}, call info). A page the model left out of
     a several-page answer is asked for again on its own."""
     by_n = {p["n"]: p for p in doc.get("pages") or []}
@@ -359,13 +359,14 @@ def tag_step(client, doc, group, items, short_keys=False, stop=None):
 
     def one(n):
         instruction = TAG_INSTRUCTION.format(what="a page", listing=lst, task=TAG_ONE)
-        data, info = client.structured("tag", TAG_SCHEMA, instruction, None, f"PAGE {n}:\n{page_text(by_n[n])}", SYSTEM, short_keys, 400, stop)
+        pic = picture(n) if picture else None             # (picture: page number -> its JPEG, when the pictures are looked at too)
+        data, info = client.structured("tag", TAG_SCHEMA, instruction + (PICTURE_NOTE if pic else ""), pic, f"PAGE {n}:\n{page_text(by_n[n])}", SYSTEM, short_keys, 400, stop)
         add(info)
         return ids(data.get("tags"))
 
     group = [n for n in group if n in by_n and page_text(by_n[n])]
-    if len(group) <= 1:
-        return ({group[0]: one(group[0])} if group else {}), info_sum
+    if len(group) <= 1 or picture:                         # (a call takes one picture: with pictures, a page a call)
+        return {n: one(n) for n in group}, info_sum
     instruction = TAG_INSTRUCTION.format(what="pages", listing=lst, task=TAG_MANY)
     tail = "\n\n".join(f"=== PAGE {n} ===\n{page_text(by_n[n])}" for n in group)
     data, info = client.structured("tagmany", TAG_BATCH_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 120 + 110 * len(group), stop)
@@ -453,16 +454,27 @@ def _sum_info(a, b):
 REQUOTES = 2                      # times a page's quotes are asked for again when none of them is in the page
 
 
-def search_step(client, part, query, short_keys=False, stop=None, full=False):
+SEARCH_IMAGE = """
+
+THE PICTURE of the page is attached as well as its transcription. Look at it: a page also matches by what only the picture shows (a drawing, a diagram, a stamp, the layout, a word the transcription has wrong or left out). Quotes still come from the transcription, copied exactly. When the match is in the picture alone, say in "why" what the picture shows and give as the quote the line of the transcription nearest to it."""
+
+
+PICTURE_NOTE = """
+
+THE PICTURE of the page is attached as well as its transcription. Look at it too: take into account what only the picture shows (a heading's size and place, a drawing, a stamp, the layout, a word the transcription has wrong or left out). Names, titles and words you give are still written as the transcription has them, where it has them."""
+
+
+def search_step(client, part, query, short_keys=False, stop=None, full=False, image=None):
     """One part of the transcription -> ([{page, why, quotes: [passages of the page], unverified?}], call info).
     Every quote is looked up in the page. A page none of whose quotes is there is asked about again, on its own,
     until the model gives one that is (REQUOTES times at most; then the page is kept, marked as without a quote)."""
     query = " ".join(str(query or "").split())[:400]
-    instruction = SEARCH_INSTRUCTION.format(query=query) + (SEARCH_FULL if full else "")
+    # (image: the JPEG of the page, when the editor asked for the pictures to be looked at too; the part is then one page)
+    instruction = SEARCH_INSTRUCTION.format(query=query) + (SEARCH_FULL if full else "") + (SEARCH_IMAGE if image else "")
     tail = "\n\n".join(f"=== PAGE {n} ===\n{t}" for n, t in part)
     if full:                                               # everything asked for: more quotes a page, and room to write them
         try:
-            data, info = client.structured("searchfull", SEARCH_FULL_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 800 + 900 * min(len(part), 8), stop)
+            data, info = client.structured("searchfull", SEARCH_FULL_SCHEMA, instruction, image, tail, SYSTEM, short_keys, 800 + 900 * min(len(part), 8), stop)
         except llm.LLMError as e:
             if not too_long(e):
                 raise
@@ -471,9 +483,9 @@ def search_step(client, part, query, short_keys=False, stop=None, full=False):
                 a, ia = search_step(client, part[:half], query, short_keys, stop, True)
                 b, ib = search_step(client, part[half:], query, short_keys, stop, True)
                 return a + b, _sum_info(ia, ib)
-            return search_step(client, part, query, short_keys, stop, False)      # one page, still too much: its best passages
+            return search_step(client, part, query, short_keys, stop, False, image)      # one page, still too much: its best passages
     else:
-        data, info = client.structured("search", SEARCH_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 400 + 260 * min(len(part), 8), stop)
+        data, info = client.structured("search", SEARCH_SCHEMA, instruction, image, tail, SYSTEM, short_keys, 400 + 260 * min(len(part), 8), stop)
     texts = dict(part)
     out, seen = [], set()
     for x in data.get("hits") or []:
@@ -819,7 +831,7 @@ TYPES_FREE = """The editor gave no notes, so this is a general index: four to ei
 """
 
 
-def types_step(client, part, prompt, so_far, keep, short_keys=False, stop=None, on_part=None):
+def types_step(client, part, prompt, so_far, keep, short_keys=False, stop=None, on_part=None, image=None):
     """One part of the text -> (types to add to so_far, call info)."""
     prompt = " ".join(str(prompt or "").split())[:1200]
     have = ""
@@ -831,6 +843,6 @@ def types_step(client, part, prompt, so_far, keep, short_keys=False, stop=None, 
     if prompt:                                             # said again after the text, where a model weighs it most
         tail += "\n\nBEFORE YOU ANSWER, THE EDITOR'S NOTES AGAIN. The categories you give must be the ones they ask for:\n" + prompt
     more = {"on_part": lambda d: on_part([t for t in clean_types(d.get("types")) if t not in so_far] if d.get("types") else [])} if on_part else {}
-    data, info = client.structured("types", TYPES_SCHEMA, instruction, None, tail, SYSTEM, short_keys, 200, stop, **more)
+    data, info = client.structured("types", TYPES_SCHEMA, instruction + (PICTURE_NOTE if image else ""), image, tail, SYSTEM, short_keys, 200, stop, **more)
     got = [t for t in clean_types(data.get("types")) if t not in so_far] if data.get("types") else []
     return got, info

@@ -121,6 +121,11 @@ def document_text(doc):
     return out
 
 
+PICTURE_NOTE = """
+
+THE PICTURE of the page is attached as well as its transcription. Look at it too: a heading shows in the picture by its size, its place and the space round it, and a title can be read from it where the transcription has it wrong. Page and line numbers are still those of the transcription."""
+
+
 def chunks(pages, budget_chars):
     """Whole pages grouped into parts of at most budget_chars (a page larger than that goes alone)."""
     out, cur, size = [], [], 0
@@ -614,6 +619,9 @@ def build(client, doc, n_ctx=None, short_keys=False, stop=None, progress=None, g
         return got
 
 
+    if hooks.get("pictures"):                               # the pictures are looked at too: a call takes one, so a page a call
+        parts = [[pg] for part in parts for pg in part]
+        info["parts"] = k + len(parts)
     later = (1 if hooks.get("image") else 0) + (1 if grouping else 0)      # the titles checked on the scans (one step, however many looks); the top level
     begun = k
     while parts:
@@ -635,7 +643,13 @@ def build(client, doc, n_ctx=None, short_keys=False, stop=None, progress=None, g
             if hooks.get("live"):                          # the sections of this part as the model writes them
                 def shown(d, lo=lo, hi=hi, so_far=so_far):
                     hooks["live"](found + entries(d, lo, hi))
-            data, call = client.structured("outline", SCHEMA, instruction, None, tail, SYSTEM, short_keys, 1800, stop, on_part=shown)
+            picture = None
+            if hooks.get("pictures") and lo == hi:
+                try:
+                    picture = hooks["pictures"](lo)
+                except Exception:
+                    picture = None
+            data, call = client.structured("outline", SCHEMA, instruction + (PICTURE_NOTE if picture else ""), picture, tail, SYSTEM, short_keys, 1800, stop, on_part=shown)
         except llm.LLMError as e:
             over = llm.overflow(e)
             if over is None:

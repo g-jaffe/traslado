@@ -184,6 +184,7 @@ def answer(body, st):
         data = {"title": "Cuaderno de la huerta, marzo y abril.", "about": "A garden notebook: sowing beans and waiting for the frost to end."}
         data = dict(zip(list(props), [data["title"], data["about"]]))
     elif "answer the editor's search" in prompt:
+        st.search_seen = getattr(st, "search_seen", []) + [prompt]
         st.search_calls.append(prompt)
         pages = re.findall(r"=== PAGE (\d+) ===\n(.*?)(?=\n\n=== PAGE|\Z)", prompt, re.S)
         qk = list((((props.get(top_key) or {}).get("items") or {}).get("properties") or {}).get(item_keys[2], {}).get("items", {}).get("properties") or {})

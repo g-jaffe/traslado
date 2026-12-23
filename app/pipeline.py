@@ -1311,6 +1311,8 @@ class Engine:
             self.store.mutate(doc_id, lambda d: d["outline"].update(reading={"from": int(lo), "to": int(hi), "id": sec}))
         hooks = {"resume": resume, "live": live, "reading": reading, "pause": lambda: self.held or self.store.newer_than(asked_at),
                  "image": lambda n: ingest.jpeg_for_model(self.store.page_path(doc_id, n), 1024, doc["pages"][n - 1].get("masks"))}
+        if (doc.get("options") or {}).get("images"):   # the document's setting: each page's picture goes with its text
+            hooks["pictures"] = hooks["image"]
         if keep:                                       # adding only: the model is told every section there is, is locked
             doc = dict(doc, outline=dict(doc["outline"], sections=[dict(x, locked=True) for x in doc["outline"].get("sections") or []]))
         try:
@@ -1592,6 +1594,12 @@ class Engine:
                              else len(tags.TYPES_INSTRUCTION) + len(tags.TYPES_NOTES) + 2 * len(job.get("prompt") or "") + 600 if kind == "types"
                              else (len(tags.TITLE_INSTRUCTION) + len(tags.TITLE_MORE) + 900 if kind == "title" else len(tags.SEARCH_INSTRUCTION) + 500))
                     todo = [[n for n, _t in part] for part in tags.parts(tags.read_pages(doc), ctx, fixed, 1500 if kind == "vocab" else 2400 if kind == "search" else 900)]
+                    if kind in ("search", "vocab", "types") and (doc.get("options") or {}).get("images"):
+                        # the pictures are looked at too (the document's setting): a call takes one picture, so the
+                        # pages are read one at a time
+                        todo = [[n] for part in todo for n in part]
+                        if kind == "types" and len(todo) > 3:
+                            todo = [todo[0], todo[len(todo) // 2], todo[-1]]
                     if kind == "types" and len(todo) > 3:
                         # the types are the broadest look at the document: its beginning, middle and end are enough
                         todo = [todo[0], todo[len(todo) // 2], todo[-1]]
@@ -1609,16 +1617,24 @@ class Engine:
 
             def writing(items):                            # the entries of the call in hand, as the model writes them (shown, not kept)
                 update(lambda d, j: j.update(stream=list(items)))
+            pics = bool((doc.get("options") or {}).get("images"))      # the document's setting: the model is shown the pages' pictures too
+
+            def picture(n):
+                try:
+                    return ingest.jpeg_for_model(self.store.page_path(doc_id, n), 1024, doc["pages"][n - 1].get("masks"))
+                except Exception:
+                    return None                            # (a picture that cannot be read: the page goes by its text)
+            pic = picture(part[0][0]) if pics and kind in ("search", "vocab", "types") and len(part) == 1 else None
             if kind == "vocab":
                 so_far = [x["term"] for x in vocab["items"] if job.get("keep")] + [x["term"] for x in job["acc"]]
-                found, info = self._call(lambda: tags.vocab_step(client, part, job.get("prompt"), job["types"], so_far, len(doc["pages"]), short, self.halt, on_part=writing))
+                found, info = self._call(lambda: tags.vocab_step(client, part, job.get("prompt"), job["types"], so_far, len(doc["pages"]), short, self.halt, on_part=writing, image=pic))
                 update(lambda d, j: j.update(acc=j["acc"] + found, todo=j["todo"][1:], done=j["done"] + 1, stream=[]))
             elif kind == "types":
                 so_far = [t for t in vocab["types"] if job.get("keep")] + list(job["acc"])
-                found, info = self._call(lambda: tags.types_step(client, part, job.get("prompt"), so_far, bool(job.get("keep")), short, self.halt, on_part=writing))
+                found, info = self._call(lambda: tags.types_step(client, part, job.get("prompt"), so_far, bool(job.get("keep")), short, self.halt, on_part=writing, image=pic))
                 update(lambda d, j: j.update(acc=j["acc"] + [t for t in found if t not in j["acc"]], todo=j["todo"][1:], done=j["done"] + 1, stream=[]))
             elif kind == "search":
-                found, info = self._call(lambda: tags.search_step(client, part, job.get("asked") or job.get("query"), short, self.halt, full=bool(job.get("full"))))
+                found, info = self._call(lambda: tags.search_step(client, part, job.get("asked") or job.get("query"), short, self.halt, full=bool(job.get("full")), image=pic))
                 hits = job["acc"] + found
                 summary = None
                 if len(job["todo"]) == 1 and hits:
@@ -1651,7 +1667,7 @@ class Engine:
                 got, info = self._call(lambda: tags.title_step(client, part, so_far, len(doc["pages"]), short, self.halt))
                 update(lambda d, j: j.update(acc=[got], todo=j["todo"][1:], done=j["done"] + 1))
             else:
-                got, info = self._call(lambda: (lambda r: (r[0], dict(r[1], write_s=r[1]["total_s"])))(tags.tag_step(client, doc, group, vocab["items"], short, self.halt)))
+                got, info = self._call(lambda: (lambda r: (r[0], dict(r[1], write_s=r[1]["total_s"])))(tags.tag_step(client, doc, group, vocab["items"], short, self.halt, picture=picture if pics else None)))
 
                 def save(d, j):
                     valid = {x["id"] for x in d["vocab"]["items"]}

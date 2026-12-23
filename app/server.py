@@ -696,6 +696,7 @@ def create_app(settings=None, store=None, engine=None):
                 o["language"], o["hints"] = str(o.get("language") or "")[:60], str(o.get("hints") or "")[:600]
                 o["notes"] = schemas.note_text(o.get("notes"), 1400)
                 o["parts"] = schemas.clean_parts(o.get("parts"))
+                o["images"] = bool(o.get("images"))
                 o["abbr"] = o["abbr"] if isinstance(o.get("abbr"), bool) else None
                 if o["abbr"] is not None:
                     o["abbrev"] = "expand" if o["abbr"] else "keep"
@@ -703,7 +704,7 @@ def create_app(settings=None, store=None, engine=None):
                 if changed:
                     d["history"].append(new_event(who, "options", data={"options": changed}))
                     for p in d["pages"]:               # a page being read with the old settings starts again
-                        if set(changed) == {"check"}:      # (whether pages are checked afterwards changes nothing in how they are transcribed)
+                        if set(changed) <= {"check", "images"}:      # (whether pages are checked afterwards changes nothing in how they are transcribed)
                             break
                         if p.get("state") in ("reading", "checking"):
                             requeue(p)
